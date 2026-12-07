@@ -55,6 +55,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import net.fabricmc.fabric.api.tag.convention.v2.ConventionalBlockTags;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 
 /**
@@ -97,6 +98,7 @@ public final class Mining {
 	static record MineFrameMaterials(Block fence, Item fenceItem, Block planks, Item plankItem) { }
 	enum SupplyStatus { READY, BUSY, WAITING }
 	private record MineSectionPlan(boolean loaded, boolean safe, List<BlockPos> blocks) { }
+	private record MineCut(BlockPos pos, BlockState state, List<ItemStack> drops) { }
 	static record MineSurfaceSealPlan(boolean loaded, List<BlockPos> coverCells, List<BlockPos> roofCells) { }
 	private record PaidMineSlot(Container container, int slot) { }
 	private record MinePortalChange(BlockPos pos, BlockState before, BlockState placed) { }
@@ -1553,8 +1555,10 @@ public final class Mining {
 
 	// --- Abbauen --------------------------------------------------------------------------------
 
-	private static boolean isOre(BlockState s) {
-		return net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(s.getBlock()).getPath().endsWith("_ore");
+	private static boolean isOre(BlockState state) {
+		// Keep the name fallback for ores from older or untagged mods.
+		return state.is(ConventionalBlockTags.ORES)
+			|| BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath().endsWith("_ore");
 	}
 
 	static boolean hazard(ServerLevel level, BlockPos p) {
@@ -1715,12 +1719,12 @@ public final class Mining {
 			return;
 		}
 		List<BlockPos> dug = new ArrayList<>();
-		List<BlockPos> toBreak = plan.blocks();
-		if (!fits(c.v().getInventory(), dropsFor(c, toBreak, tool))) {
+		List<MineCut> cuts = cutsFor(c, plan.blocks(), tool);
+		if (!fits(c.v().getInventory(), dropsFor(cuts))) {
 			requestCapacityReturn(c, m);
 			return;
 		}
-		for (BlockPos p : toBreak) if (breakBlock(c, p, tool)) dug.add(p);
+		for (MineCut cut : cuts) if (breakBlock(c, cut)) dug.add(cut.pos());
 		JobUtil.swing(c.v());
 		shape(c, m, base, cells);
 		// Erzadern, die den Stollen beruehren, komplett mitnehmen.
@@ -1823,19 +1827,27 @@ public final class Mining {
 	}
 
 	static boolean breakBlock(Ctx c, BlockPos p, ItemStack tool) {
-		ServerLevel level = c.level();
+		MineCut cut = prepareCut(c, p, tool);
+		return cut != null && fits(c.v().getInventory(), cut.drops()) && breakBlock(c, cut);
+	}
+
+	private static MineCut prepareCut(Ctx c, BlockPos p, ItemStack tool) {
 		VillageRef ref = c.village();
-		if (ref != null && de.villagerplus.village.ZonePolicy.blocksWork(ref, p)) return false;
-		BlockState s = level.getBlockState(p);
+		if (ref != null && de.villagerplus.village.ZonePolicy.blocksWork(ref, p)) return null;
+		BlockState s = c.level().getBlockState(p);
 		if (!usablePickaxe(tool)
 			|| s.isAir() || !s.getFluidState().isEmpty() || !mineable(s)) {
-			return false;
+			return null;
 		}
-		List<ItemStack> drops = Block.getDrops(s, level, p, null, c.v(), tool.copy());
-		if (!fits(c.v().getInventory(), drops)) return false;
-		if (!level.setBlock(p, Blocks.AIR.defaultBlockState(), 3)) return false;
-		Anim.blockBreak(level, p, s);
-		for (ItemStack d : drops) JobUtil.give(level, c.v(), d.copy());
+		List<ItemStack> drops = ResourceYield.scale(c, p, Block.getDrops(s, c.level(), p, null, c.v(), tool.copy()));
+		return new MineCut(p, s, drops);
+	}
+
+	private static boolean breakBlock(Ctx c, MineCut cut) {
+		ServerLevel level = c.level();
+		if (level.getBlockState(cut.pos()) != cut.state() || !level.setBlock(cut.pos(), Blocks.AIR.defaultBlockState(), 3)) return false;
+		Anim.blockBreak(level, cut.pos(), cut.state());
+		for (ItemStack drop : cut.drops()) JobUtil.give(level, c.v(), drop.copy());
 		return true;
 	}
 
@@ -1901,13 +1913,17 @@ public final class Mining {
 			&& (!stack.isDamageableItem() || stack.getDamageValue() < stack.getMaxDamage());
 	}
 
-	private static List<ItemStack> dropsFor(Ctx c, List<BlockPos> positions, ItemStack tool) {
-		List<ItemStack> drops = new ArrayList<>();
+	private static List<MineCut> cutsFor(Ctx c, List<BlockPos> positions, ItemStack tool) {
+		List<MineCut> cuts = new ArrayList<>();
 		for (BlockPos pos : positions) {
-			BlockState state = c.level().getBlockState(pos);
-			if (!state.isAir()) drops.addAll(Block.getDrops(state, c.level(), pos, null, c.v(), tool.copy()));
+			MineCut cut = prepareCut(c, pos, tool);
+			if (cut != null) cuts.add(cut);
 		}
-		return drops;
+		return cuts;
+	}
+
+	private static List<ItemStack> dropsFor(List<MineCut> cuts) {
+		return cuts.stream().flatMap(cut -> cut.drops().stream()).toList();
 	}
 
 	private static boolean fits(Container inventory, List<ItemStack> drops) {
@@ -1928,7 +1944,7 @@ public final class Mining {
 		if (!plan.loaded() || !plan.safe() || plan.blocks().isEmpty()) {
 			return List.of();
 		}
-		List<ItemStack> drops = dropsFor(c, plan.blocks(), tool);
+		List<ItemStack> drops = dropsFor(cutsFor(c, plan.blocks(), tool));
 		return fits(c.v().getInventory(), drops) ? List.of() : drops;
 	}
 

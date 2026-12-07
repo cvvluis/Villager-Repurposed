@@ -608,7 +608,7 @@ public final class JobUtil {
 	public static void collectDrops(Ctx c, double radius, int maxAge) {
 		List<ItemEntity> items = c.level().getEntitiesOfClass(ItemEntity.class, c.v().getBoundingBox().inflate(radius),
 			e -> e.isAlive() && e.getAge() < maxAge && !(e.getOwner() instanceof net.minecraft.world.entity.player.Player)
-				&& !LooseItemPickup.isReserved(e));
+				&& !LooseItemPickup.isReserved(e, c.now()));
 		for (ItemEntity e : items) LooseItemPickup.takeAvailable(c, e);
 	}
 
@@ -664,17 +664,29 @@ public final class JobUtil {
 		return de.villagerplus.village.Lager.publicContainerAt(level, pos) != null;
 	}
 
+	enum DepositOutcome {
+		UNAVAILABLE, EN_ROUTE, WAITING_FOR_ROUTE, COMPLETED;
+
+		boolean busy() {
+			return this != UNAVAILABLE;
+		}
+	}
+
 	/**
 	 * Bringt Ueberschuss zur Dorfkiste. Gibt true zurueck, solange der Dorfbewohner damit beschaeftigt ist.
 	 *
 	 * @param keep soviele passende Items behaelt der Dorfbewohner selbst
 	 */
 	public static boolean depositSurplus(Ctx c, Predicate<ItemStack> requestedMatches, int threshold, int keep) {
+		return depositSurplusOutcome(c, requestedMatches, threshold, keep).busy();
+	}
+
+	static DepositOutcome depositSurplusOutcome(Ctx c, Predicate<ItemStack> requestedMatches, int threshold, int keep) {
 		// Construction freight has a persisted owner/project and may only use its dedicated delivery/refund transaction.
 		Predicate<ItemStack> allMatches = stack -> !BuildHaul.isMarkedCargo(stack) && requestedMatches.test(stack);
 		int total = count(c.v().getInventory(), allMatches);
 		if (total < threshold || total <= keep || c.now() < c.st().depositBlockedUntil) {
-			return false;
+			return DepositOutcome.UNAVAILABLE;
 		}
 		Container inv = c.v().getInventory();
 		int toMove = total - keep;
@@ -716,10 +728,10 @@ public final class JobUtil {
 			for (var entry : carriedByItem.entrySet()) policyAllowed += Math.min(entry.getValue(), roomByItem.getOrDefault(entry.getKey(), 0));
 			toMove = Math.min(Math.min(toMove, kindTotal), policyAllowed);
 		}
-		if (toMove <= 0) return false;
+		if (toMove <= 0) return DepositOutcome.UNAVAILABLE;
 		BlockPos chest = c.village() == null ? chest(c) : communalDeliveryChest(c);
 		if (chest == null) {
-			return false;
+			return DepositOutcome.UNAVAILABLE;
 		}
 		// Meilenstein-Gebaeude haben Vorrang: Nahrung -> Kornspeicher, Werkzeug/Ruestung -> Werkzeugkammer.
 		String depotLabel = null;
@@ -755,7 +767,7 @@ public final class JobUtil {
 			// A missing or obstructed stand is not permission to insert remotely. Keep all
 			// carried goods and let the ordinary task retry cooldown choose when to try again.
 			c.st().depositBlockedUntil = Math.max(c.st().depositBlockedUntil, c.now() + APPROACH_RETRY_COOLDOWN);
-			return false;
+			return DepositOutcome.UNAVAILABLE;
 		}
 		// Keep the walk/anti-stuck state for this destination across job ticks. Clearing it
 		// unconditionally here restarted the movement timer every tick, so a long route
@@ -764,11 +776,12 @@ public final class JobUtil {
 		if (!approachShared(c, stand, 1.0)) {
 			// A normal route attempt remains active. Anti-stuck abort clears the target;
 			// surface that as a completed attempt so routine stages do not restart it forever.
-			return c.st().target != null;
+			if (c.st().target == null) return DepositOutcome.UNAVAILABLE;
+			return failedLongRoute(c.v(), stand, c.now()) ? DepositOutcome.WAITING_FOR_ROUTE : DepositOutcome.EN_ROUTE;
 		}
 		Container box = HopperBlockEntity.getContainerAt(c.level(), chest);
 		if (box == null) {
-			return false;
+			return DepositOutcome.UNAVAILABLE;
 		}
 		// Stock may have changed while this worker was walking to the chest. Recount at commit time so two
 		// workers cannot both consume the same remaining target allowance.
@@ -808,11 +821,11 @@ public final class JobUtil {
 			// Alles voll (Dorfkiste und ggf. Lager): nichts wird weggeworfen. Spaeter erneut versuchen statt alle Arbeit zu blockieren;
 			// das Dorf baut bei voller Kiste vorrangig einen Lagerschuppen.
 			c.st().depositBlockedUntil = c.now() + 2400;
-			return false;
+			return DepositOutcome.UNAVAILABLE;
 		} else {
 			c.mem().jobsDone++;
 		}
-		return true;
+		return DepositOutcome.COMPLETED;
 	}
 
 	/** Resolves only village-owned storage; a nearby private house chest is never a communal delivery destination. */

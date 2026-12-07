@@ -409,6 +409,10 @@ public final class Checks090 {
    int count=de.villagerplus.job.CraftRecipeChecks.run(level,new BlockPos(29000,201,29000));
    source.sendSuccess(()->Component.literal("VP090 craftrecipes PASS "+count+" checks"),false);return count;
   }
+  if(mode.equals("villagerinventory")) {
+   int count=de.villagerplus.job.VillagerInventoryChecks.run(level,new BlockPos(34088,280,34088));
+   source.sendSuccess(()->Component.literal("VP090 villagerinventory PASS "+count+" checks"),false);return count;
+  }
   if(mode.equals("itempickup")) {
    int count=de.villagerplus.job.LooseItemPickupChecks.run(level,new BlockPos(34088,280,34088));
    if(count<0) return -1;

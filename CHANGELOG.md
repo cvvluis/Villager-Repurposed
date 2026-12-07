@@ -2,6 +2,16 @@
 
 Versions below target Fabric, Minecraft 26.2 and Java 25. The artifact is named `villagers-repurposed-<version>.jar`.
 
+## 0.11.6 (playtest)
+
+- Increase successful villager resource yields to a configurable 150% default; include bounded output checks for mining, farming, forestry, stone, gravel and fishing.
+- Recognize conventional ore-tag blocks, including Ancient Debris, in mine planning and extraction.
+- Give residents a 27-slot saved inventory and let players hand over accepted items.
+- Allow manual supply of registered public warehouse containers while preserving private chest protections.
+- Use versioned warehouse NBTs for new plans, register paid barrels as public stock, and prevent free container duplication at completion.
+- Keep a started farmer food-delivery route active through its other work phase.
+- Prevent residents from collecting the bound portable village-board item during player relocation.
+
 ## 0.11.5 (playtest)
 
 - **Assign villagers a shared chest.** Use the Villager Chest Access tool on a resident, then on an accessible chest. The resident can eat food there, withdraw exact ingredients for a loaded village recipe when public stock lacks them, return recipe containers, or store personal surplus. Recipe results and remainders go to public village stock even when all ingredients came from the private chest. Food supplied from that chest improves its relationship with the player, using vanilla reputation for trade pricing. The tool has a shapeless paper-and-emerald recipe.

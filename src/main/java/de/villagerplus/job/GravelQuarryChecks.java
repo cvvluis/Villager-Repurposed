@@ -162,12 +162,13 @@ public final class GravelQuarryChecks {
 			check(level.getBlockState(mineFloor).is(Blocks.STONE) && level.getBlockState(mineCenter.relative(Direction.EAST)).is(Blocks.OAK_FENCE)
 				&& level.getBlockState(mineCenter.relative(Direction.EAST).above(2)).is(Blocks.TORCH),
 				"underground gravel extraction preserves the gallery floor, support, and torch"); checks++;
+			int carriedGravel = JobUtil.count(worker.getInventory(), s -> s.is(Items.GRAVEL));
 			data.wanted.clear(); data.wanted.add("minecraft:gravel#1");
 			worker.teleportTo(stationDepotPos.getX() + 0.5, stationDepotPos.getY(), stationDepotPos.getZ() + 0.5);
 			new MasonJob().primary(new Ctx(level, worker, state, context.mem(), ref, mineStart + 840));
 			check(total(stationBox, Items.GRAVEL) == 1 && total(box, Items.GRAVEL) == 0
-				&& JobUtil.count(worker.getInventory(), s -> s.is(Items.GRAVEL)) == 0,
-				"the mason returns mined gravel to the registered public station depot and clears its carried load"); checks++;
+				&& JobUtil.count(worker.getInventory(), s -> s.is(Items.GRAVEL)) == carriedGravel - 1,
+				"the mason transfers exactly the requested gravel to the station depot without scaling the delivery"); checks++;
 			worker.getInventory().clearContent();
 			worker.getInventory().setItem(0, new ItemStack(Items.IRON_SHOVEL));
 			data.wanted.clear(); data.wanted.add("minecraft:gravel#3");

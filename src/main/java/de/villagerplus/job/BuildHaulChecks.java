@@ -61,7 +61,8 @@ public final class BuildHaulChecks {
 
 			barrelPos = emptyStorageFixturePos(level, ref.bell());
 			oldBarrelState = level.getBlockState(barrelPos);
-			villageData.extra.lagerMore.add(barrelPos);
+			BlockPos storageCenter = barrelPos.offset(-8, 0, 0).immutable();
+			villageData.extra.lagerMore.add(storageCenter);
 			level.setBlock(barrelPos, Blocks.BARREL.defaultBlockState(), 3);
 			barrelPlaced = level.getBlockState(barrelPos).is(Blocks.BARREL);
 			Container barrel = Lager.publicContainerAt(level, barrelPos);
@@ -70,7 +71,7 @@ public final class BuildHaulChecks {
 				barrel.setItem(0, new ItemStack(Items.STRIPPED_BIRCH_LOG, 1));
 				check(BuildHaul.selectsSourceForCheck(context, List.of("minecraft:stripped_birch_log#1"),
 					barrelPos, Items.STRIPPED_BIRCH_LOG),
-					"wanted stripped birch log is matched to its exact item in a registered public barrel"); checks++;
+					"wanted item in a public barrel eight blocks from its storage origin is discovered"); checks++;
 				level.getChunkAt(origin);
 				carrier.setPos(barrelPos.getX() + 1.5, barrelPos.getY(), barrelPos.getZ() + 0.5);
 				BlockPos atPickup = carrier.blockPosition();

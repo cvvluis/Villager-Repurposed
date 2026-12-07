@@ -136,7 +136,34 @@ public final class WoodcuttingCycleChecks {
 		check(Woodcutting.canFitAllDrops(enoughRoom, competingDrops)
 			&& enoughRoom.getItem(0).getCount() == 62 && enoughRoom.getItem(1).isEmpty(),
 			"aggregate drop simulation accepts a complete batch when all stacks fit and leaves the source inventory unchanged");
-		return 26;
+		List<ItemStack> rawLogs = List.of(new ItemStack(Items.OAK_LOG, 64), ItemStack.EMPTY);
+		List<ItemStack> oldOutput = ResourceYield.scale(rawLogs, 100, 1L);
+		check(oldOutput.size() == 1 && oldOutput.getFirst().getCount() == 64,
+			"100 percent preserves the original real output and ignores empty loot");
+		List<ItemStack> increased = ResourceYield.scale(rawLogs, 150, 1L);
+		check(increased.size() == 2 && increased.getFirst().getCount() == 64 && increased.getLast().getCount() == 32
+			&& rawLogs.getFirst().getCount() == 64 && ResourceYield.scale(List.of(ItemStack.EMPTY), 150, 1L).isEmpty(),
+			"150 percent splits increased output at the real stack limit without changing or creating baseline loot");
+		List<ItemStack> singleLog = List.of(new ItemStack(Items.OAK_LOG));
+		Set<Integer> roundedCounts = new java.util.HashSet<>();
+		for (long seed = 0; seed < 100; seed++) {
+			int count = ResourceYield.scale(singleLog, 150, seed).getFirst().getCount();
+			check(ResourceYield.scale(singleLog, 150, seed).getFirst().getCount() == count,
+				"rechecking the same extraction has the same fractional yield");
+			roundedCounts.add(count);
+		}
+		check(roundedCounts.equals(Set.of(1, 2)), "fractional one-log drops round both ways instead of always doubling");
+		List<ItemStack> bonusLogs = ResourceYield.scale(List.of(new ItemStack(Items.OAK_LOG, 2)), 150, 1L);
+		SimpleContainer roomForTwo = new SimpleContainer(new ItemStack(Items.OAK_LOG, 62));
+		check(!ResourceYield.fits(roomForTwo, bonusLogs) && roomForTwo.getItem(0).getCount() == 62,
+			"capacity forecasting includes bonus logs and never modifies the real inventory");
+		WoodcutterWork claimedBonus = ready.claimRemoval(bonusLogs, Blocks.OAK_LOG).confirmRemoval();
+		WoodcutterWork reloadedBonus = WoodcutterWork.CODEC.parse(JsonOps.INSTANCE,
+			WoodcutterWork.CODEC.encodeStart(JsonOps.INSTANCE, claimedBonus).getOrThrow()).getOrThrow();
+		check(reloadedBonus.removalConfirmed() && reloadedBonus.pendingDrops().getFirst().getCount() == 3
+			&& reloadedBonus.afterRemovalDelivered().pendingDrops().isEmpty(),
+			"persisted wood claims contain their final scaled quantity and clear it after delivery");
+		return 132;
 	}
 
 	private static void check(boolean value, String message) {

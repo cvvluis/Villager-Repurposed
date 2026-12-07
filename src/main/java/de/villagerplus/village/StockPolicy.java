@@ -373,14 +373,10 @@ public final class StockPolicy {
 	 */
 	public static boolean rejectsDirectMaterialStoreInsert(ServerLevel level, BlockPos pos, ItemStack offered) {
 		if (level == null || pos == null || offered == null || offered.isEmpty()
-			|| acceptsMaterialStoreItem(offered.getItem()) || !de.villagerplus.world.LoadedColumns.ready(level, pos)) return false;
+			|| acceptsMaterialStoreItem(offered.getItem())) return false;
 		if (foodBridgeOpen && category(offered.getItem()) == Category.FOOD) return false;
 
-		BlockState state = level.getBlockState(pos);
-		VillageRef ref = publicChestVillage(level, pos, state);
-		if (ref == null) return false;
-		if (matchesCenterChest(ref, pos, state)) return !isPlayerChestInput(level, pos);
-		return matchesRegisteredMaterialStorePosition(pos, state, ref.data().extra.lagerChests);
+		return isRegisteredMaterialStore(level, pos) && !isPlayerChestInput(level, pos);
 	}
 
 	/** Identifies registered public material storage independently of the current insertion context. */

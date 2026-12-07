@@ -299,6 +299,29 @@ public class FarmerJob implements Job {
 		return Config.FARM_KEEP;
 	}
 
+	// Wheat seeds use the materials depot rather than the granary.
+	private static final Predicate<ItemStack> FOOD_PRODUCE = stack -> isCrop(stack.getItem()) && !stack.is(Items.WHEAT_SEEDS);
+
+	private static boolean cropDeliveryInProgress(Ctx c) {
+		GlobalPos pending = c.st().cropDeliveryVillage;
+		if (pending == null) return false;
+		VillageRef ref = c.village();
+		if (ref != null && pending.dimension().equals(c.level().dimension()) && pending.pos().equals(ref.bell())) return true;
+		c.st().cropDeliveryVillage = null;
+		return false;
+	}
+
+	private static boolean deliverFoodProduce(Ctx c, boolean urgent) {
+		JobUtil.DepositOutcome outcome = JobUtil.depositSurplusOutcome(c, FOOD_PRODUCE, urgent ? 1 : Config.FARM_DEPOSIT_THRESHOLD,
+			urgent ? 0 : Config.FARM_KEEP);
+		if (urgent && outcome == JobUtil.DepositOutcome.EN_ROUTE && c.village() != null) {
+			if (c.st().cropDeliveryVillage == null) c.st().cropDeliveryVillage = GlobalPos.of(c.level().dimension(), c.village().bell());
+		} else {
+			c.st().cropDeliveryVillage = null;
+		}
+		return outcome.busy();
+	}
+
 	@Override
 	public boolean primary(Ctx c) {
 		if (c.idle(0)) {
@@ -306,23 +329,18 @@ public class FarmerJob implements Job {
 		}
 		if (HARVEST_ACTIVITY.equals(c.st().activity)) c.setActivity("");
 		boolean foodDeficit = belowFoodTarget(c);
-		// Wheat seeds are a construction input stored in the public materials depot, while harvested
-		// food belongs in the granary. Keep the two delivery routes separate so a mixed harvest cannot
-		// be half-inserted into one depot and then reported as a failed delivery.
-		Predicate<ItemStack> foodProduce = stack -> isCrop(stack.getItem()) && !stack.is(Items.WHEAT_SEEDS);
-		int carriedBefore = JobUtil.count(c.v().getInventory(), foodProduce);
+		boolean continuingDelivery = cropDeliveryInProgress(c);
+		int carriedBefore = JobUtil.count(c.v().getInventory(), FOOD_PRODUCE);
 		// In a food deficit every unit is delivered at once, but a farmer whose generated field lies far from the depot keeps
 		// harvesting until a small batch is full or no ripe crop is left (otherwise one crop costs one round trip of 100+ blocks).
 		int carriedSeeds = JobUtil.count(c.v().getInventory(), stack -> stack.is(Items.WHEAT_SEEDS));
 		Boolean ripeLeft = null;
 		boolean batching = false;
-		if (foodDeficit && carriedBefore > 0 && carriedBefore < DEFICIT_DEPOSIT_BATCH) {
+		if (!continuingDelivery && foodDeficit && carriedBefore > 0 && carriedBefore < DEFICIT_DEPOSIT_BATCH) {
 			ripeLeft = ripeCropLeft(c);
 			batching = keepHarvesting(foodDeficit, carriedBefore, ripeLeft);
 		}
-		boolean depositing = !batching && JobUtil.depositSurplus(c, foodProduce, foodDeficit ? 1 : Config.FARM_DEPOSIT_THRESHOLD,
-			foodDeficit ? 0 : Config.FARM_KEEP);
-		if (depositing) {
+		if (!batching && deliverFoodProduce(c, foodDeficit || continuingDelivery)) {
 			return true;
 		}
 		// The harvest drops seeds too: do not walk to the depot for two seeds while ripe crops are waiting in a distant field.
@@ -385,6 +403,7 @@ public class FarmerJob implements Job {
 		if (!drops.isEmpty() && c.v().getRandom().nextFloat() < 0.1F * Skills.level(c.mem())) {
 			drops.add(drops.getFirst().copy());
 		}
+		drops = ResourceYield.scale(c, target, drops);
 		if (!canStoreAll(c.v().getInventory(), drops)) {
 			// Never break a crop only to spill its harvest beside the field. Keep the target so
 			// the farmer retries as soon as a later delivery frees inventory space.
@@ -848,6 +867,7 @@ public class FarmerJob implements Job {
 			c.st().cooldownUntil = c.now() + 40;
 			return true;
 		}
+		drops = ResourceYield.scale(c, target, drops);
 		if (!canStoreAll(c.v().getInventory(), drops)) {
 			c.setActivity("wartet auf Platz für gesammelte Weizensamen");
 			c.st().cooldownUntil = c.now() + 100;
@@ -1186,6 +1206,7 @@ public class FarmerJob implements Job {
 
 	@Override
 	public boolean secondary(Ctx c) {
+		if (cropDeliveryInProgress(c) && deliverFoodProduce(c, true)) return true;
 		if (c.idle(1)) {
 			return false;
 		}

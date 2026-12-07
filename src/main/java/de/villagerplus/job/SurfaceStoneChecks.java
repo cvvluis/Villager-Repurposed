@@ -11,6 +11,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.npc.villager.Villager;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
@@ -90,10 +91,20 @@ public final class SurfaceStoneChecks {
 			SurfaceStone.resetMemory();
 
 			// Real tick: nearest stone first. The worker stands at its stand, so it breaks it at once.
-			boolean busy = SurfaceStone.tick(ctx(level, worker, state, memory, ref, now));
+			Ctx extraction = ctx(level, worker, state, memory, ref, now);
+			for (int slot = 0; slot < worker.getInventory().getContainerSize(); slot++) {
+				worker.getInventory().setItem(slot, new ItemStack(Items.COBBLESTONE, 64));
+			}
+			int previousJobs = memory.jobsDone;
+			check(!SurfaceStone.tick(extraction) && level.getBlockState(p2).is(Blocks.STONE) && memory.jobsDone == previousJobs,
+				"a full worker leaves the exposed source and successful job count intact"); checks++;
+			worker.getInventory().clearContent();
+			int expectedCobble = ResourceYield.scale(extraction, p2, List.of(new ItemStack(Items.COBBLESTONE)))
+				.stream().mapToInt(ItemStack::getCount).sum();
+			boolean busy = SurfaceStone.tick(extraction);
 			check(busy && level.getBlockState(p2).isAir()
-				&& JobUtil.count(worker.getInventory(), s -> s.is(Items.COBBLESTONE)) == 1,
-				"the quarry breaks the nearest exposed stone and hands out one cobblestone"); checks++;
+				&& JobUtil.count(worker.getInventory(), s -> s.is(Items.COBBLESTONE)) == expectedCobble,
+				"the quarry breaks the nearest exposed stone and hands out the same scaled batch after retry"); checks++;
 			check(state.cooldownUntil == now + SurfaceStone.HAND_COOLDOWN_TICKS,
 				"without a pickaxe the break is paced by the hand cooldown"); checks++;
 

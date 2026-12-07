@@ -179,11 +179,12 @@ public final class WoodcuttingRestartChecks {
 				&& level.getBlockState(log).is(Blocks.OAK_LOG) && logs(worker) == 0,
 				"transient cracks reset while all uncommitted blocks and inventory remain unchanged"); checks++;
 
-			long expectedLogs = dropCount(level, worker, log);
-			check(expectedLogs > 0, "vanilla loot evaluation produces a real oak log drop for this axe and block"); checks++;
 			JobState state = JobManager.state(worker);
 			state.cooldownUntil = level.getGameTime() + 24_000;
 			long now = level.getGameTime() + 1_000;
+			List<ItemStack> vanillaDrops = Block.getDrops(level.getBlockState(log), level, log, null, worker, new ItemStack(Items.IRON_AXE));
+			long expectedLogs = dropCount(ResourceYield.scale(context(level, ref, worker, state, now), log, vanillaDrops), Items.OAK_LOG);
+			check(expectedLogs > 0, "vanilla axe loot yields logs for the configured woodcutting output"); checks++;
 			int guard = 0;
 			while (work.stage() < 9 && guard++ < 12) {
 				Woodcutting.tick(context(level, ref, worker, state, now));
@@ -198,7 +199,7 @@ public final class WoodcuttingRestartChecks {
 			check(work.removalPending() && !work.pendingDrops().isEmpty() && level.getBlockState(log).is(Blocks.OAK_LOG),
 				"the real drop list is persistently claimed before the block is removed"); checks++;
 			check(dropCount(work.pendingDrops(), Items.OAK_LOG) == expectedLogs,
-				"pending output exactly matches vanilla drops from the target block"); checks++;
+				"pending output includes the configured yield for the target block once"); checks++;
 
 			Woodcutting.tick(context(level, ref, worker, state, now)); now += 6;
 			check(level.getBlockState(log).isAir() && logs(worker) == 0,
@@ -229,10 +230,6 @@ public final class WoodcuttingRestartChecks {
 	private static Ctx context(ServerLevel level, VillageRef ref, Villager worker, JobState state, long now) {
 		VillagerMemory memory = worker.getAttachedOrCreate(VillagerPlus.MEMORY);
 		return new Ctx(level, worker, state, memory, ref, now);
-	}
-
-	private static long dropCount(ServerLevel level, Villager worker, BlockPos log) {
-		return dropCount(Block.getDrops(level.getBlockState(log), level, log, null, worker, new ItemStack(Items.IRON_AXE)), Items.OAK_LOG);
 	}
 
 	private static long dropCount(List<ItemStack> drops, net.minecraft.world.item.Item item) {

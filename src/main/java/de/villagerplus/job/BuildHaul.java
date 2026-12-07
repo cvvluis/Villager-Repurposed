@@ -159,7 +159,7 @@ public final class BuildHaul {
 	}
 
 	/** True only for stacks reserved as real construction cargo. */
-	static boolean isMarkedCargo(ItemStack stack) {
+	public static boolean isMarkedCargo(ItemStack stack) {
 		return cargo(stack) != null;
 	}
 
@@ -784,7 +784,9 @@ public final class BuildHaul {
 			|| now - cached.scannedAt() >= BARREL_SCAN_INTERVAL) {
 			java.util.Set<BlockPos> positions = new java.util.LinkedHashSet<>();
 			for (BlockPos center : centers) {
-				for (BlockPos pos : BlockPos.betweenClosed(center.offset(-5, -1, -5), center.offset(5, 4, 5))) {
+				// The shipped 16x12 storage NBT is centered on its plan origin; its outer barrel rows
+				// reach eight blocks from that center, so the old five-block scan silently missed them.
+				for (BlockPos pos : BlockPos.betweenClosed(center.offset(-8, -1, -8), center.offset(8, 4, 8))) {
 					if (!de.villagerplus.world.LoadedColumns.ready(c.level(), pos) || !(c.level().getBlockState(pos).getBlock()
 						instanceof net.minecraft.world.level.block.BarrelBlock)) continue;
 					if (Lager.publicStorageAt(c.level(), pos)) positions.add(pos.immutable());

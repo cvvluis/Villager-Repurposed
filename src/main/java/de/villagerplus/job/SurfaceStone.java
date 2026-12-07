@@ -96,8 +96,13 @@ public final class SurfaceStone {
 		c.setActivity("bricht Stein für den Bauplan");
 		Anim.hold(c, hasPickaxe ? Items.IRON_PICKAXE : Items.AIR);
 		if (!JobUtil.approachLong(c, stand, 2.8)) return true;
-		level.destroyBlock(target, false);
-		JobUtil.give(level, c.v(), new ItemStack(Items.COBBLESTONE));
+		List<ItemStack> drops = ResourceYield.scale(c, target, List.of(new ItemStack(Items.COBBLESTONE)));
+		if (!ResourceYield.fits(c.v().getInventory(), drops)) {
+			c.setActivity("wartet auf freien Inventarplatz");
+			return false;
+		}
+		if (!level.destroyBlock(target, false)) return false;
+		for (ItemStack drop : drops) JobUtil.give(level, c.v(), drop);
 		level.playSound(null, target, SoundEvents.STONE_BREAK, SoundSource.BLOCKS, 0.8F, 1.0F);
 		JobUtil.swing(c.v());
 		c.mem().jobsDone++;

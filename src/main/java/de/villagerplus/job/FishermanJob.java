@@ -1,6 +1,7 @@
 package de.villagerplus.job;
 
 import de.villagerplus.Config;
+import java.util.List;
 import java.util.function.Predicate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.GlobalPos;
@@ -47,8 +48,12 @@ public class FishermanJob implements Job {
 		JobUtil.swing(c.v());
 		c.level().sendParticles(net.minecraft.core.particles.ParticleTypes.FISHING, water.getX() + 0.5, water.getY() + 1.0, water.getZ() + 0.5, 2, 0.25, 0.0, 0.25, 0.02);
 		if (c.v().getRandom().nextInt(Math.max(1, (int) (Config.FISH_INTERVAL / Config.JOB_INTERVAL / Skills.speed(c.mem())))) == 0) {
-			ItemStack catchItem = roll(c);
-			JobUtil.give(c.level(), c.v(), catchItem);
+			List<ItemStack> catchItems = ResourceYield.scale(c, water, List.of(roll(c)));
+			if (!ResourceYield.fits(c.v().getInventory(), catchItems)) {
+				c.setActivity("wartet auf freien Inventarplatz");
+				return false;
+			}
+			for (ItemStack catchItem : catchItems) JobUtil.give(c.level(), c.v(), catchItem);
 			c.level().playSound(null, water, SoundEvents.FISHING_BOBBER_SPLASH, SoundSource.NEUTRAL, 0.6F, 1.0F);
 			c.mem().jobsDone++;
 		}

@@ -10,7 +10,7 @@ import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.inventory.ContainerInput;
 import org.spongepowered.asm.mixin.Mixin;
 
-/** Vanilla player clicks at the village center can supply goods for the carrier to sort. */
+/** Vanilla player clicks in public village chests can supply goods for the carrier to sort. */
 @Mixin(AbstractContainerMenu.class)
 abstract class VillageChestMenuMixin {
 	@WrapMethod(method = "clicked")

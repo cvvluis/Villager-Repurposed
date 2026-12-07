@@ -1,10 +1,13 @@
 package de.villagerplus.job;
 
 import de.villagerplus.mixin.ItemEntityPickupAccessor;
+import de.villagerplus.village.Board;
 import de.villagerplus.world.LoadedColumns;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Map;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import net.minecraft.core.SectionPos;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.item.ItemEntity;
@@ -22,6 +25,9 @@ public final class LooseItemPickup {
 	private static final long CLAIM_TICKS = 100L;
 	private static final long TARGET_TIMEOUT = 1_600L;
 	private static final int MAX_CANDIDATES = 8;
+	// A work reservation must never become a saved vanilla pickup owner.
+	private static final Map<ItemEntity, Claim> CLAIMS = new WeakHashMap<>();
+	private record Claim(UUID worker, long until) { }
 
 	private LooseItemPickup() { }
 
@@ -39,7 +45,7 @@ public final class LooseItemPickup {
 				releaseTarget(c);
 				target = null;
 			} else {
-				state.offeredItemClaimUntil = c.now() + CLAIM_TICKS;
+				claim(c, target);
 				if (inReach(c, target)) {
 					boolean collected = collectInReach(c, target);
 					if (!target.isAlive()) releaseTarget(c);
@@ -67,7 +73,6 @@ public final class LooseItemPickup {
 			if (!claim(c, drop)) continue;
 			state.offeredItemTarget = drop;
 			state.offeredItemTargetSince = c.now();
-			state.offeredItemClaimUntil = c.now() + CLAIM_TICKS;
 			if (inReach(c, drop)) {
 				boolean collected = collectInReach(c, drop);
 				if (!drop.isAlive()) releaseTarget(c);
@@ -99,41 +104,45 @@ public final class LooseItemPickup {
 		return !stack.isEmpty() && c.v().getInventory().canAddItem(stack);
 	}
 
-	static boolean isReserved(ItemEntity drop) {
+	static boolean isReserved(ItemEntity drop, long now) {
 		return ((ItemEntityPickupAccessor) drop).villagerplus$pickupTarget() != null
-			|| BuildHaul.isMarkedCargo(drop.getItem());
+			|| reservedStack(drop.getItem()) || activeClaim(drop, now) != null;
 	}
 
 	private static boolean reservedForOther(Ctx c, ItemEntity drop) {
-		UUID target = ((ItemEntityPickupAccessor) drop).villagerplus$pickupTarget();
-		if (target == null) return BuildHaul.isMarkedCargo(drop.getItem());
-		if (target.equals(c.v().getUUID()) && c.st().offeredItemTarget == drop) return BuildHaul.isMarkedCargo(drop.getItem());
-		if (c.level().getEntity(target) instanceof net.minecraft.world.entity.npc.villager.Villager owner) {
-			JobState ownerState = JobManager.state(owner);
-			if (ownerState.offeredItemTarget == drop && c.now() <= ownerState.offeredItemClaimUntil) return true;
-			((ItemEntityPickupAccessor) drop).villagerplus$setPickupTarget(null);
-			return BuildHaul.isMarkedCargo(drop.getItem());
+		if (((ItemEntityPickupAccessor) drop).villagerplus$pickupTarget() != null || reservedStack(drop.getItem())) return true;
+		Claim claim = activeClaim(drop, c.now());
+		return claim != null && !claim.worker().equals(c.v().getUUID());
+	}
+
+	private static boolean reservedStack(ItemStack stack) {
+		return BuildHaul.isMarkedCargo(stack) || Board.isPortableBoard(stack);
+	}
+
+	private static Claim activeClaim(ItemEntity drop, long now) {
+		Claim claim = CLAIMS.get(drop);
+		if (claim != null && now > claim.until()) {
+			CLAIMS.remove(drop);
+			return null;
 		}
-		// Player-targeted and other vanilla claims are not ours to take over.
-		return true;
+		return claim;
 	}
 
 	private static boolean claim(Ctx c, ItemEntity drop) {
 		if (reservedForOther(c, drop)) return false;
-		((ItemEntityPickupAccessor) drop).villagerplus$setPickupTarget(c.v().getUUID());
+		CLAIMS.put(drop, new Claim(c.v().getUUID(), c.now() + CLAIM_TICKS));
 		return true;
 	}
 
 	private static void releaseTarget(Ctx c) {
 		JobState state = c.st();
 		ItemEntity target = state.offeredItemTarget;
-		if (target != null && target.isAlive()) {
-			ItemEntityPickupAccessor accessor = (ItemEntityPickupAccessor) target;
-			if (c.v().getUUID().equals(accessor.villagerplus$pickupTarget())) accessor.villagerplus$setPickupTarget(null);
+		if (target != null) {
+			Claim claim = CLAIMS.get(target);
+			if (claim != null && claim.worker().equals(c.v().getUUID())) CLAIMS.remove(target);
 		}
 		state.offeredItemTarget = null;
 		state.offeredItemTargetSince = 0;
-		state.offeredItemClaimUntil = 0;
 	}
 
 	static boolean inReach(Ctx c, ItemEntity drop) {

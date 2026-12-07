@@ -57,6 +57,8 @@ public final class Config {
 
 	/** Wieviel Prozent der Bloecke eines Hauses wirklich aus der Dorfkiste bezahlt werden muessen (100 = alles, 0 = gratis). */
 	public static final int MATERIAL_COST_PERCENT = 100;
+	/** Raw job output in percent. Override with -Dvillagerplus.resourceYieldPercent=100..1000. */
+	public static final int RESOURCE_YIELD_PERCENT = Math.clamp(Integer.getInteger("villagerplus.resourceYieldPercent", 150), 100, 1000);
 
 	/** Bauer. */
 	public static final int FARM_RADIUS = 9;

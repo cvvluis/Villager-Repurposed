@@ -856,6 +856,7 @@ public final class Builder {
 	}
 
 	private static final String STORAGE_TEMPLATE = "lagerhaus";
+	private static final String STORAGE_TEMPLATE_V2 = "lagerhaus_v2";
 
 	private static boolean storageTemplateAvailable() {
 		return TemplateLibrary.has(STORAGE_TEMPLATE);
@@ -882,7 +883,12 @@ public final class Builder {
 	}
 
 	private static boolean storageTemplatePlanMarked(VillageRef ref, BlockPos origin) {
-		return ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, List.<Long>of()).contains(origin.asLong());
+		List<Long> markers = ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, List.<Long>of());
+		return markers.contains(origin.asLong()) || markers.contains(~origin.asLong());
+	}
+
+	private static boolean storageTemplateV2(VillageRef ref, BlockPos origin) {
+		return ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, List.<Long>of()).contains(~origin.asLong());
 	}
 
 	private static boolean houseTemplatePlanMarked(VillageRef ref, BlockPos origin) {
@@ -890,12 +896,12 @@ public final class Builder {
 		return markers.contains(origin.asLong()) || markers.contains(~origin.asLong());
 	}
 
-	/** A positive origin marker is type-scoped by the active plan, so it can also persist a storage NBT choice. */
+	/** A complemented marker selects v2 for storage; positive markers preserve the original saved NBT. */
 	static void markStorageTemplatePlan(VillageRef ref, BlockPos origin) {
 		List<Long> next = new ArrayList<>(ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, List.<Long>of()));
 		// The marker predates typed NBT choices: normalize both encodings when a site is reused across plan types.
 		next.removeIf(marker -> marker == origin.asLong() || marker == ~origin.asLong());
-		next.add(origin.asLong());
+		next.add(~origin.asLong());
 		ref.bellEntity().setAttached(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, List.copyOf(next));
 		ref.dirty();
 	}
@@ -908,7 +914,8 @@ public final class Builder {
 	private static List<Step> storageTemplateSteps(ServerLevel level, VillageRef ref, BlockPos origin, Direction dir,
 			boolean requireMarked, Palette palette) {
 		if (!storageTemplateAvailable() || requireMarked && !storageTemplatePlanMarked(ref, origin)) return null;
-		List<Step> template = previewTemplateSteps(level, ref, origin, dir, STORAGE_TEMPLATE, palette);
+		String templateType = !requireMarked || storageTemplateV2(ref, origin) ? STORAGE_TEMPLATE_V2 : STORAGE_TEMPLATE;
+		List<Step> template = previewTemplateSteps(level, ref, origin, dir, templateType, palette);
 		return addPaidTemplateStorageChest(template, origin, dir);
 	}
 
@@ -3910,7 +3917,7 @@ public final class Builder {
 			if (WOODLESS_STEM.equals(de.villagerplus.village.VillageAdmin.woodStem(ref))) steps = woodlessStone(steps, 0);
 		}
 		String earlyPalette = source == null ? EARLY_PALETTE_SITES.remove(site.asLong()) : null;
-		if (earlyPalette != null && !ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, List.<Long>of()).contains(site.asLong())) {
+		if (earlyPalette != null && !houseTemplatePlanMarked(ref, site)) {
 			// The village cannot obtain part of the detected palette (deepslate, fired bricks ...). The plan starts with the
 			// look-alike palette it can build and carries the material-substitution marker (bit 1), so a restart keeps it and
 			// no caravan wait or 3000-tick stall precedes the switch. Fixed role-marker full blocks follow the local wall.
@@ -3945,7 +3952,7 @@ public final class Builder {
 		}
 		LOGGER.info("Villagers: Repurposed: Bauplan {} gestartet bei {} (Tick {}, {} Schritte, Variante {}, Vorlage {}, Glocke {})",
 			type, site.toShortString(), c.now(), steps.size(), variant,
-			ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, List.of()).contains(site.asLong()),
+			houseTemplatePlanMarked(ref, site),
 			ref.bell().toShortString());
 		return true;
 	}
@@ -7325,10 +7332,14 @@ public final class Builder {
 					net.minecraft.world.level.levelgen.structure.BoundingBox bb = Furnisher.boxOf(built);
 					// The compact first shed already bought and placed its chest as a saved plan step.
 					// Do not grant it an unpriced second stock of containers at completion.
-					if (!compactStorage(designForPlan(Blueprints.STORAGE, d.planVariant)) || storageTemplatePlanMarked(ref, origin)) {
+					if (!storageTemplateV2(ref, origin) && (!compactStorage(designForPlan(Blueprints.STORAGE, d.planVariant)) || storageTemplatePlanMarked(ref, origin))) {
 						Furnisher.placeDoubleChests(c.level(), bb, 8);
 					}
-					for (BlockPos chest : Furnisher.collectChests(c.level(), bb)) {
+					List<BlockPos> storagePositions = storageTemplateV2(ref, origin)
+						? built.stream().filter(step -> step.item() == Items.BARREL || step.item() == Items.CHEST)
+							.map(Step::pos).filter(pos -> de.villagerplus.village.Lager.publicStorageAt(c.level(), pos)).distinct().toList()
+						: Furnisher.collectChests(c.level(), bb);
+					for (BlockPos chest : storagePositions) {
 						if (!d.extra.lagerChests.contains(chest)) {
 							d.extra.lagerChests.add(chest);
 						}

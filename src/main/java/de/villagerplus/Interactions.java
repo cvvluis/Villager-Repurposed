@@ -3,7 +3,7 @@ package de.villagerplus;
 import de.villagerplus.village.VillageMessages;
 import de.villagerplus.village.ChestAccess;
 import de.villagerplus.block.ModItems;
-import de.villagerplus.job.JobManager;
+import de.villagerplus.job.BuildHaul;
 import de.villagerplus.village.VillagerInfo;
 import de.villagerplus.village.Wellbeing;
 import net.fabricmc.fabric.api.event.player.UseEntityCallback;
@@ -19,8 +19,9 @@ import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.SpawnEggItem;
 
-/** Schleichen + Rechtsklick: Geschenke machen (bleibt im Gedaechtnis) bzw. nachfragen, was der Dorfbewohner weiss. */
+/** Player actions for chest access, villager inspection, and direct handoffs. */
 public final class Interactions {
 	private Interactions() {
 	}
@@ -100,44 +101,67 @@ public final class Interactions {
 				VillageMessages.overlay(player, Component.translatable("message.villagerplus.villager_exhausted"));
 				return InteractionResult.FAIL;
 			}
-			if (hand != InteractionHand.MAIN_HAND || !player.isShiftKeyDown() || !(entity instanceof Villager villager)
-				|| !(world instanceof ServerLevel level)) {
-				return InteractionResult.PASS;
-			}
+			if (hand != InteractionHand.MAIN_HAND || !player.isShiftKeyDown() || player.isSpectator()
+				|| !(entity instanceof Villager villager) || !villager.isAlive()) return InteractionResult.PASS;
 			ItemStack held = player.getItemInHand(hand);
+			if (held.is(Items.NAME_TAG) || held.getItem() instanceof SpawnEggItem) return InteractionResult.PASS;
+			// Claim the client action so a usable held item cannot also run its local vanilla interaction.
+			if (world.isClientSide()) return InteractionResult.SUCCESS;
+			if (!(world instanceof ServerLevel level) || !(player instanceof ServerPlayer serverPlayer)
+				|| player.level() != level || villager.level() != level
+				|| !serverPlayer.isWithinEntityInteractionRange(villager.getBoundingBox(), 0.0)) return InteractionResult.FAIL;
 			if (held.isEmpty()) {
 				inspect(level, player, villager);
 				return InteractionResult.SUCCESS;
 			}
-			if (gift(level, player, villager, held)) {
-				return InteractionResult.SUCCESS;
-			}
-			return InteractionResult.PASS;
+			return give(level, serverPlayer, villager, held);
 		});
 	}
 
-	private static boolean gift(ServerLevel level, Player player, Villager villager, ItemStack held) {
+	private static InteractionResult give(ServerLevel level, ServerPlayer player, Villager villager, ItemStack held) {
+		if (!held.isItemEnabled(level.enabledFeatures()) || BuildHaul.isMarkedCargo(held)) {
+			VillageMessages.overlay(player, Component.translatable("message.villagerplus.handoff_reserved"));
+			return InteractionResult.FAIL;
+		}
+		var inventory = villager.getInventory();
+		int offered = Math.min(held.getCount(), inventory.getMaxStackSize(held));
+		ItemStack remainder = inventory.addItem(held.copyWithCount(offered));
+		int accepted = offered - remainder.getCount();
+		if (accepted <= 0) {
+			VillageMessages.overlay(player, Component.translatable("message.villagerplus.handoff_full", villager.getName()));
+			return InteractionResult.FAIL;
+		}
+		ItemStack received = held.copyWithCount(accepted);
+		// A handoff moves real stock even in creative. Only the amount accepted leaves the hand.
+		held.shrink(accepted);
+		player.getInventory().setChanged();
+		boolean gift = rememberGift(player, villager, received);
+		if (gift) {
+			level.sendParticles(ParticleTypes.HAPPY_VILLAGER, villager.getX(), villager.getY() + 1.6, villager.getZ(), 8, 0.4, 0.4, 0.4, 0.0);
+		}
+		VillageMessages.overlay(player, Component.translatable(gift
+			? "message.villagerplus.handoff_gift" : "message.villagerplus.handoff_received",
+			villager.getName(), accepted, received.getHoverName()));
+		return InteractionResult.SUCCESS;
+	}
+
+	private static boolean rememberGift(Player player, Villager villager, ItemStack received) {
 		GossipType type;
 		int amount;
-		if (held.is(Items.DIAMOND)) {
+		if (received.is(Items.DIAMOND)) {
 			type = GossipType.MAJOR_POSITIVE;
 			amount = 4;
-		} else if (held.is(Items.EMERALD)) {
+		} else if (received.is(Items.EMERALD)) {
 			type = GossipType.MINOR_POSITIVE;
 			amount = 8;
-		} else if (held.is(Items.BREAD) || held.is(Items.GOLDEN_CARROT) || held.is(Items.CAKE)) {
+		} else if (received.is(Items.BREAD) || received.is(Items.GOLDEN_CARROT) || received.is(Items.CAKE)) {
 			type = GossipType.MINOR_POSITIVE;
 			amount = 4;
 		} else {
 			return false;
 		}
-		if (!player.getAbilities().instabuild) {
-			held.shrink(1);
-		}
 		villager.getGossips().add(player.getUUID(), type, amount);
 		villager.getAttachedOrCreate(VillagerPlus.MEMORY).gifts.merge(player.getUUID(), 1, Integer::sum);
-		level.sendParticles(ParticleTypes.HAPPY_VILLAGER, villager.getX(), villager.getY() + 1.6, villager.getZ(), 8, 0.4, 0.4, 0.4, 0.0);
-		VillageMessages.overlay(player, Component.translatable("message.villagerplus.villager_thanks"));
 		return true;
 	}
 

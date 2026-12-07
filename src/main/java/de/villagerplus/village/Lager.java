@@ -47,7 +47,7 @@ public final class Lager {
 		}
 		List<BlockPos> out = new ArrayList<>();
 		for (BlockPos p : d.extra.lagerChests) {
-			if (de.villagerplus.world.LoadedColumns.ready(level, p) && level.getBlockState(p).getBlock() instanceof ChestBlock) {
+			if (de.villagerplus.world.LoadedColumns.ready(level, p) && (level.getBlockState(p).getBlock() instanceof ChestBlock || level.getBlockState(p).getBlock() instanceof net.minecraft.world.level.block.BarrelBlock)) {
 				out.add(p);
 			}
 		}

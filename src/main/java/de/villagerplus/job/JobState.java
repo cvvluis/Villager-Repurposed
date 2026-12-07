@@ -57,6 +57,8 @@ public class JobState {
 	}
 	/** B01: next tick a profession may retry replacing its missing work block (not persisted). */
 	public long workBlockIdleUntil;
+	/** Village for a farmer's in-progress crop delivery across work phases. */
+	net.minecraft.core.GlobalPos cropDeliveryVillage;
 	public BlockPos target;
 	BlockPos harvestStand;
 	private java.util.LinkedHashMap<BlockPos, Long> harvestRetry;
@@ -87,7 +89,6 @@ public class JobState {
 	/** Start time for abandoning a drop that cannot be reached. */
 	public long offeredItemTargetSince;
 	/** Expires the item entity claim if this resident becomes unavailable. */
-	public long offeredItemClaimUntil;
 	/** Next bounded check for food in an explicitly assigned chest. */
 	public long nextAssignedMealCheckAt;
 	BlockPos replantTarget;

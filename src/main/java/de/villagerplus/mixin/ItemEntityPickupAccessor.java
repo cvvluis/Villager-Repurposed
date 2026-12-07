@@ -9,7 +9,4 @@ import org.spongepowered.asm.mixin.gen.Accessor;
 public interface ItemEntityPickupAccessor {
 	@Accessor("target")
 	UUID villagerplus$pickupTarget();
-
-	@Accessor("target")
-	void villagerplus$setPickupTarget(UUID target);
 }

@@ -113,6 +113,16 @@ public final class LooseItemPickupChecks {
 				&& count(second, Items.GOLD_INGOT) == 2,
 				"fresh job drops can still be collected without bypassing the player-throw rules");
 
+			ItemEntity reclaimed = drop(level, player, villagerPosition, fixtures);
+			long reclaimAt = now + interval * 4L;
+			checks += check(LooseItemPickup.offerNearby(ctx(level, second, secondState, reclaimAt))
+				&& secondState.offeredItemTarget == reclaimed,
+				"the resident starts walking toward a second player drop");
+			reclaimed.playerTouch(player);
+			checks += check(!reclaimed.isAlive() && JobUtil.count(player.getInventory(), stack -> stack.is(Items.GOLD_INGOT)) == 1
+				&& count(second, Items.GOLD_INGOT) == 2,
+				"a resident's walking claim leaves the player free to recover the exact dropped item");
+
 			ItemEntity disabled = drop(level, player, offerPosition, fixtures);
 			level.getGameRules().set(GameRules.MOB_GRIEFING, false, level.getServer());
 			checks += check(!LooseItemPickup.offerNearby(ctx(level, second, secondState, now + interval * 5L)) && disabled.isAlive(),

@@ -1,6 +1,7 @@
 package de.villagerplus.village;
 
 import com.mojang.authlib.GameProfile;
+import de.villagerplus.VillagerMemory;
 import de.villagerplus.VillagerPlus;
 import de.villagerplus.block.DorftafelBlock;
 import de.villagerplus.block.DorftafelGrossBlock;
@@ -8,6 +9,10 @@ import de.villagerplus.block.DorftafelNameBlockEntity;
 import de.villagerplus.block.ModBlocks;
 import de.villagerplus.build.Palette;
 import de.villagerplus.job.ButcherChecks;
+import de.villagerplus.job.Ctx;
+import de.villagerplus.job.JobManager;
+import de.villagerplus.job.JobUtil;
+import de.villagerplus.job.LooseItemPickup;
 import de.villagerplus.world.LoadedColumns;
 import java.util.List;
 import java.util.Optional;
@@ -259,9 +264,10 @@ public final class DorftafelGrossChecks {
 				"one portable board drops for the entire assembly and its village awaits replacement");
 			check(java.util.Arrays.stream(DorftafelBlock.parts(board, origin)).allMatch(pos ->
 				level.getBlockState(pos).isAir() && level.getBlockState(pos.above()).isAir()), "no lower or upper piece is left behind");
-			ItemStack carried = officialDrops.getFirst().getItem().copy();
+			ItemEntity portableDrop = officialDrops.getFirst();
+			checkPlayerCanRecoverDrop(level, origin, ref, player, portableDrop);
+			ItemStack carried = player.getInventory().getItem(0);
 			ItemStack copied = carried.copy();
-			officialDrops.getFirst().discard();
 
 			VillageData saved = VillageData.CODEC.parse(NbtOps.INSTANCE,
 				VillageData.CODEC.encodeStart(NbtOps.INSTANCE, ref.data()).getOrThrow()).getOrThrow();
@@ -355,6 +361,29 @@ public final class DorftafelGrossChecks {
 			ref.bellEntity().setAttached(VillagerPlus.VILLAGE, ref.data());
 			ref.dirty();
 		}
+	}
+
+	private static void checkPlayerCanRecoverDrop(ServerLevel level, BlockPos origin, VillageRef ref,
+			ServerPlayer player, ItemEntity drop) {
+		var villager = EntityTypes.VILLAGER.spawn(level, origin.south(), EntitySpawnReason.COMMAND);
+		check(villager != null, "a nearby villager can try to collect the new official board drop");
+		try {
+			villager.setNoAi(true);
+			villager.setPos(drop.position().add(0, 0, 1));
+			var context = new Ctx(level, villager, JobManager.state(villager), new VillagerMemory(), ref, level.getGameTime());
+			JobUtil.collectDrops(context, 5, 100);
+			check(drop.isAlive(), "job drop collection leaves the only official board for the player");
+			drop.setNoPickUpDelay();
+			drop.setThrower(player);
+			check(!LooseItemPickup.offerNearby(context) && drop.isAlive(),
+				"villagers also leave the official board alone when a player throws it");
+		} finally {
+			villager.discard();
+		}
+		player.setPos(drop.position());
+		drop.playerTouch(player);
+		check(!drop.isAlive() && player.getInventory().getItem(0).is(ModBlocks.DORFTAFEL_GROSS.asItem()),
+			"the normal item pickup transfers the official board into the player's inventory");
 	}
 
 	private static InteractionResult placeBoardItem(ServerPlayer player, BlockPos target, ItemStack item) {

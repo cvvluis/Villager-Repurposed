@@ -30,6 +30,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.ProblemReporter;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.level.block.Block;
@@ -167,6 +168,12 @@ public final class Board {
 	private static CompoundTag carriedBoard(ItemStack stack) {
 		CustomData data = stack.get(DataComponents.CUSTOM_DATA);
 		return data == null ? new CompoundTag() : data.copyTag().getCompoundOrEmpty(PORTABLE_BOARD);
+	}
+
+	/** Identifies the item that a player needs to restore the official board. */
+	public static boolean isPortableBoard(ItemStack stack) {
+		return stack.getItem() instanceof BlockItem item && item.getBlock() instanceof DorftafelBlock
+			&& !carriedBoard(stack).isEmpty();
 	}
 
 	private static VillageRef destinationVillage(ServerLevel level, BlockPos anchor, BlockState state, CompoundTag carried) {

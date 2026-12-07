@@ -2,6 +2,7 @@ package de.villagerplus.job;
 
 import de.villagerplus.VillagerPlus;
 import de.villagerplus.village.VillageData;
+import de.villagerplus.village.VillageRef;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -10,16 +11,20 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import net.fabricmc.fabric.api.tag.convention.v2.ConventionalBlockTags;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.npc.villager.Villager;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.SimpleContainer;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 
@@ -209,10 +214,13 @@ public final class MiningCycleChecks {
 
 			worker.getInventory().clearContent();
 			worker.getInventory().setItem(0, new ItemStack(Items.IRON_PICKAXE));
+			int expectedCobble = ResourceYield.scale(context, vein, List.of(new ItemStack(Items.COBBLESTONE)))
+				.stream().mapToInt(ItemStack::getCount).sum();
 			check(Mining.breakBlock(context, vein, worker.getInventory().getItem(0))
 				&& level.getBlockState(vein).isAir(), "real pickaxe removes the natural stone block"); checks++;
-			check(JobUtil.count(worker.getInventory(), stack -> stack.is(Items.COBBLESTONE)) == 1,
-				"mined stone yields exactly its real vanilla pickaxe drop"); checks++;
+			check(JobUtil.count(worker.getInventory(), stack -> stack.is(Items.COBBLESTONE)) == expectedCobble,
+				"mined stone yields its configured output exactly once"); checks++;
+			checks += checkOreExcavation(context, origin);
 
 			level.setBlock(origin, Blocks.STONE.defaultBlockState(), 3);
 			VillageData.Mine capacityMine = new VillageData.Mine(origin, 0, 0, origin.getY(), false);
@@ -310,6 +318,53 @@ public final class MiningCycleChecks {
 			if (worker != null) worker.discard();
 			before.forEach((pos, state) -> level.setBlock(pos, state, 2));
 		}
+	}
+
+	private static int checkOreExcavation(Ctx context, BlockPos origin) {
+		ServerLevel level = context.level();
+		BlockPos base = origin.south(10);
+		BlockPos bell = origin.south(14);
+		level.setBlock(bell, Blocks.BELL.defaultBlockState(), Block.UPDATE_ALL);
+		VillageRef ref = new VillageRef(bell, new VillageData(), level.getBlockEntity(bell));
+		BlockPos face = base.east().above(2);
+		BlockPos vein = face.east();
+		BlockPos distant = vein.east(2);
+		for (int x = -1; x <= 1; x++) level.setBlock(base.offset(x, -1, 0), Blocks.STONE.defaultBlockState(), 3);
+		level.setBlock(distant, Blocks.DIAMOND_ORE.defaultBlockState(), 3);
+		level.setBlock(face.above(), Blocks.DIAMOND_ORE.defaultBlockState(), 3);
+		check(Blocks.ANCIENT_DEBRIS.defaultBlockState().is(ConventionalBlockTags.ORES)
+			&& !BuiltInRegistries.BLOCK.getKey(Blocks.ANCIENT_DEBRIS).getPath().endsWith("_ore"),
+			"ancient debris exercises the loaded conventional ore tag without an ore name suffix");
+		Map<Block, Item> vanillaOres = Map.ofEntries(
+			Map.entry(Blocks.COAL_ORE, Items.COAL), Map.entry(Blocks.DEEPSLATE_COAL_ORE, Items.COAL),
+			Map.entry(Blocks.COPPER_ORE, Items.RAW_COPPER), Map.entry(Blocks.DEEPSLATE_COPPER_ORE, Items.RAW_COPPER),
+			Map.entry(Blocks.IRON_ORE, Items.RAW_IRON), Map.entry(Blocks.DEEPSLATE_IRON_ORE, Items.RAW_IRON),
+			Map.entry(Blocks.GOLD_ORE, Items.RAW_GOLD), Map.entry(Blocks.DEEPSLATE_GOLD_ORE, Items.RAW_GOLD),
+			Map.entry(Blocks.REDSTONE_ORE, Items.REDSTONE), Map.entry(Blocks.DEEPSLATE_REDSTONE_ORE, Items.REDSTONE),
+			Map.entry(Blocks.LAPIS_ORE, Items.LAPIS_LAZULI), Map.entry(Blocks.DEEPSLATE_LAPIS_ORE, Items.LAPIS_LAZULI),
+			Map.entry(Blocks.DIAMOND_ORE, Items.DIAMOND), Map.entry(Blocks.DEEPSLATE_DIAMOND_ORE, Items.DIAMOND),
+			Map.entry(Blocks.EMERALD_ORE, Items.EMERALD), Map.entry(Blocks.DEEPSLATE_EMERALD_ORE, Items.EMERALD),
+			Map.entry(Blocks.NETHER_GOLD_ORE, Items.GOLD_NUGGET), Map.entry(Blocks.NETHER_QUARTZ_ORE, Items.QUARTZ),
+			Map.entry(Blocks.ANCIENT_DEBRIS, Items.ANCIENT_DEBRIS));
+		for (Map.Entry<Block, Item> ore : vanillaOres.entrySet()) {
+			context.v().getInventory().clearContent();
+			ItemStack tool = new ItemStack(Items.DIAMOND_PICKAXE);
+			context.v().getInventory().setItem(0, tool);
+			level.setBlock(face, ore.getKey().defaultBlockState(), 3);
+			level.setBlock(vein, ore.getKey().defaultBlockState(), 3);
+			VillageData.Mine mine = new VillageData.Mine(base, Direction.NORTH.get2DDataValue(), 0, base.getY(), false);
+			Mining.dig(context, ref, mine, tool);
+			check(mine.index == 1 && level.getBlockState(face).isAir() && level.getBlockState(vein).isAir()
+				&& JobUtil.count(context.v().getInventory(), stack -> stack.is(ore.getValue())) >= 2,
+				"normal excavation mines and collects both a tunnel ore and an adjoining ore: " + ore.getKey());
+		}
+		check(level.getBlockState(face.above()).is(Blocks.DIAMOND_ORE),
+			"normal excavation keeps adjoining load-bearing roof ore in place");
+		check(level.getBlockState(distant).is(Blocks.DIAMOND_ORE),
+			"normal excavation leaves ore beyond a gap in the vein for another route");
+		check(Mining.mineOutputForKitRoom(new ItemStack(Items.ANCIENT_DEBRIS)),
+			"conventional ore blocks dropped as items can be unloaded with other mine output");
+		return vanillaOres.size() + 4;
 	}
 
 	private static void check(boolean ok, String message) {

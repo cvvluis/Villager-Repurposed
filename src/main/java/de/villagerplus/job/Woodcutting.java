@@ -502,7 +502,8 @@ public final class Woodcutting {
 			setWork(c, work);
 		}
 		BlockState state = level.getBlockState(top);
-		List<ItemStack> drops = Block.getDrops(state, level, top, null, c.v(), new ItemStack(Items.IRON_AXE));
+		List<ItemStack> drops = ResourceYield.scale(c, top,
+			Block.getDrops(state, level, top, null, c.v(), new ItemStack(Items.IRON_AXE)));
 		if (!canFitAllDrops(c.v().getInventory(), drops)) {
 			c.setActivity("braucht freien Inventarplatz für Baumaterial");
 			return true;

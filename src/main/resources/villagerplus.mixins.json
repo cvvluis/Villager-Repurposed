@@ -4,6 +4,7 @@
   "compatibilityLevel": "JAVA_25",
   "mixins": [
     "VillagerMixin",
+    "VillagerInventoryMixin",
     "MineMovementMixin",
     "MaterialStoreContainerMixin",
     "MaterialStoreDirectSetMixin",

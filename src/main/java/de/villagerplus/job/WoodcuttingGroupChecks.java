@@ -83,12 +83,12 @@ public final class WoodcuttingGroupChecks {
 			require(!Woodcutting.isHarvestableTree(level, placedRoot), "placed persistent leaves do not turn a wood structure into a harvestable tree"); checks++;
 
 			Villager oakWorker = spawnWorker(level, oakRoot.west(), workers);
-			long expectedOak = expectedDrops(level, oakWorker, oakRoot, Items.OAK_LOG);
+			long expectedOak = expectedDrops(level, ref, oakWorker, oakRoot, Items.OAK_LOG);
 			data.wanted.clear(); data.wanted.add("minecraft:oak_log#1"); ref.dirty();
 			oakWorker.getInventory().setItem(0, new ItemStack(Items.OAK_SAPLING, 1));
 			WoodcutterWork oakWork = WoodcutterWork.empty().start(oakRoot, "minecraft:oak");
 			oakWorker.setAttached(VillagerPlus.WOODCUTTER_WORK, oakWork);
-			long now = driveTree(level, ref, oakWorker, expectedOak, oakRoot, Blocks.OAK_SAPLING);
+			long now = driveTree(level, ref, oakWorker, oakRoot, Blocks.OAK_SAPLING);
 			require(count(oakWorker, Items.OAK_LOG) == expectedOak && level.getBlockState(oakRoot).is(Blocks.OAK_SAPLING)
 				&& count(oakWorker, Items.OAK_SAPLING) == 0,
 				"oak loot reaches the worker inventory and one matching oak sapling is spent at its stump"); checks++;
@@ -109,11 +109,11 @@ public final class WoodcuttingGroupChecks {
 				"resumed plantation advances two nearby oak sites and charges exactly two real saplings"); checks++;
 
 			Villager spruceWorker = spawnWorker(level, spruceRoot.west(), workers);
-			long expectedSpruce = expectedDrops(level, spruceWorker, spruceRoot, Items.SPRUCE_LOG);
+			long expectedSpruce = expectedDrops(level, ref, spruceWorker, spruceRoot, Items.SPRUCE_LOG);
 			data.wanted.clear(); data.wanted.add("minecraft:spruce_log#1"); ref.dirty();
 			spruceWorker.getInventory().setItem(0, new ItemStack(Items.SPRUCE_SAPLING, 1));
 			spruceWorker.setAttached(VillagerPlus.WOODCUTTER_WORK, WoodcutterWork.empty().start(spruceRoot, "minecraft:spruce"));
-			driveTree(level, ref, spruceWorker, expectedSpruce, spruceRoot, Blocks.SPRUCE_SAPLING, now);
+			driveTree(level, ref, spruceWorker, spruceRoot, Blocks.SPRUCE_SAPLING, now);
 			require(count(spruceWorker, Items.SPRUCE_LOG) == expectedSpruce && level.getBlockState(spruceRoot).is(Blocks.SPRUCE_SAPLING)
 				&& count(spruceWorker, Items.SPRUCE_SAPLING) == 0,
 				"spruce loot and matching sapling are accounted independently from the oak cycle"); checks++;
@@ -216,7 +216,7 @@ public final class WoodcuttingGroupChecks {
 			makeTree(level, obstruction, Blocks.OAK_LOG, Blocks.OAK_LEAVES);
 			makeTree(level, forest, Blocks.OAK_LOG, Blocks.OAK_LEAVES);
 			Villager worker = spawnWorker(level, obstruction.west(), workers);
-			long expectedLogs = expectedDrops(level, worker, obstruction, Items.OAK_LOG);
+			long expectedLogs = expectedDrops(level, ref, worker, obstruction, Items.OAK_LOG);
 			JobState state = JobManager.state(worker);
 			state.woodCheckAt = 0;
 			long now = level.getGameTime() + 5_000;
@@ -471,28 +471,33 @@ public final class WoodcuttingGroupChecks {
 		return worker;
 	}
 
-	private static long expectedDrops(ServerLevel level, Villager worker, BlockPos root, Item item) {
+	private static long expectedDrops(ServerLevel level, VillageRef ref, Villager worker, BlockPos root, Item item) {
+		VillagerMemory memory = worker.getAttached(VillagerPlus.MEMORY);
+		VillagerMemory previewMemory = new VillagerMemory();
+		previewMemory.jobsDone = memory == null ? 0 : memory.jobsDone;
+		Ctx preview = new Ctx(level, worker, new JobState(), previewMemory, ref, level.getGameTime());
 		long count = 0;
-		for (int dy = 0; dy < 4; dy++) {
+		for (int dy = 3; dy >= 0; dy--) {
 			BlockPos pos = root.above(dy);
-			for (ItemStack drop : Block.getDrops(level.getBlockState(pos), level, pos, null, worker, new ItemStack(Items.IRON_AXE)))
+			List<ItemStack> drops = Block.getDrops(level.getBlockState(pos), level, pos, null, worker, new ItemStack(Items.IRON_AXE));
+			for (ItemStack drop : ResourceYield.scale(preview, pos, drops)) {
 				if (drop.is(item)) count += drop.getCount();
+			}
+			previewMemory.jobsDone++;
 		}
 		return count;
 	}
 
-	private static long driveTree(ServerLevel level, VillageRef ref, Villager worker, long expectedLogs, BlockPos root, Block sapling) {
-		return driveTree(level, ref, worker, expectedLogs, root, sapling, level.getGameTime() + 1_000);
+	private static long driveTree(ServerLevel level, VillageRef ref, Villager worker, BlockPos root, Block sapling) {
+		return driveTree(level, ref, worker, root, sapling, level.getGameTime() + 1_000);
 	}
 
-	private static long driveTree(ServerLevel level, VillageRef ref, Villager worker, long expectedLogs, BlockPos root, Block sapling, long now) {
+	private static long driveTree(ServerLevel level, VillageRef ref, Villager worker, BlockPos root, Block sapling, long now) {
 		JobState state = JobManager.state(worker);
 		state.cooldownUntil = now + 24_000;
 		for (int call = 0; call < MAX_CALLS_PER_TREE; call++, now += 6) {
 			Woodcutting.tick(context(level, ref, worker, now));
-			if (level.getBlockState(root).is(sapling)
-				&& count(worker, sapling == Blocks.OAK_SAPLING ? Items.OAK_SAPLING : Items.SPRUCE_SAPLING) == 0
-				&& count(worker, sapling == Blocks.OAK_SAPLING ? Items.OAK_LOG : Items.SPRUCE_LOG) == expectedLogs) return now;
+			if (level.getBlockState(root).is(sapling) && count(worker, sapling.asItem()) == 0) return now;
 		}
 		throw new IllegalStateException("Woodcutting group: live tree cycle exceeded its bounded call budget");
 	}

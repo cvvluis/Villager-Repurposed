@@ -171,7 +171,8 @@ public final class GravelQuarry {
 		BlockState state = c.level().getBlockState(pos);
 		ItemStack toolStack = findTool(c.v().getInventory(), tool);
 		if (toolStack.isEmpty()) { c.st().target = null; Anim.cancelBreaking(c.v()); return false; }
-		List<ItemStack> drops = Block.getDrops(state, c.level(), pos, null, c.v(), toolStack.copy());
+		List<ItemStack> drops = ResourceYield.scale(c, pos,
+			Block.getDrops(state, c.level(), pos, null, c.v(), toolStack.copy()));
 		if (!fits(c.v().getInventory(), drops)) {
 			c.st().target = null;
 			Anim.cancelBreaking(c.v());
@@ -324,7 +325,8 @@ public final class GravelQuarry {
 					|| c.level().getBlockState(pos.above()).getBlock() instanceof net.minecraft.world.level.block.FallingBlock
 					|| !c.level().getBlockState(pos.below()).isFaceSturdy(c.level(), pos.below(), Direction.UP)) continue;
 				BlockState state = c.level().getBlockState(pos);
-				List<ItemStack> drops = Block.getDrops(state, c.level(), pos, null, c.v(), findTool(c.v().getInventory(), shovel).copy());
+				List<ItemStack> drops = ResourceYield.scale(c, pos,
+					Block.getDrops(state, c.level(), pos, null, c.v(), findTool(c.v().getInventory(), shovel).copy()));
 				if (!fits(c.v().getInventory(), drops)) {
 					c.setActivity("wartet auf freien Inventarplatz");
 					return true;

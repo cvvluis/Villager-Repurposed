@@ -554,14 +554,37 @@ public final class StockPolicyChecks {
 				mateHalf.removeItemNoUpdate(27);
 				ref.data().chest = beforePairChest;
 				ref.data().extra.lagerChests.add(privatePairMatePos);
-				pairedMenu.setCarried(new ItemStack(Items.BREAD));
+				setPolicy(ref, "minecraft:bread", 0);
+				pairedMenu.setCarried(new ItemStack(Items.BREAD, 62));
 				pairedMenu.clicked(0, 0, ContainerInput.PICKUP, contributor);
+				pairedMenu.setCarried(new ItemStack(Items.EMERALD, 3));
+				pairedMenu.clicked(27, 0, ContainerInput.PICKUP, contributor);
+				check(passed, pairedMenu.getCarried().isEmpty() && mateHalf.getItem(0).is(Items.BREAD)
+					&& mateHalf.getItem(0).getCount() == 62 && total(mateHalf, Items.BREAD) == 62
+					&& mateHalf.getItem(27).is(Items.EMERALD) && total(mateHalf, Items.EMERALD) == 3,
+					"manual clicks put food and currency into both halves of a registered double warehouse chest even at a zero stock target");
+
+				int playerSlot = pairedMenu.findSlot(contributor.getInventory(), 0).orElseThrow();
+				contributor.getInventory().setItem(0, new ItemStack(Items.BREAD, 5));
+				pairedMenu.clicked(playerSlot, 0, ContainerInput.QUICK_MOVE, contributor);
+				check(passed, contributor.getInventory().getItem(0).isEmpty() && total(mateHalf, Items.BREAD) == 67
+					&& mateHalf.getItem(0).getCount() == 64 && mateHalf.getItem(1).is(Items.BREAD)
+					&& mateHalf.getItem(1).getCount() == 3,
+					"manual shift-click merges into the existing warehouse stack and stores the remainder in an empty slot");
+
+				mateHalf.clearContent();
+				for (int slot = 0; slot < mateHalf.getContainerSize(); slot++) mateHalf.setItem(slot, new ItemStack(Items.STONE, 64));
 				contributor.getInventory().setItem(0, new ItemStack(Items.IRON_PICKAXE));
-				pairedMenu.clicked(pairedMenu.findSlot(contributor.getInventory(), 0).orElseThrow(), 0, ContainerInput.QUICK_MOVE, contributor);
-				check(passed, pairedMenu.getCarried().is(Items.BREAD)
-					&& contributor.getInventory().getItem(0).is(Items.IRON_PICKAXE)
-					&& total(mateHalf, Items.BREAD) == 0 && total(mateHalf, Items.IRON_PICKAXE) == 0,
-					"the same double chest keeps its material-only click and shift-click filters when registered as warehouse overflow");
+				pairedMenu.clicked(playerSlot, 0, ContainerInput.QUICK_MOVE, contributor);
+				check(passed, contributor.getInventory().getItem(0).is(Items.IRON_PICKAXE)
+					&& contributor.getInventory().getItem(0).getCount() == 1 && total(mateHalf, Items.IRON_PICKAXE) == 0
+					&& total(mateHalf, Items.STONE) == mateHalf.getContainerSize() * 64,
+					"a warehouse with every slot full leaves the shift-clicked item in the player's inventory");
+				mateHalf.clearContent();
+				ItemStack warehouseHopperRemainder = HopperBlockEntity.addItem(null, mateHalf, directFood.copy(), null);
+				mateHalf.setItem(27, directFood.copy());
+				check(passed, warehouseHopperRemainder.getCount() == 1 && total(mateHalf, Items.BREAD) == 0,
+					"the warehouse still refuses hopper insertion and direct writes of food after the menu click");
 			} finally {
 				pairedMenu.setCarried(ItemStack.EMPTY);
 				pairedMenu.removed(contributor);
@@ -575,7 +598,9 @@ public final class StockPolicyChecks {
 			ref.data().extra.lagerMore.clear();
 			ref.data().extra.lagerChests.clear();
 			ref.data().extra.lagerChests.add(privateDepotPos);
-			check(passed, !de.villagerplus.village.Lager.materialChests(level, ref).contains(privateDepotPos),
+			check(passed, !de.villagerplus.village.Lager.materialChests(level, ref).contains(privateDepotPos)
+				&& !StockPolicy.isRegisteredMaterialStore(level, privateDepotPos)
+				&& !StockPolicy.isRegisteredMaterialStore(level, privatePairMatePos),
 				"a public saved chest half is excluded when its double-chest partner is privately owned");
 			return passed[0];
 		} finally {

@@ -175,6 +175,10 @@ public final class AutoTest {
 		"caravanr02", "railtransport", "railtransportdispatch", "railmetro", "roads", "roadwork", "roadroute", "equipment",
 		"workblocks", "chestscan", "demolition", "wallconstruction", "houses", "palettefallback", "farmexpand", "itempickup",
 		"mealcycle", "privatechest", "networkdiscovery"};
+	/** Integrated release gate for the current player-facing inventory, storage, mining, board and yield changes. */
+	private static final String[] FEATURE_BUNDLE_64 = {"langkeys", "stockpolicy", "itempickup", "tafelgross", "buildhaul", "templatebuild",
+		"miningcycle", "villagerinventory", "surfacestone", "gravelcycle", "woodcuttinggroup", "woodcutting", "farmexpand",
+		"farmlandrestore", "mealcycle", "foodchain", "privatechest", "housesign"};
 	/** House-site search, 12-block reservation and builder path regressions. */
 	private static final String[] HOUSE_SEARCH = {"builderpaths", "houseplot", "builderchecks", "supply", "planstonesupply"};
 	private static final String[] EQUIPMENT_BUNDLE = {"smithanvil", "equipment"};
@@ -314,6 +318,7 @@ public final class AutoTest {
 					: mode.equals("featurebundle61retry") ? FEATURE_BUNDLE_61_RETRY
 					: mode.equals("featurebundle62") ? FEATURE_BUNDLE_62
 					: mode.equals("featurebundle63") ? FEATURE_BUNDLE_63
+					: mode.equals("featurebundle64") ? FEATURE_BUNDLE_64
 					: mode.equals("housesearch") ? HOUSE_SEARCH
 					: mode.equals("equipmentbundle") ? EQUIPMENT_BUNDLE
 					: mode.equals("nextvisible") ? NEXT_VISIBLE

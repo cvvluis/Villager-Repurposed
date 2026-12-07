@@ -35,7 +35,7 @@ public final class TemplateLibraryChecks {
 
 	public static int run() {
 		checks = 0;
-		String[] types = {"dorfmitte", "gildenhaus_gross", "haus_klein", "lagerhaus", "marktplatz", "rathaus", "schmiede_mittel"};
+		String[] types = {"dorfmitte", "gildenhaus_gross", "haus_klein", "lagerhaus", "lagerhaus_v2", "marktplatz", "rathaus", "schmiede_mittel"};
 		String[] families = {"desert", "plains", "taiga"};
 		for (String type : types) {
 			HouseTemplate shape = null;
@@ -44,7 +44,7 @@ public final class TemplateLibraryChecks {
 				check(t != null, type + "_" + family + " lesbar");
 				List<Step> steps = t.steps(new BlockPos(100, 64, 100), Direction.SOUTH, 100, false, b -> b, false);
 				check(!steps.isEmpty(), type + "_" + family + " hat Schritte");
-				if ("lagerhaus".equals(type)) {
+				if (type.startsWith("lagerhaus")) {
 					HouseTemplate.Bounds bounds = t.bounds(Direction.SOUTH, false);
 					check(bounds.maxX() - bounds.minX() + 1 >= 12 && bounds.maxZ() - bounds.minZ() + 1 >= 9
 						&& bounds.maxY() >= 6, type + "_" + family + " ist ein vollwertiges Lagerhaus-Grundriss-NBT");
@@ -96,6 +96,14 @@ public final class TemplateLibraryChecks {
 		check(TemplateLibrary.family(Identifier.withDefaultNamespace("snowy_taiga")).equals("taiga"), "Taiga erkannt");
 		check(TemplateLibrary.family(Identifier.withDefaultNamespace("plains")).equals("plains"), "Ebene erkannt");
 		check(DoorBlock.class != null, "door");
+		for (String family : families) {
+			List<Step> warehouse = TemplateLibrary.get("lagerhaus_v2", family).steps(origin, Direction.SOUTH, 100, false, b -> b, false);
+			Set<BlockPos> paidDoors = warehouse.stream().filter(step -> step.item() != null && net.minecraft.world.level.block.Block.byItem(step.item()) instanceof DoorBlock).map(Step::pos).collect(java.util.stream.Collectors.toSet());
+			check(warehouse.stream().filter(step -> step.linkedTo() != null).allMatch(step -> paidDoors.contains(step.linkedTo())),
+				"warehouse " + family + " has no orphan door halves");
+			check(warehouse.stream().filter(step -> step.item() == Items.BARREL && step.cost() == 1).count() >= 4,
+				"warehouse " + family + " has paid storage barrels");
+		}
 		localPalettes(origin, families);
 		villageTemplates();
 		return checks;
@@ -330,7 +338,7 @@ public final class TemplateLibraryChecks {
 			"reusing a small/storage origin for a large house replaces its old positive marker and persists the village template");
 		Builder.markStorageTemplatePlan(ref, reused);
 		List<Long> reusedStorageMarkers = ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, List.<Long>of());
-		check(reusedStorageMarkers.contains(reused.asLong()) && !reusedStorageMarkers.contains(~reused.asLong()),
+		check(!reusedStorageMarkers.contains(reused.asLong()) && reusedStorageMarkers.contains(~reused.asLong()),
 			"reusing a large-house origin for storage clears the stale village-template marker");
 		ref.bellEntity().setAttached(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, savedMarkers);
 
@@ -365,19 +373,24 @@ public final class TemplateLibraryChecks {
 			"unmarkierter Alt-Lagerplan bleibt beim Architect-Grundriss nach Cacheverlust");
 
 		d.planOrigin = java.util.Optional.of(newStorage);
+		ref.bellEntity().setAttached(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, List.of(newStorage.asLong()));
+		Builder.forgetStepsForCheck(newStorage);
+		List<Step> v1Storage = Builder.stepsForCheck(level, ref, newStorage, Direction.SOUTH);
+		check(v1Storage != null && v1Storage.size() > 0, "positive legacy warehouse marker loads v1");
+		Builder.forgetStepsForCheck(newStorage);
 		Builder.markStorageTemplatePlan(ref, newStorage);
 		List<Step> storagePreview = Builder.storageTemplatePreviewForCheck(level, ref, newStorage, Direction.SOUTH);
 		Builder.forgetStepsForCheck(newStorage);
 		List<Step> firstStorage = Builder.stepsForCheck(level, ref, newStorage, Direction.SOUTH);
 		List<Step> storageChests = firstStorage == null ? List.of()
 			: firstStorage.stream().filter(step -> step.item() == Items.CHEST).toList();
-		check(ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, List.<Long>of()).contains(newStorage.asLong())
+		check(ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, List.<Long>of()).contains(~newStorage.asLong())
 			&& samePlan(storagePreview, firstStorage) && storageChests.size() == 1 && storageChests.getFirst().cost() == 1
 			&& storageChests.getFirst().make().apply(Blocks.CHEST).getValue(ChestBlock.FACING) == Direction.SOUTH
 			&& firstStorage.stream().anyMatch(step -> Math.abs(step.pos().getX() - newStorage.getX()) > legacyStorageDesign.half()
 				|| Math.abs(step.pos().getZ() - newStorage.getZ()) > legacyStorageDesign.half()),
 			"neues Lager nutzt die groessere NBT-Form mit einer separat bezahlten, funktionsfaehigen Kiste"
-				+ " [marked=" + ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, List.<Long>of()).contains(newStorage.asLong())
+				+ " [marked=" + ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, List.<Long>of()).contains(~newStorage.asLong())
 				+ ",preview=" + (storagePreview == null ? -1 : storagePreview.size()) + ",built=" + (firstStorage == null ? -1 : firstStorage.size())
 				+ ",same=" + samePlan(storagePreview, firstStorage) + ",chests=" + storageChests.size()
 				+ ",facing=" + (storageChests.isEmpty() ? "missing" : storageChests.getFirst().make().apply(Blocks.CHEST).getValue(ChestBlock.FACING))
