@@ -5,6 +5,9 @@
     <a href="https://github.com/cvvluis/Villager-Repurposed/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/cvvluis/Villager-Repurposed?style=for-the-badge&amp;label=Release&amp;labelColor=352C24&amp;color=806044&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNiIgaGVpZ2h0PSIxNiIgdmlld0JveD0iMCAwIDE2IDE2IiBzaGFwZS1yZW5kZXJpbmc9ImNyaXNwRWRnZXMiPjxwYXRoIGZpbGw9IiNjNmE1NzUiIGQ9Ik0xIDNoN2w3IDctNSA1LTktOXoiLz48cGF0aCBmaWxsPSIjNTE0MTMyIiBkPSJNMyA1aDJ2MkgzeiIvPjxwYXRoIGZpbGw9IiNmM2U1YzQiIGQ9Ik02IDRoMmw2IDYtMiAyeiIvPjwvc3ZnPg%3D%3D"></a>
     <a href="https://github.com/cvvluis/Villager-Repurposed/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/cvvluis/Villager-Repurposed?style=for-the-badge&amp;label=Stars&amp;labelColor=352C24&amp;color=96702E&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNiIgaGVpZ2h0PSIxNiIgdmlld0JveD0iMCAwIDE2IDE2IiBzaGFwZS1yZW5kZXJpbmc9ImNyaXNwRWRnZXMiPjxwYXRoIGZpbGw9IiNmZmRiNzciIGQ9Ik03IDBoMnY0aDJ2Mmg1djJoLTN2MmgtMnY1SDl2LTJIN3YySDV2LTVIM1Y4SDBWNmg1VjRoMnoiLz48cGF0aCBmaWxsPSIjZTNhNzM5IiBkPSJNNyA5aDJ2NEg3eiIvPjwvc3ZnPg%3D%3D"></a>
   </p>
+  <p>
+    <a href="https://discord.gg/TbBAy78t2a"><img width="254" alt="Join the cvluis Village Discord" src="https://img.shields.io/badge/Discord-Join%20cvluis%20Village-3744B5?style=for-the-badge&amp;logo=discord&amp;logoColor=white&amp;labelColor=252F7D"></a>
+  </p>
   <img src="docs/assets/villagers-repurposed-logo.png" alt="Villagers: Repurposed" width="460">
   <h3>A living village, block by block.</h3>
   <p>Give Minecraft villages a life of their own — with homes, routines, professions, trade and room to grow.</p>
