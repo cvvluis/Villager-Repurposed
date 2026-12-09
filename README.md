@@ -7,6 +7,8 @@
 
 **Fabric · Minecraft 26.2 · Java 25**
 
+[![Total GitHub Downloads](https://img.shields.io/github/downloads/cvvluis/Villager-Repurposed/total?style=for-the-badge&logo=github&label=Total%20Downloads&color=2ea44f)](https://github.com/cvvluis/Villager-Repurposed/releases)
+
 Villagers: Repurposed turns a village into a small, persistent community. Residents keep homes and personal belongings, follow a daily schedule, take on jobs, trade with neighbours, and build useful places as the village grows. The project is under active development; compatibility and feature status are documented below and in the project docs.
 
 ### Explore
