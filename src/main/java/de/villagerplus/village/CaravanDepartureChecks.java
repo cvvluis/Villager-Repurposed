@@ -1,5 +1,6 @@
 package de.villagerplus.village;
 
+import de.villagerplus.VillagerPlus;
 import de.villagerplus.entity.ModEntities;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -333,12 +334,93 @@ public final class CaravanDepartureChecks {
 				"departure resumes after the unavailable member returns to the active record [ready="
 					+ state.departurePathReady + ", members=" + state.llamas + "]");
 			checks++;
+			state.routeDimension = Network.dim(level);
+			state.routeBell = origin.west(24);
+			state.roadKey = state.routeDimension + state.routeBell.asLong();
+			state.roadCursor = 8;
+			state.routeRelationDelta = 3;
+			state.routeVisitDay = level.getGameTime() / 24000L;
+			Caravan.persistVisitState(level, state);
+			var returnVisit = trader.visitData();
+			BlockPos waitSpot = origin.west(8);
+			trader.setPos(waitSpot.getX() + 0.5, waitSpot.getY(), waitSpot.getZ() + 0.5);
+			trader.setRouteTarget(origin);
+			Caravan.removeActiveStateForChecks(state.trader);
+			Caravan.restoreVisitState(level, trader, returnVisit);
+			state = Caravan.activeStateForChecks(trader.getUUID());
+			var routeSave = net.minecraft.world.level.storage.TagValueOutput.createWithContext(
+				net.minecraft.util.ProblemReporter.DISCARDING, level.registryAccess());
+			trader.saveWithoutId(routeSave);
+			var savedTarget = net.minecraft.world.level.storage.TagValueInput.create(
+				net.minecraft.util.ProblemReporter.DISCARDING, level.registryAccess(), routeSave.buildResult())
+				.read("vp_route_target", BlockPos.CODEC);
+			require(state != null && state.roadCursor == 8 && state.routeRelationDelta == 3
+				&& savedTarget.filter(waitSpot::equals).isPresent(),
+				"restoring a credited paved return keeps the safe off-spawn stand instead of taking a shortcut");
+			checks++;
+			trader.setPos(origin.getX() + 0.5, origin.getY(), origin.getZ() + 0.5);
+			require(!Caravan.continueDepartureWithoutVillage(level, state, trader) && trader.isAlive()
+				&& state.roadCursor == 8 && trader.visitData().travel().roadCursor() == 8
+				&& state.llamas.size() == 2 && state.routeRelationDelta == 3 && !level.hasChunkAt(state.bell),
+				"an unloaded service bell cannot shortcut a credited persisted road leg, even inside local arrival range");
+			checks++;
+			state.roadCursor = Caravan.ROAD_EXIT_REACHED;
+			require(Caravan.packAnimalsAtSpawn(level, state)
+				&& !Caravan.continueDepartureWithoutVillage(level, state, trader) && trader.isAlive()
+				&& trader.visitData().travel().roadCursor() == Caravan.ROAD_EXIT_REACHED
+				&& state.llamas.size() == 2 && state.routeRelationDelta == 3
+				&& count(first, Items.OAK_PLANKS) == 7 && count(second, Items.BRICKS) == 7,
+				"a physically returned linked group keeps its real cargo and deferred credit until authority reloads");
+			checks++;
+			BlockPos destroyedBell = origin.west(11);
+			Caravan.State lost = new Caravan.State(trader.getUUID(), level.dimension(), destroyedBell, origin, -1, state.born);
+			lost.routeDimension = state.routeDimension;
+			lost.routeBell = state.routeBell;
+			lost.routeRelationDelta = state.routeRelationDelta;
+			lost.routeVisitDay = state.routeVisitDay;
+			require(level.hasChunkAt(destroyedBell) && level.getBlockState(destroyedBell).isAir()
+				&& !Caravan.waitingForLinkedReturnAuthority(level, lost),
+				"a loaded destroyed service bell does not create an indefinite linked-authority hold");
+			checks++;
+			// Only the explicit fixture load changes authority here; the earlier hold must not have loaded this chunk.
+			for (BlockPos bellPos : List.of(state.bell, state.routeBell)) {
+				snapshot(level, before, bellPos);
+				level.setBlock(bellPos, Blocks.BELL.defaultBlockState(), 3);
+			}
+			var serviceBell = level.getBlockEntity(state.bell);
+			var returnBell = level.getBlockEntity(state.routeBell);
+			require(serviceBell != null && returnBell != null && !Caravan.waitingForLinkedReturnAuthority(level, state),
+				"explicitly loading both real bell block entities re-establishes the saved visit authority");
+			checks++;
+			Network.save(serviceBell, TradeNetwork.create(state.bell).withLinks(List.of(
+				new TradeNetwork.Link(state.routeDimension, state.routeBell, "origin", 35, true, 2, 0L))));
+			Network.save(returnBell, TradeNetwork.create(state.routeBell).withLinks(List.of(
+				new TradeNetwork.Link(state.routeDimension, state.bell, "service", 32, true, 2, 0L))));
+			var service = new VillageRef(state.bell, serviceBell.getAttachedOrCreate(VillagerPlus.VILLAGE), serviceBell);
+			require(Caravan.recordReturnedLinkedRouteVisit(level, service, state) && state.routeRelationDelta == 0
+				&& Network.of(returnBell).links().getFirst().relation() == 35
+				&& Network.of(returnBell).links().getFirst().lastVisitDay() == state.routeVisitDay
+				&& Network.of(serviceBell).links().getFirst().relation() == 35,
+				"the real loaded origin receives the exact recovered reciprocal credit and only its side changes");
+			checks++;
+			require(Caravan.recordReturnedLinkedRouteVisit(level, service, state)
+				&& Network.of(returnBell).links().getFirst().relation() == 35
+				&& count(first, Items.OAK_PLANKS) == 7 && count(second, Items.BRICKS) == 7,
+				"repeated return settlement never credits twice or touches real donkey cargo");
+			checks++;
+			state.routeRelationDelta = 2;
+			level.setBlock(state.routeBell, Blocks.AIR.defaultBlockState(), 3);
+			require(Caravan.recordReturnedLinkedRouteVisit(level, service, state) && state.routeRelationDelta == 0
+				&& level.getBlockState(state.routeBell).isAir() && Network.of(serviceBell).links().getFirst().relation() == 35
+				&& count(first, Items.OAK_PLANKS) == 7 && count(second, Items.BRICKS) == 7,
+				"a loaded destroyed origin resolves only the impossible credit and leaves the pack and service relation untouched");
+			checks++;
 			var secondCargo = second.getSlot(AbstractHorse.INVENTORY_SLOT_OFFSET + 2);
 			boolean secondEmptied = secondCargo != null && secondCargo.set(ItemStack.EMPTY);
 			Caravan.syncCargoVisual(level, second);
 			require(secondEmptied, "an arrived pack animal can finish with an empty real inventory");
 			checks++;
-			boolean safelyCleaned = Caravan.cleanupForChecks(level, state) && first.isAlive() && second.isAlive()
+			boolean safelyCleaned = Caravan.continueDepartureWithoutVillage(level, state, trader) && first.isAlive() && second.isAlive()
 				&& count(first, Items.OAK_PLANKS) == 7 && count(second, Items.BRICKS) == 0
 				&& first.getLeashHolder() == null && second.getLeashHolder() == null
 				&& state.llamas.isEmpty()

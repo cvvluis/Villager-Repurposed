@@ -300,25 +300,57 @@ public final class RoleCycleChecks {
 
 	private static void guard(ServerLevel level, BlockPos at) {
 		List<Entity> spawned = new ArrayList<>();
+		Map<BlockPos, FixtureCell> nativeStreetCells = new java.util.LinkedHashMap<>();
 		Raid raid = null;
 		Difficulty originalDifficulty = level.getServer().getWorldData().getDifficulty();
 		try {
 			level.getServer().setDifficulty(Difficulty.NORMAL, true);
 			VillageRef ref = Checks090.fixtureForEquipment(level, at);
-			BlockPos post = at.north(4).above(6);
-			column(level, post.below());
-			level.setBlock(post, Blocks.OAK_FENCE.defaultBlockState(), 3);
+			BlockPos post = at.north(4).above(6), towerFeet = post.east(), towerApproach = towerFeet.east();
+			BlockPos unusablePost = at.east(15).above(8);
+			var stone = Blocks.STONE.defaultBlockState();
+			var air = Blocks.AIR.defaultBlockState();
+			nativeStreetCell(level, nativeStreetCells, post, stone, stone, Blocks.OAK_FENCE.defaultBlockState());
+			nativeStreetCell(level, nativeStreetCells, unusablePost, stone, stone, Blocks.SPRUCE_FENCE.defaultBlockState());
+			for (var side : net.minecraft.core.Direction.Plane.HORIZONTAL) {
+				BlockPos potential = post.relative(side);
+				nativeStreetCell(level, nativeStreetCells, potential, potential.equals(towerFeet) ? stone : air, air, air);
+				nativeStreetCell(level, nativeStreetCells, unusablePost.relative(side), air, air, air);
+			}
+			nativeStreetCell(level, nativeStreetCells, towerApproach, stone, air, air);
 			level.setBlock(post.above(), Blocks.LANTERN.defaultBlockState(), 3);
+			level.setBlock(unusablePost.above(), Blocks.LANTERN.defaultBlockState(), 3);
 			BlockPos station = at.west(6);
 			column(level, station.below());
 			Specials.set(ref, Blueprints.STATION, station);
 			BlockPos curve = curvedRoad(level, ref);
 			List<BlockPos> railPath = railPath(level, station);
+			BlockPos nativeStreet = at.south(16);
+			for (int step = -2; step <= 2; step++) {
+				nativeStreetCell(level, nativeStreetCells, nativeStreet.offset(0, 0, step),
+					Blocks.DIRT_PATH.defaultBlockState(), Blocks.STONE.defaultBlockState(), Blocks.AIR.defaultBlockState());
+			}
+			BlockPos unsupportedStreet = at.south(20), wetStreet = at.south(24), grass = at.south(8);
+			nativeStreetCell(level, nativeStreetCells, unsupportedStreet,
+				Blocks.DIRT_PATH.defaultBlockState(), Blocks.AIR.defaultBlockState(), Blocks.AIR.defaultBlockState());
+			nativeStreetCell(level, nativeStreetCells, wetStreet,
+				Blocks.DIRT_PATH.defaultBlockState(), Blocks.STONE.defaultBlockState(), Blocks.WATER.defaultBlockState());
+			nativeStreetCell(level, nativeStreetCells, grass,
+				Blocks.GRASS_BLOCK.defaultBlockState(), Blocks.STONE.defaultBlockState(), Blocks.AIR.defaultBlockState());
 			var posts = GuardDuty.posts(level, ref);
-			check(posts.stream().anyMatch(point -> point.getX() == post.getX() && point.getZ() == post.getZ()), "guard posts include the lantern tower");
-			check(GuardDuty.isTowerPost(level, post) && GuardDuty.isTowerPost(level, post.above()),
-				"a fence post under a lantern (and the cell above it) is recognised as a watchtower post");
-			check(!GuardDuty.isTowerPost(level, at.south(8).above(6)), "an ordinary position is not a tower post");
+			check(posts.contains(nativeStreet), "guard posts include a supported dry native dirt-path street");
+			check(level.getBlockState(unsupportedStreet.below()).is(Blocks.DIRT_PATH)
+				&& level.getBlockState(wetStreet.below()).is(Blocks.DIRT_PATH)
+				&& !level.getFluidState(wetStreet).isEmpty()
+				&& List.of(unsupportedStreet, wetStreet, grass).stream().noneMatch(rejected ->
+					posts.stream().anyMatch(point -> point.getX() == rejected.getX() && point.getZ() == rejected.getZ())),
+				"guard patrol ignores floating and flooded dirt paths and ordinary grass");
+			check(posts.contains(towerFeet) && GuardDuty.isTowerPost(level, towerFeet)
+				&& !posts.contains(post.above(2)) && !GuardDuty.isTowerPost(level, post),
+				"the generated patrol uses real platform feet next to a lantern tower, not its fence or lantern");
+			check(level.getBlockState(unusablePost.above()).is(Blocks.LANTERN) && posts.stream().noneMatch(point ->
+					point.getY() == unusablePost.getY() && point.distManhattan(unusablePost) <= 1),
+				"a lantern and fence with no adjacent supporting platform contribute no tower post");
 			check(GuardDuty.postPauseTicks(true) == GuardDuty.TOWER_WATCH_TICKS && GuardDuty.postPauseTicks(true) > GuardDuty.postPauseTicks(false) * 5,
 				"a guard stays on a tower much longer than at a street post");
 			check(posts.stream().anyMatch(point -> point.distSqr(station) <= 16), "guard posts include the station");
@@ -330,7 +362,28 @@ public final class RoleCycleChecks {
 			check(!GuardDuty.raidNearby(level, at), "an empty raid manager does not trigger a guard alarm");
 			// The villager fixture clears its spawn column; keep it away from the village bell.
 			var guard = villager(level, at.north(2).above(), spawned);
-			JobState patrolState = JobManager.state(guard);
+			JobState patrolState = new JobState();
+			int towerIndex = posts.indexOf(towerFeet);
+			patrolState.patrolIndex = towerIndex;
+			patrolState.lightAt = level.getGameTime() + 1000;
+			guard.teleportTo(towerApproach.getX() + 0.5, towerApproach.getY(), towerApproach.getZ() + 0.5);
+			GuardDuty.work(context(level, ref, guard, patrolState));
+			check(patrolState.patrolIndex == towerIndex && patrolState.cooldownUntil != level.getGameTime() + GuardDuty.TOWER_WATCH_TICKS,
+				"standing one cell outside the actual lookout does not start the long tower watch");
+			guard.teleportTo(towerFeet.getX() + 0.5, towerFeet.getY(), towerFeet.getZ() + 0.5);
+			guard.setOnGround(true);
+			GuardDuty.work(context(level, ref, guard, patrolState));
+			check(patrolState.patrolIndex == (towerIndex + 1) % posts.size()
+				&& patrolState.cooldownUntil == level.getGameTime() + GuardDuty.TOWER_WATCH_TICKS
+				&& patrolState.guardWatchUntil == patrolState.cooldownUntil
+				&& patrolState.activity.contains("hält Ausschau"),
+				"standing in the selected tower post starts its 600-tick watch");
+			JobState towerWatch = patrolState;
+			long waitUntil = towerWatch.guardWatchUntil;
+			check(!GuardDuty.interruptWatchForRaid(context(level, ref, guard, towerWatch))
+				&& towerWatch.cooldownUntil == waitUntil, "a quiet village keeps the entire started tower watch");
+			patrolState = new JobState();
+			checkBlockedTowerRetry(level, ref, guard, posts, towerIndex, towerFeet, towerApproach, nativeStreetCells);
 			int roadPost = -1;
 			for (int i = 0; i < posts.size(); i++) {
 				BlockPos point = posts.get(i);
@@ -344,25 +397,61 @@ public final class RoleCycleChecks {
 			GuardDuty.work(context(level, ref, guard, patrolState));
 			check(patrolState.patrolIndex == (roadPost + 1) % posts.size() && patrolState.activity.contains("patrouilliert"),
 				"guard completes a real road waypoint and advances its patrol cursor");
-			var zombie = EntityTypes.ZOMBIE.create(level, EntitySpawnReason.COMMAND);
-			if (zombie == null) throw new IllegalStateException("Guard role-cycle check could not create a zombie fixture");
-			zombie.setNoAi(true);
-			zombie.setPos(at.east().getX() + 0.5, at.above().getY(), at.east().getZ() + 0.5);
-			spawned.add(zombie);
-			if (!level.addFreshEntity(zombie)) throw new IllegalStateException("Guard role-cycle check could not add its zombie fixture");
-			guard.teleportTo(at.east().getX() + 0.5, at.above().getY(), at.east().getZ() + 0.5);
+			int nativePost = posts.indexOf(nativeStreet);
+			patrolState.patrolIndex = nativePost;
+			GuardDuty.work(context(level, ref, guard, patrolState));
+			check(patrolState.patrolIndex == nativePost && nativeStreet.equals(patrolState.target)
+				&& guard.getBrain().getMemory(MemoryModuleType.WALK_TARGET)
+					.map(walk -> walk.getTarget().currentBlockPosition().equals(nativeStreet)).orElse(false),
+				"guard selects the real dirt path as its walk target rather than skipping it");
+			guard.teleportTo(nativeStreet.getX() + 0.5, nativeStreet.getY(), nativeStreet.getZ() + 0.5);
+			GuardDuty.work(context(level, ref, guard, patrolState));
+			check(patrolState.patrolIndex == (nativePost + 1) % posts.size() && patrolState.activity.contains("patrouilliert"),
+				"guard advances the patrol cursor after reaching the native street");
+			BlockPos combat = at.north(12).above(2);
+			for (int dx = -2; dx <= 2; dx++) for (int dz = -3; dz <= 1; dz++) {
+				nativeStreetCell(level, nativeStreetCells, combat.offset(dx, 0, dz), stone, air, air);
+			}
+			BlockPos wall = combat.east();
+			level.setBlock(wall, stone, 2);
+			level.setBlock(wall.above(), stone, 2);
+			var zombie = guardZombie(level, combat.east(2), spawned);
+			guard.teleportTo(combat.getX() + 0.5, combat.getY(), combat.getZ() + 0.5);
 			JobState state = JobManager.state(guard);
-			state.lightAt = level.getGameTime() + 1000;
+			long combatAt = level.getGameTime();
+			state.lightAt = combatAt + 1000;
+			state.guardPatrolPosts = List.of(nativeStreet);
+			state.guardPatrolPostsCheckAt = combatAt + 1000;
+			state.targetEntity = zombie; // A formerly visible target can move behind a wall.
 			float health = zombie.getHealth();
-			GuardDuty.work(context(level, ref, guard, state));
-			check(zombie.getHealth() < health, "guard hurts a hostile at contact range"
-				+ " [health=" + health + "->" + zombie.getHealth() + ", activity=" + state.activity
-				+ ", selectedFixture=" + (state.targetEntity == zombie) + ", distanceSquared=" + guard.distanceToSqr(zombie)
-				+ ", entityTicking=" + level.isPositionEntityTicking(zombie.blockPosition()) + ", tick=" + level.getGameTime() + "]");
-			check(state.activity.contains("bekämpft"), "guard reports the fight");
+			long cooldown = state.cooldownUntil;
+			long jobs = guard.getAttachedOrCreate(VillagerPlus.MEMORY).jobsDone;
+			check(guard.distanceToSqr(zombie) < 2.4 * 2.4 && !guard.hasLineOfSight(zombie),
+				"combat fixture hides a zombie behind solid blocks but within the old attack range");
+			GuardDuty.work(context(level, ref, guard, state, combatAt));
+			check(zombie.getHealth() == health && state.targetEntity == null && state.cooldownUntil == cooldown
+				&& guard.getAttachedOrCreate(VillagerPlus.MEMORY).jobsDone == jobs && nativeStreet.equals(state.target)
+				&& state.activity.contains("patrouilliert"),
+				"guard abandons a hidden threat and resumes patrol without phantom damage or combat cooldown");
+
+			var visible = guardZombie(level, combat.offset(-1, 0, -2), spawned);
+			float visibleHealth = visible.getHealth();
+			check(guard.distanceToSqr(zombie) < guard.distanceToSqr(visible) && guard.hasLineOfSight(visible),
+				"second fixture zombie is farther away but visible");
+			GuardDuty.work(context(level, ref, guard, state, combatAt + 1));
+			check(zombie.getHealth() == health && visible.getHealth() < visibleHealth,
+				"nearest hidden enemy does not mask a farther visible enemy");
+			visible.discard();
+			spawned.remove(visible);
+
+			level.setBlock(wall, air, 2);
+			level.setBlock(wall.above(), air, 2);
+			GuardDuty.work(context(level, ref, guard, state, combatAt + 22));
+			check(guard.hasLineOfSight(zombie) && zombie.getHealth() < health && state.activity.contains("bekämpft")
+				&& state.cooldownUntil == combatAt + 42,
+				"removing the wall makes the same recovered threat attackable at contact range with normal cooldown");
 			zombie.discard();
 			spawned.remove(zombie);
-
 			BlockPos raidSpawn = at.south(12);
 			column(level, raidSpawn.below());
 			raid = startRaidForCheck(level, at, raidSpawn);
@@ -388,16 +477,101 @@ public final class RoleCycleChecks {
 					+ " [activity=" + state.activity + ", alarmAt=" + state.guardRaidAlarmAt + ", expected=" + (alarmAt + 200)
 					+ ", bellEntity=" + (alarmBellEntity == null ? "null" : alarmBellEntity.getClass().getSimpleName())
 					+ ", shaking=" + bellRinging + "]");
+			JobState ordinaryPause = new JobState();
+			ordinaryPause.cooldownUntil = waitUntil;
+			check(!GuardDuty.interruptWatchForRaid(context(level, ref, guard, ordinaryPause, alarmAt + 1))
+				&& ordinaryPause.cooldownUntil == waitUntil, "an active raid does not erase unrelated rest or work cooldowns");
+			guard.teleportTo(towerFeet.getX() + 0.5, towerFeet.getY(), towerFeet.getZ() + 0.5);
+			guard.setOnGround(true);
+			check(GuardDuty.interruptWatchForRaid(context(level, ref, guard, towerWatch, alarmAt + 1))
+				&& towerWatch.guardWatchUntil == 0L && towerWatch.cooldownUntil == alarmAt + 1
+				&& towerWatch.guardRaidAlarmAt == alarmAt + 201 && towerWatch.activity.contains("Raid-Alarm"),
+				"real raid rings and releases an unfinished watch without waiting for its full 600 ticks");
 			raid.stop();
 			check(!GuardDuty.raidNearby(level, at), "a stopped raid no longer keeps the guard alarm active");
 		} finally {
 			try {
 				if (raid != null) removeRaidForCheck(level, raid);
 				for (Entity entity : spawned) if (entity != null) entity.discard();
+				restoreFixtureCells(level, nativeStreetCells);
 			} finally {
 				level.getServer().setDifficulty(originalDifficulty, true);
 			}
 		}
+	}
+
+	private static net.minecraft.world.entity.monster.Monster guardZombie(ServerLevel level, BlockPos feet, List<Entity> spawned) {
+		var zombie = EntityTypes.ZOMBIE.create(level, EntitySpawnReason.COMMAND);
+		if (zombie == null) throw new IllegalStateException("Guard role-cycle check could not create a zombie fixture");
+		zombie.setNoAi(true);
+		zombie.setPos(feet.getX() + 0.5, feet.getY(), feet.getZ() + 0.5);
+		spawned.add(zombie);
+		if (!level.addFreshEntity(zombie)) throw new IllegalStateException("Guard role-cycle check could not add its zombie fixture");
+		return zombie;
+	}
+
+	private static void nativeStreetCell(ServerLevel level, Map<BlockPos, FixtureCell> saved,
+			BlockPos feet, BlockState path, BlockState support, BlockState body) {
+		level.getChunkAt(feet);
+		for (int y = -2; y <= 1; y++) captureFixtureCell(level, saved, feet.offset(0, y, 0));
+		level.setBlock(feet.below(2), support, 2);
+		level.setBlock(feet.above(), Blocks.AIR.defaultBlockState(), 2);
+		level.setBlock(feet, body, 2);
+		level.setBlock(feet.below(), path, 2);
+	}
+
+	private static void checkBlockedTowerRetry(ServerLevel level, VillageRef ref, Villager guard, List<BlockPos> posts,
+			int towerIndex, BlockPos towerFeet, BlockPos approach, Map<BlockPos, FixtureCell> saved) {
+		var stone = Blocks.STONE.defaultBlockState();
+		var air = Blocks.AIR.defaultBlockState();
+		BlockPos start = approach.east();
+		nativeStreetCell(level, saved, start, stone, air, air);
+		// Block the only same-level approach without removing the marker or invalidating the tower's landing.
+		level.setBlock(approach, stone, 2);
+		level.setBlock(approach.above(), stone, 2);
+		guard.teleportTo(start.getX() + 0.5, start.getY(), start.getZ() + 0.5);
+		guard.setOnGround(true);
+		guard.getNavigation().stop();
+		guard.getBrain().eraseMemory(MemoryModuleType.WALK_TARGET);
+		var blockedRoute = guard.getNavigation().createPath(towerFeet, 0);
+		check(GuardDuty.isTowerPost(level, towerFeet) && (blockedRoute == null || !blockedRoute.canReach()),
+			"the blocked tower remains a real post but the grounded guard has no exact vanilla route");
+
+		JobState retry = new JobState();
+		retry.patrolIndex = towerIndex;
+		long now = level.getGameTime() + 1L;
+		retry.lightAt = now + 5000;
+		retry.idleUntil[0] = now + 25;
+		retry.idleUntil[1] = now + 30;
+		int jobs = guard.getAttachedOrCreate(VillagerPlus.MEMORY).jobsDone;
+		GuardDuty.work(context(level, ref, guard, retry, now));
+		long failedAt = now + 1501L;
+		int nextIndex = (towerIndex + 1) % posts.size();
+		GuardDuty.work(context(level, ref, guard, retry, failedAt));
+		check(retry.patrolIndex == nextIndex && towerFeet.equals(retry.guardDeferredTower)
+			&& retry.target == null && guard.getBrain().getMemory(MemoryModuleType.WALK_TARGET).isEmpty()
+			&& retry.cooldownUntil > failedAt && retry.cooldownUntil < failedAt + GuardDuty.TOWER_WATCH_TICKS
+			&& retry.idleUntil[0] == now + 25 && retry.idleUntil[1] == now + 30
+			&& guard.getAttachedOrCreate(VillagerPlus.MEMORY).jobsDone == jobs && guard.blockPosition().equals(start),
+			"failed tower approach advances without moving, awarding a watch, or extending unrelated job cooldowns");
+		GuardDuty.work(context(level, ref, guard, retry, retry.cooldownUntil + 1));
+		check(posts.get(nextIndex).equals(retry.target)
+			&& guard.getBrain().getMemory(MemoryModuleType.WALK_TARGET)
+				.map(walk -> walk.getTarget().currentBlockPosition().equals(posts.get(nextIndex))).orElse(false),
+			"guard actually leaves the blocked tower target for the next patrol waypoint");
+
+		level.setBlock(approach, air, 2);
+		level.setBlock(approach.above(), air, 2);
+		guard.getNavigation().stop();
+		guard.setOnGround(true);
+		var reopenedRoute = guard.getNavigation().createPath(towerFeet, 0);
+		retry.patrolIndex = towerIndex;
+		GuardDuty.work(context(level, ref, guard, retry, retry.guardPatrolPostsCheckAt));
+		check(reopenedRoute != null && reopenedRoute.canReach() && retry.guardDeferredTower == null
+			&& towerFeet.equals(retry.target) && guard.getAttachedOrCreate(VillagerPlus.MEMORY).jobsDone == jobs,
+			"a normal refresh allows the now reachable tower to be targeted again, without credit before arrival");
+		guard.getNavigation().stop();
+		guard.getBrain().eraseMemory(MemoryModuleType.WALK_TARGET);
 	}
 
 	private static BlockPos curvedRoad(ServerLevel level, VillageRef ref) {

@@ -1,5 +1,6 @@
 package de.villagerplus.job;
 
+import com.mojang.authlib.GameProfile;
 import com.mojang.serialization.JsonOps;
 import de.villagerplus.VillagerPlus;
 import de.villagerplus.VillagerMemory;
@@ -9,30 +10,46 @@ import de.villagerplus.village.Development;
 import de.villagerplus.village.VillageData;
 import de.villagerplus.village.VillageRef;
 import de.villagerplus.village.Villages;
+import de.villagerplus.world.LoadedColumns;
+import de.villagerplus.world.PlacedNaturalLogs;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.Identifier;
+import net.minecraft.network.Connection;
+import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ClientInformation;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.CommonListenerCookie;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.Container;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.npc.villager.Villager;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.context.BlockPlaceContext;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LeavesBlock;
+import net.minecraft.world.level.block.RotatedPillarBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
 
 /** Live group fixture for multi-species tree cycles, exact sapling cost, bounded patch fallback, and protection. */
 public final class WoodcuttingGroupChecks {
@@ -83,12 +100,12 @@ public final class WoodcuttingGroupChecks {
 			require(!Woodcutting.isHarvestableTree(level, placedRoot), "placed persistent leaves do not turn a wood structure into a harvestable tree"); checks++;
 
 			Villager oakWorker = spawnWorker(level, oakRoot.west(), workers);
-			long expectedOak = expectedDrops(level, ref, oakWorker, oakRoot, Items.OAK_LOG);
+			long expectedOak = expectedDrops(level, oakWorker, oakRoot, Items.OAK_LOG);
 			data.wanted.clear(); data.wanted.add("minecraft:oak_log#1"); ref.dirty();
 			oakWorker.getInventory().setItem(0, new ItemStack(Items.OAK_SAPLING, 1));
 			WoodcutterWork oakWork = WoodcutterWork.empty().start(oakRoot, "minecraft:oak");
 			oakWorker.setAttached(VillagerPlus.WOODCUTTER_WORK, oakWork);
-			long now = driveTree(level, ref, oakWorker, oakRoot, Blocks.OAK_SAPLING);
+			long now = driveTree(level, ref, oakWorker, expectedOak, oakRoot, Blocks.OAK_SAPLING);
 			require(count(oakWorker, Items.OAK_LOG) == expectedOak && level.getBlockState(oakRoot).is(Blocks.OAK_SAPLING)
 				&& count(oakWorker, Items.OAK_SAPLING) == 0,
 				"oak loot reaches the worker inventory and one matching oak sapling is spent at its stump"); checks++;
@@ -109,11 +126,11 @@ public final class WoodcuttingGroupChecks {
 				"resumed plantation advances two nearby oak sites and charges exactly two real saplings"); checks++;
 
 			Villager spruceWorker = spawnWorker(level, spruceRoot.west(), workers);
-			long expectedSpruce = expectedDrops(level, ref, spruceWorker, spruceRoot, Items.SPRUCE_LOG);
+			long expectedSpruce = expectedDrops(level, spruceWorker, spruceRoot, Items.SPRUCE_LOG);
 			data.wanted.clear(); data.wanted.add("minecraft:spruce_log#1"); ref.dirty();
 			spruceWorker.getInventory().setItem(0, new ItemStack(Items.SPRUCE_SAPLING, 1));
 			spruceWorker.setAttached(VillagerPlus.WOODCUTTER_WORK, WoodcutterWork.empty().start(spruceRoot, "minecraft:spruce"));
-			driveTree(level, ref, spruceWorker, spruceRoot, Blocks.SPRUCE_SAPLING, now);
+			driveTree(level, ref, spruceWorker, expectedSpruce, spruceRoot, Blocks.SPRUCE_SAPLING, now);
 			require(count(spruceWorker, Items.SPRUCE_LOG) == expectedSpruce && level.getBlockState(spruceRoot).is(Blocks.SPRUCE_SAPLING)
 				&& count(spruceWorker, Items.SPRUCE_SAPLING) == 0,
 				"spruce loot and matching sapling are accounted independently from the oak cycle"); checks++;
@@ -185,6 +202,7 @@ public final class WoodcuttingGroupChecks {
 				&& count(oakWorker, Items.OAK_SAPLING) == 2,
 				"replanting preserves placed wood and nonforest terrain without charging saplings"); checks++;
 			checks += reservedParcelCanopy(level, origin, ref, workers);
+			checks += directlyPlacedLogProtection(level, origin.offset(-13, 1, 8), ref, workers);
 			checks += activePlanSupply(level, origin, ref, workers);
 			return checks;
 		} finally {
@@ -196,6 +214,94 @@ public final class WoodcuttingGroupChecks {
 			if (ref.data().hasPlan()) Builder.cancel(ref, level.getGameTime() + 600);
 			restore(level, before);
 		}
+	}
+
+	private static int directlyPlacedLogProtection(ServerLevel level, BlockPos root, VillageRef ref, List<Villager> workers) {
+		BlockPos middle = root.above(), crown = root.above(2);
+		// Use only positions inside the group's already captured and prepared remote fixture.
+		Map<BlockPos, BlockState> saved = new LinkedHashMap<>();
+		for (BlockPos p : List.of(root.below(), root, middle, crown, crown.above(), crown.north())) {
+			require(LoadedColumns.ready(level, p) && level.getBlockEntity(p) == null && !PlacedNaturalLogs.protectedLog(level, p),
+				"direct-log fixture is loaded, has no block entity, and starts without a prior marker");
+			saved.put(p, level.getBlockState(p));
+		}
+		GameProfile profile = new GameProfile(UUID.randomUUID(), "PlacedLogsFixture");
+		ServerPlayer player = new ServerPlayer(level.getServer(), level, profile, ClientInformation.createDefault());
+		player.connection = new ServerGamePacketListenerImpl(level.getServer(), new Connection(PacketFlow.SERVERBOUND),
+			player, CommonListenerCookie.createInitial(profile, false));
+		player.setPos(Vec3.atBottomCenterOf(root.west(2)));
+		int checks = 0;
+		try {
+			level.setBlock(root.below(), Blocks.GRASS_BLOCK.defaultBlockState(), WORLD_FLAGS);
+			level.setBlock(root, Blocks.AIR.defaultBlockState(), WORLD_FLAGS);
+			level.setBlock(middle, Blocks.OAK_LOG.defaultBlockState(), WORLD_FLAGS);
+			level.setBlock(crown, Blocks.OAK_LOG.defaultBlockState(), WORLD_FLAGS);
+			level.setBlock(crown.above(), Blocks.OAK_LEAVES.defaultBlockState().setValue(LeavesBlock.PERSISTENT, false), WORLD_FLAGS);
+			level.setBlock(crown.north(), Blocks.OAK_LEAVES.defaultBlockState().setValue(LeavesBlock.PERSISTENT, false), WORLD_FLAGS);
+			require(placeOakLog(player, root) && PlacedNaturalLogs.protectedLog(level, root)
+				&& !Woodcutting.isWoodcutterTree(level, root) && Woodcutting.isHarvestableTree(level, root),
+				"successful direct player BlockItem placement is protected even with natural-looking root soil and canopy"); checks++;
+			var chunk = LoadedColumns.full(level, root.getX(), root.getZ());
+			var stored = chunk.getAttached(VillagerPlus.PLACED_NATURAL_LOGS);
+			var persisted = PlacedNaturalLogs.CODEC.parse(JsonOps.INSTANCE,
+				PlacedNaturalLogs.CODEC.encodeStart(JsonOps.INSTANCE, stored).getOrThrow()).getOrThrow();
+			require(persisted.contains(root) && !persisted.contains(middle), "chunk provenance codec preserves this exact placed position only"); checks++;
+			level.setBlock(root, Blocks.OAK_LOG.defaultBlockState().setValue(RotatedPillarBlock.AXIS, Direction.Axis.X), WORLD_FLAGS);
+			require(PlacedNaturalLogs.protectedLog(level, root), "axis change does not lose direct-placement provenance"); checks++;
+			level.setBlock(root, Blocks.SPRUCE_LOG.defaultBlockState(), WORLD_FLAGS);
+			require(PlacedNaturalLogs.protectedLog(level, root), "a conservative log-to-log replacement retains its position mark"); checks++;
+			level.setBlock(root, Blocks.AIR.defaultBlockState(), WORLD_FLAGS);
+			level.setBlock(root, Blocks.OAK_LOG.defaultBlockState(), WORLD_FLAGS);
+			require(!PlacedNaturalLogs.protectedLog(level, root) && Woodcutting.isWoodcutterTree(level, root),
+				"a genuine non-log replacement clears the stale mark, allowing a later unmarked tree"); checks++;
+			require(!placeOakLog(player, root) && !PlacedNaturalLogs.protectedLog(level, root),
+				"failed placement over an occupied natural log does not invent provenance"); checks++;
+			level.setBlock(middle, Blocks.AIR.defaultBlockState(), WORLD_FLAGS);
+			require(placeOakLog(player, middle) && Woodcutting.connectedLogs(level, root).equals(List.of(root)),
+				"woodcutting neither collects a player log nor walks through it to a disconnected log"); checks++;
+
+			Villager worker = spawnWorker(level, root.east(), workers);
+			long start = level.getGameTime() + 1200L;
+			long jobs = worker.getAttachedOrCreate(VillagerPlus.MEMORY).jobsDone;
+			WoodcutterWork pending = WoodcutterWork.empty().start(root, "minecraft:oak").select(crown)
+				.claimRemoval(List.of(new ItemStack(Items.OAK_LOG)), Blocks.OAK_LOG);
+			worker.setAttached(VillagerPlus.WOODCUTTER_WORK, pending);
+			Woodcutting.tick(context(level, ref, worker, start));
+			require(level.getBlockState(crown).is(Blocks.OAK_LOG) && count(worker, Items.OAK_LOG) == 0
+				&& !worker.getAttached(VillagerPlus.WOODCUTTER_WORK).removalPending(),
+				"a saved unconfirmed claim cannot cut through a newly protected connecting trunk or mint compensation"); checks++;
+			worker.setAttached(VillagerPlus.WOODCUTTER_WORK, WoodcutterWork.empty().start(root, "minecraft:oak").select(middle)
+				.claimRemoval(List.of(new ItemStack(Items.OAK_LOG)), Blocks.OAK_LOG));
+			Woodcutting.tick(context(level, ref, worker, start + 1));
+			require(level.getBlockState(middle).is(Blocks.OAK_LOG) && count(worker, Items.OAK_LOG) == 0
+				&& worker.getAttachedOrCreate(VillagerPlus.MEMORY).jobsDone == jobs,
+				"a direct player replacement of the exact pending log survives without unearned drop or job credit"); checks++;
+
+			level.setBlock(middle, Blocks.AIR.defaultBlockState(), WORLD_FLAGS);
+			level.setBlock(middle, Blocks.OAK_LOG.defaultBlockState(), WORLD_FLAGS);
+			worker.setAttached(VillagerPlus.WOODCUTTER_WORK, pending);
+			Woodcutting.tick(context(level, ref, worker, start + 2));
+			require(level.getBlockState(crown).isAir() && worker.getAttached(VillagerPlus.WOODCUTTER_WORK).removalConfirmed(),
+				"normal timber removal commits a real owed receipt after the path is no longer protected"); checks++;
+			level.setBlock(root, Blocks.AIR.defaultBlockState(), WORLD_FLAGS);
+			require(placeOakLog(player, root), "player can change the root after a different log was already cut");
+			Woodcutting.tick(context(level, ref, worker, start + 3));
+			require(level.getBlockState(root).is(Blocks.OAK_LOG) && count(worker, Items.OAK_LOG) == 1
+				&& worker.getAttachedOrCreate(VillagerPlus.MEMORY).jobsDone == jobs + 1
+				&& !worker.getAttached(VillagerPlus.WOODCUTTER_WORK).removalPending(),
+				"an already earned native receipt still pays exactly once when a different root becomes player protected"); checks++;
+			return checks;
+		} finally {
+			for (BlockPos p : List.of(root, middle, crown)) level.setBlock(p, Blocks.AIR.defaultBlockState(), WORLD_FLAGS);
+			for (var entry : saved.entrySet()) level.setBlock(entry.getKey(), entry.getValue(), WORLD_FLAGS);
+		}
+	}
+
+	private static boolean placeOakLog(ServerPlayer player, BlockPos target) {
+		ItemStack item = new ItemStack(Items.OAK_LOG);
+		var hit = new BlockHitResult(Vec3.atBottomCenterOf(target), Direction.UP, target.below(), false);
+		var context = new BlockPlaceContext(player, InteractionHand.MAIN_HAND, item, hit);
+		return ((BlockItem) item.getItem()).place(context).consumesAction();
 	}
 
 	/** Saved outer housing parcel clearance resumes its paid tree cursor and leaves adjacent forest alone. */
@@ -216,7 +322,7 @@ public final class WoodcuttingGroupChecks {
 			makeTree(level, obstruction, Blocks.OAK_LOG, Blocks.OAK_LEAVES);
 			makeTree(level, forest, Blocks.OAK_LOG, Blocks.OAK_LEAVES);
 			Villager worker = spawnWorker(level, obstruction.west(), workers);
-			long expectedLogs = expectedDrops(level, ref, worker, obstruction, Items.OAK_LOG);
+			long expectedLogs = expectedDrops(level, worker, obstruction, Items.OAK_LOG);
 			JobState state = JobManager.state(worker);
 			state.woodCheckAt = 0;
 			long now = level.getGameTime() + 5_000;
@@ -229,6 +335,24 @@ public final class WoodcuttingGroupChecks {
 					+ " [expected=" + obstruction.toShortString() + ", savedRoot=" + resumed.root().map(BlockPos::toShortString).orElse("none")
 					+ ", reserved=" + Woodcutting.isReservedCanopyWork(resumed) + ", parcel=" + parcel.toShortString() + "]"); checks++;
 			worker.setAttached(VillagerPlus.WOODCUTTER_WORK, resumed);
+			Villager helper = spawnWorker(level, obstruction.east(), workers);
+			Ctx helperContext = context(level, ref, helper, now + 1);
+			boolean checkedWithoutMutation;
+			try {
+				checkedWithoutMutation = Woodcutting.findReservedCanopyTree(helperContext) == null
+					&& level.getBlockState(obstruction).is(Blocks.OAK_LOG)
+					&& worker.getAttached(VillagerPlus.WOODCUTTER_WORK) == resumed;
+				// A planting-only queue is not an active claim, even at the exact same root.
+				worker.setAttached(VillagerPlus.WOODCUTTER_WORK, WoodcutterWork.empty()
+					.start(obstruction, "minecraft:oak").finishTree());
+				require(obstruction.equals(Woodcutting.findReservedCanopyTree(helperContext)),
+					"a replant-only queue does not reserve a standing tree in the ready parcel"); checks++;
+			} finally {
+				worker.setAttached(VillagerPlus.WOODCUTTER_WORK, resumed);
+				helper.discard();
+			}
+			require(checkedWithoutMutation,
+				"a second worker cannot select an already claimed parcel tree or alter its held cursor"); checks++;
 			for (int call = 0; call < MAX_CALLS_PER_TREE; call++, now += 6) {
 				Woodcutting.tick(context(level, ref, worker, now));
 				WoodcutterWork progress = worker.getAttachedOrElse(VillagerPlus.WOODCUTTER_WORK, WoodcutterWork.empty());
@@ -471,33 +595,32 @@ public final class WoodcuttingGroupChecks {
 		return worker;
 	}
 
-	private static long expectedDrops(ServerLevel level, VillageRef ref, Villager worker, BlockPos root, Item item) {
-		VillagerMemory memory = worker.getAttached(VillagerPlus.MEMORY);
-		VillagerMemory previewMemory = new VillagerMemory();
-		previewMemory.jobsDone = memory == null ? 0 : memory.jobsDone;
-		Ctx preview = new Ctx(level, worker, new JobState(), previewMemory, ref, level.getGameTime());
+	static long expectedDrops(ServerLevel level, Villager worker, BlockPos root, Item item) {
 		long count = 0;
-		for (int dy = 3; dy >= 0; dy--) {
+		int jobsDone = worker.getAttachedOrCreate(VillagerPlus.MEMORY).jobsDone;
+		// The production cutter works top to bottom and advances the stored job counter after each credited log.
+		for (int dy = 3; dy >= 0; dy--, jobsDone++) {
 			BlockPos pos = root.above(dy);
-			List<ItemStack> drops = Block.getDrops(level.getBlockState(pos), level, pos, null, worker, new ItemStack(Items.IRON_AXE));
-			for (ItemStack drop : ResourceYield.scale(preview, pos, drops)) {
+			var vanillaDrops = Block.getDrops(level.getBlockState(pos), level, pos, null, worker, new ItemStack(Items.IRON_AXE));
+			var seed = ResourceYield.extractionSeed(worker.getUUID(), pos, jobsDone);
+			for (ItemStack drop : ResourceYield.scale(vanillaDrops, de.villagerplus.Config.RESOURCE_YIELD_PERCENT, seed))
 				if (drop.is(item)) count += drop.getCount();
-			}
-			previewMemory.jobsDone++;
 		}
 		return count;
 	}
 
-	private static long driveTree(ServerLevel level, VillageRef ref, Villager worker, BlockPos root, Block sapling) {
-		return driveTree(level, ref, worker, root, sapling, level.getGameTime() + 1_000);
+	private static long driveTree(ServerLevel level, VillageRef ref, Villager worker, long expectedLogs, BlockPos root, Block sapling) {
+		return driveTree(level, ref, worker, expectedLogs, root, sapling, level.getGameTime() + 1_000);
 	}
 
-	private static long driveTree(ServerLevel level, VillageRef ref, Villager worker, BlockPos root, Block sapling, long now) {
+	private static long driveTree(ServerLevel level, VillageRef ref, Villager worker, long expectedLogs, BlockPos root, Block sapling, long now) {
 		JobState state = JobManager.state(worker);
 		state.cooldownUntil = now + 24_000;
 		for (int call = 0; call < MAX_CALLS_PER_TREE; call++, now += 6) {
 			Woodcutting.tick(context(level, ref, worker, now));
-			if (level.getBlockState(root).is(sapling) && count(worker, sapling.asItem()) == 0) return now;
+			if (level.getBlockState(root).is(sapling)
+				&& count(worker, sapling == Blocks.OAK_SAPLING ? Items.OAK_SAPLING : Items.SPRUCE_SAPLING) == 0
+				&& count(worker, sapling == Blocks.OAK_SAPLING ? Items.OAK_LOG : Items.SPRUCE_LOG) == expectedLogs) return now;
 		}
 		throw new IllegalStateException("Woodcutting group: live tree cycle exceeded its bounded call budget");
 	}

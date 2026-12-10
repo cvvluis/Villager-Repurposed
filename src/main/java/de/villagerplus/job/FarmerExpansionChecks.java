@@ -124,10 +124,11 @@ public final class FarmerExpansionChecks {
 			"a completed field wakes the first-pen retry without nearby animals, but no field or no public storage stays blocked");
 		checkVisibleStarterFarmBlueprint();
 		checkPaidStarterFootprint();
-		check(FarmerJob.replantSeedCheatDue(1_000L, 7_000L)
-			&& !FarmerJob.replantSeedCheatDue(1_000L, 6_999L)
-			&& !FarmerJob.replantSeedCheatDue(7_000L, 6_999L),
-			"a missing field seed is replaced only after 6,000 elapsed ticks, including across a saved timer");
+		long seedDeadline = 1_000L + FarmerJob.MISSING_REPLANT_SEED_CHEAT_TICKS;
+		check(FarmerJob.replantSeedCheatDue(1_000L, seedDeadline)
+			&& !FarmerJob.replantSeedCheatDue(1_000L, seedDeadline - 1)
+			&& !FarmerJob.replantSeedCheatDue(seedDeadline, seedDeadline - 1),
+			"a missing field seed is replaced only after the configured elapsed wait, including across a saved timer");
 		BlockPos site = ref.bell().offset(50, 0, 50);
 		Map<BlockPos, BlockState> before = new LinkedHashMap<>();
 		BlockPos[] privateFoodChestPos = {null};
@@ -539,12 +540,12 @@ public final class FarmerExpansionChecks {
 			seedWaitReload.load(TagValueInput.create(ProblemReporter.DISCARDING, level.registryAccess(), seedWaitSave.buildResult()));
 			check(FarmerJob.replantSeedWaitStartedAt(seedWaitReload, bareCell, actionTime) == seedWaitStarted,
 				"the elapsed seed-shortage timer survives villager NBT reload");
-			actionTime = seedWaitStarted + 5_999L;
+			actionTime = seedWaitStarted + FarmerJob.MISSING_REPLANT_SEED_CHEAT_TICKS - 1;
 			state.replantCheckAt = 0;
 			check(!FarmerJob.replantBareSoilForChecks(new Ctx(level, seedWaitReload, state, memory, ref, actionTime))
 				&& level.getBlockState(bareCell).isAir(),
 				"a field is not seeded for free before the full shortage wait has elapsed");
-			actionTime = seedWaitStarted + 6_000L;
+			actionTime = seedWaitStarted + FarmerJob.MISSING_REPLANT_SEED_CHEAT_TICKS;
 			state.replantCheckAt = 0;
 			boolean emergencySeeded = FarmerJob.replantBareSoilForChecks(new Ctx(level, seedWaitReload, state, memory, ref, actionTime));
 			check(emergencySeeded && level.getBlockState(bareCell).is(Blocks.WHEAT)
@@ -552,7 +553,7 @@ public final class FarmerExpansionChecks {
 				&& JobUtil.count(seedWaitReload.getInventory(), stack -> stack.is(Items.WHEAT_SEEDS)) == 0
 				&& Balance.storage(level, ref).stream().mapToInt(chest ->
 					JobUtil.count(chest, stack -> stack.is(Items.WHEAT_SEEDS))).sum() == 0,
-				"after a persistent 6,000-tick shortage the bare cell gets one age-zero crop without charging or duplicating seed");
+				"after a persistent shortage the bare cell gets one age-zero crop without charging or duplicating seed");
 			seedWaitReload.discard();
 			BlockPos protectedCell = actual.offset(0, 0, -1);
 			level.setBlock(protectedCell, Blocks.AIR.defaultBlockState(), 3);

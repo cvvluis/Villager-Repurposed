@@ -155,6 +155,65 @@ public final class StoneEconomyChecks {
 				&& worker.getBrain().getMemory(MemoryModuleType.WALK_TARGET).isPresent(),
 				"G12 after the allowance the resident gives up the mine trip and walks to the village street, no teleport (moved " + moved + ", now at " + worker.blockPosition() + ")"); checks++;
 
+			// A real navigation path reaches the exact free portal pad, not merely its neighborhood.
+			var blocks = net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
+			for (int dx = -11; dx <= 2; dx++) for (int dz = -6; dz <= 6; dz++) {
+				var feet = entrance.offset(dx, 0, dz);
+				level.getChunk(feet);
+				level.setBlock(feet.below(), net.minecraft.world.level.block.Blocks.STONE.defaultBlockState(), 3);
+				for (int dy = 0; dy <= 3; dy++) level.setBlock(feet.above(dy), blocks, 3);
+			}
+			BlockPos recoveryStart = entrance.west(9).south();
+			worker.setPos(Vec3.atBottomCenterOf(recoveryStart));
+			worker.setOnGround(true);
+			worker.getNavigation().stop();
+			worker.getBrain().eraseMemory(MemoryModuleType.WALK_TARGET);
+			worker.getBrain().eraseMemory(MemoryModuleType.PATH);
+			Mining.resetApproachForTest();
+			long portalTime = v + 10_000L;
+			double portalRange = worker.position().distanceToSqr(Vec3.atBottomCenterOf(entrance));
+			boolean recovered = false;
+			for (long dt = 0; dt <= 400 && !recovered; dt += 100)
+				recovered = Mining.approachStalled(ctx(level, worker, state, memory, ref, portalTime + dt), portalRange, mine);
+			var installed = worker.getNavigation().getPath();
+			var walkPortal = worker.getBrain().getMemory(MemoryModuleType.WALK_TARGET);
+			check(recovered && worker.blockPosition().equals(recoveryStart) && installed != null && !installed.isDone()
+				&& installed.canReach() && walkPortal.isPresent()
+				&& installed.getEndNode().asBlockPos().equals(walkPortal.get().getTarget().currentBlockPosition()),
+				"portal recovery installs the exact proven path without changing worker coordinates"); checks++;
+			check(worker.getBrain().getMemory(MemoryModuleType.PATH).isEmpty(),
+				"the mod leaves Brain's path memory under vanilla control"); checks++;
+			var sink = new net.minecraft.world.entity.ai.behavior.MoveToTargetSink();
+			check(sink.tryStart(level, worker, level.getGameTime())
+				&& worker.getNavigation().getPath() == installed
+				&& worker.getBrain().getMemory(MemoryModuleType.PATH).orElse(null) == installed,
+				"vanilla navigation reuses the already proven portal path by identity"); checks++;
+			worker.getNavigation().tick();
+			check(worker.getMoveControl().hasWanted() && worker.blockPosition().equals(recoveryStart),
+				"the portal path drives the real move controller rather than teleporting"); checks++;
+			sink.doStop(level, worker, level.getGameTime());
+
+			// Remove the free waiting pads by raising their floor beyond the portal's safe height range.
+			// The separate no-lane test above covers a walker's inaccessible terrace.
+			var blockedPads = new java.util.LinkedHashMap<BlockPos, net.minecraft.world.level.block.state.BlockState>();
+			for (int slot = 0; slot < Mining.WAITING_STAND_COUNT; slot++) {
+				BlockPos pad = Mining.mineWaitingStand(level, mine, slot);
+				if (pad == null) continue;
+				BlockPos pillar = new BlockPos(pad.getX(), entrance.getY() + 3, pad.getZ());
+				blockedPads.put(pillar, level.getBlockState(pillar));
+				level.setBlock(pillar, net.minecraft.world.level.block.Blocks.STONE.defaultBlockState(), 3);
+			}
+			Mining.resetApproachForTest();
+			boolean closed = false;
+			for (long dt = 0; dt <= 400 && !closed; dt += 100)
+				closed = Mining.approachStalled(ctx(level, worker, state, memory, ref, portalTime + 1_000 + dt), portalRange, mine);
+			var failedWalk = worker.getBrain().getMemory(MemoryModuleType.WALK_TARGET);
+			check(closed && !blockedPads.isEmpty() && worker.blockPosition().equals(recoveryStart)
+				&& worker.getNavigation().getPath() == null
+				&& (failedWalk.isEmpty() || !failedWalk.get().getTarget().currentBlockPosition().equals(installed.getTarget())),
+				"recovery with no safe portal pad falls back without installing the old route or teleporting"); checks++;
+			blockedPads.forEach((p, block) -> level.setBlock(p, block, 3));
+
 			// 7. Residents set back on the street do not pile up on one block: a second one finds a free stand beside the first.
 			BlockPos streetSpot = de.villagerplus.build.Builder.villageReturn(level, bell);
 			other = EntityTypes.VILLAGER.create(level, EntitySpawnReason.COMMAND);

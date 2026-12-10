@@ -49,6 +49,7 @@ public final class VillagerInfoChecks {
 				&& lines.stream().anyMatch(line -> line.startsWith("Stimmung|")),
 				"hunger and mood remain visible when the villager has no active walk target");
 			checkAdditionalMaterialDemand(level, villager, origin);
+			checkSingleStockPass();
 			checkPrivateChestOwnership(level, villager, memory, origin);
 			if (player == null) {
 				check(lines.contains("Ruf bei dir|neutral (0)|-1"),
@@ -67,11 +68,32 @@ public final class VillagerInfoChecks {
 			String first = bounded.lines().get(0);
 			check(first.startsWith("Bestand|") && first.endsWith("|42") && first.codePointCount(0, first.length()) <= InfoResponse.MAX_LINE_CODE_POINTS,
 				"bounded long values preserve the label and progress suffix for the client renderer");
-			return player == null ? 24 : 22;
+			return player == null ? 26 : 24;
 		} finally {
 			villager.discard();
 			Wellbeing.forget(villager.getUUID());
 		}
+	}
+
+	private static void checkSingleStockPass() {
+		int[] reads = {0};
+		var chest = new net.minecraft.world.SimpleContainer(9) {
+			@Override public ItemStack getItem(int slot) {
+				reads[0]++;
+				return super.getItem(slot);
+			}
+		};
+		chest.setItem(0, new ItemStack(Items.BRICKS, 3));
+		chest.setItem(1, new ItemStack(Items.BRICKS, 7));
+		chest.setItem(2, new ItemStack(Items.OAK_PLANKS, 4));
+		chest.setItem(3, new ItemStack(Items.EMERALD, 12));
+		reads[0] = 0;
+		var requested = java.util.Set.of("minecraft:bricks", "minecraft:oak_planks", "minecraft:glass",
+			"minecraft:stone", "bricks", "minecraft:vp_missing_fixture");
+		var stock = VillagerInfo.countRequestedStock(List.of(chest), requested);
+		check(stock.equals(java.util.Map.of("minecraft:bricks", 10L, "bricks", 10L, "minecraft:oak_planks", 4L)),
+			"one pass preserves summed counts, legacy unqualified IDs and only requested known materials");
+		check(reads[0] == 9, "five valid requests require only nine reads for nine slots, not forty-five");
 	}
 
 	private static void checkAdditionalMaterialDemand(ServerLevel level, Villager villager, BlockPos origin) {

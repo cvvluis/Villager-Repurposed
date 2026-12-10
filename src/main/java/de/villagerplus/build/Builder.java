@@ -13,6 +13,8 @@ import de.villagerplus.village.Lager;
 import de.villagerplus.village.Wealth;
 import de.villagerplus.village.Sites;
 import de.villagerplus.village.Roads;
+import de.villagerplus.village.Specials;
+import de.villagerplus.village.ZonePolicy;
 import de.villagerplus.village.VillageData;
 import de.villagerplus.village.VillageRef;
 import de.villagerplus.village.SiteSearchDiagnostics;
@@ -77,6 +79,8 @@ import net.minecraft.world.phys.AABB;
 public final class Builder {
 	private static final Map<Long, VillageStyle> STYLES = new HashMap<>();
 	private static final Map<Long, List<Step>> STEPS = new HashMap<>();
+	// Distinguish abandoned repairs from an intact building (empty) or an unloaded footprint (null).
+	private static final List<Step> INVALID_REPAIR = java.util.Collections.unmodifiableList(List.of());
 
 	/**
 	 * Cobblestone pieces (blocks, stairs and slabs counted one each) the paid steps of the plan at {@code origin} still ask for from
@@ -115,7 +119,7 @@ public final class Builder {
 	}
 
 	private static final Map<Long, String> PLAN_DIAGNOSTICS = new HashMap<>();
-	private static final Map<Long, Optional<HouseTemplate>> TEMPLATES = new HashMap<>();
+	private static final HouseTemplateSelectionCache TEMPLATES = new HouseTemplateSelectionCache();
 	private static final long STUCK_TICKS = 36000L;
 	private static final int FARM_PLAN_RETRY_TICKS = 40;
 	/** The first pen follows the starter field at the same minimum village size as the first farm. */
@@ -141,6 +145,7 @@ public final class Builder {
 	static final int MAX_PROJECT_STAFFING_CANDIDATES = 8;
 	private static final int MAX_PROJECT_STAFFING_STAND_PROBES = 8;
 	private static final int PUBLIC_STOCK_SCAN_BLOCKS_PER_TICK = 128;
+	private static final int PUBLIC_STOCK_EMPTY_SPANS_PER_TICK = 32;
 	private static final int PUBLIC_STOCK_SOURCES_PER_TICK = 8;
 	private static final int MAX_PUBLIC_STOCK_SOURCES = 64;
 	private static final int PUBLIC_STOCK_BUILDING_VOLUME = 19 * 11 * 19;
@@ -285,6 +290,8 @@ public final class Builder {
 		if (planSiteConflicts(ref, candidatePlan, anchor)) { SITE_REJECT[7]++; return null; }
 		if (needsNaturalHousePreparation(type, variant, false)
 			&& fittingHouseLotBounds(ref, anchor, candidatePlan, variant, false) == null) { SITE_REJECT[8]++; return null; }
+		if (SchoolEntranceAdmission.applies(type,variant) && SchoolEntranceAdmission.inspect(c.level(),ref,anchor,outward,candidatePlan).status()
+			== SchoolEntranceAdmission.Status.BLOCKED) return null;
 		if (!routeConnected(c, ref, anchor)) { SITE_REJECT[9]++; return null; }
 		return anchor;
 	}
@@ -787,6 +794,60 @@ public final class Builder {
 			: Architect.designForPlan(kindOf(type), variant);
 	}
 
+	static Architect.Design designForCivicSearch(String type, int variant) {
+		return Blueprints.GRANARY.equals(type) && Architect.isCompactGranaryVariant(variant)
+			? Architect.designForPlan(Architect.Kind.GRANARY, variant, true) : designForPlan(type, variant);
+	}
+
+	static boolean compactGranaryMarked(VillageRef ref, BlockPos origin) {
+		return ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.COMPACT_GRANARY_PLANS, List.<BlockPos>of()).contains(origin);
+	}
+
+	static void markCompactGranary(VillageRef ref, BlockPos origin, boolean enabled) {
+		var attachment = de.villagerplus.VillagerPlus.COMPACT_GRANARY_PLANS;
+		List<BlockPos> prior = ref.bellEntity().getAttachedOrElse(attachment, List.<BlockPos>of());
+		if (prior.contains(origin) == enabled) return;
+		List<BlockPos> next = new ArrayList<>(prior);
+		if (enabled) next.add(origin.immutable());
+		else next.remove(origin);
+		if (next.isEmpty()) ref.bellEntity().removeAttached(attachment);
+		else ref.bellEntity().setAttached(attachment, List.copyOf(next));
+		ref.dirty();
+	}
+
+	private static Architect.Design designForSavedBuilding(VillageRef ref, String type, int variant, BlockPos origin) {
+		return Blueprints.GRANARY.equals(type) && compactGranaryMarked(ref, origin)
+			? Architect.designForPlan(Architect.Kind.GRANARY, variant, true) : designForPlan(type, variant);
+	}
+
+	private static int storedGranaryTotal(VillageData d, BlockPos origin, ConstructionSite site) {
+		return Blueprints.GRANARY.equals(d.planType) && site != null && site.origin().equals(origin) && !site.phaseEnds().isEmpty()
+			? site.phaseEnds().getLast() : 0;
+	}
+
+	/** Legacy prototype saves could use the material bit for either shape; accept only the unique saved size. */
+	static Architect.Design recoverGranaryDesign(VillageRef ref, VillageData d, BlockPos origin, Direction dir,
+			Palette palette, ConstructionSite site) {
+		Architect.Design regular = designForPlan(d.planType, d.planVariant);
+		Architect.Design compact = Architect.designForPlan(Architect.Kind.GRANARY, d.planVariant, true);
+		int expected = storedGranaryTotal(d, origin, site);
+		if (expected > 0 && d.planStep > expected) return null;
+		if (compactGranaryMarked(ref, origin))
+			return (expected == 0 || Architect.build(compact, palette, origin, dir).size() == expected) ? compact : null;
+		if (expected == 0 || !Architect.isCompactGranaryVariant(d.planVariant)) return regular;
+		boolean fullMatches = Architect.build(regular, palette, origin, dir).size() == expected;
+		boolean compactMatches = Architect.build(compact, palette, origin, dir).size() == expected;
+		if (fullMatches == compactMatches) return null;
+		if (compactMatches) markCompactGranary(ref, origin, true);
+		return compactMatches ? compact : regular;
+	}
+
+	private static boolean tracksGranaryShape(VillageRef ref, VillageData data, BlockPos origin) {
+		return Blueprints.GRANARY.equals(data.planType) && !REPAIRS.contains(origin.asLong())
+			&& (compactGranaryMarked(ref, origin) || storedGranaryTotal(data, origin,
+				ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.CONSTRUCTION, null)) > 0);
+	}
+
 	/** Catalog houses use bit 0 only when source-free; bit 1 remains the material-substitution marker. */
 	static int newPlanVariant(String type, long seed) {
 		return type.equals(Blueprints.HOUSE) ? HouseDesignCatalog.newPlanVariant(Architect.sizeTier(seed), seed)
@@ -840,7 +901,7 @@ public final class Builder {
 		int generated = type.equals(Blueprints.HOUSE) && HouseDesignCatalog.usesCatalog(variant, hasLegacySource)
 			? HouseDesignCatalog.siteHalf(design) : design.half();
 		return Blueprints.STORAGE.equals(type) && storageTemplateAvailable()
-			? Math.max(generated, storageTemplateHalf()) : generated;
+			? storageTemplateHalf() : generated;
 	}
 
 	static int siteHeadroom(String type, int variant, Architect.Design design) {
@@ -851,20 +912,25 @@ public final class Builder {
 		int generated = type.equals(Blueprints.HOUSE) && HouseDesignCatalog.usesCatalog(variant, hasLegacySource)
 			? HouseDesignCatalog.siteHeadroom(design) : design.headroom();
 		return Blueprints.STORAGE.equals(type) && storageTemplateAvailable()
-			? Math.max(generated, storageTemplateHeadroom()) : generated;
+			? storageTemplateHeadroom() : generated;
 
 	}
 
 	private static final String STORAGE_TEMPLATE = "lagerhaus";
 	private static final String STORAGE_TEMPLATE_V2 = "lagerhaus_v2";
+	private static final String STORAGE_TEMPLATE_V3 = "lagerhaus_v3";
+
+	private static String newStorageTemplateType() {
+		return TemplateLibrary.has(STORAGE_TEMPLATE_V3) ? STORAGE_TEMPLATE_V3 : STORAGE_TEMPLATE_V2;
+	}
 
 	private static boolean storageTemplateAvailable() {
-		return TemplateLibrary.has(STORAGE_TEMPLATE);
+		return TemplateLibrary.has(newStorageTemplateType());
 	}
 
 	/** The shipped storage NBT is larger than the old generated shed; reserve its real, rotated footprint. */
 	private static int storageTemplateHalf() {
-		HouseTemplate template = TemplateLibrary.get(STORAGE_TEMPLATE, "plains");
+		HouseTemplate template = TemplateLibrary.get(newStorageTemplateType(), "plains");
 		if (template == null) return 0;
 		int half = 0;
 		for (Direction direction : Direction.Plane.HORIZONTAL) {
@@ -878,13 +944,29 @@ public final class Builder {
 	}
 
 	private static int storageTemplateHeadroom() {
-		HouseTemplate template = TemplateLibrary.get(STORAGE_TEMPLATE, "plains");
+		HouseTemplate template = TemplateLibrary.get(newStorageTemplateType(), "plains");
 		return template == null ? 0 : template.bounds(Direction.SOUTH, false).maxY() + 2;
 	}
 
 	private static boolean storageTemplatePlanMarked(VillageRef ref, BlockPos origin) {
+		if (storageTemplateV3(ref, origin)) return true;
 		List<Long> markers = ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, List.<Long>of());
 		return markers.contains(origin.asLong()) || markers.contains(~origin.asLong());
+	}
+
+	static boolean storageTemplateV3(VillageRef ref, BlockPos origin) {
+		return ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.WAREHOUSE_V3_PLANS, List.<BlockPos>of()).contains(origin);
+	}
+
+	private static void setStorageTemplateV3(VillageRef ref, BlockPos origin, boolean enabled) {
+		List<BlockPos> prior = ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.WAREHOUSE_V3_PLANS, List.<BlockPos>of());
+		if (prior.contains(origin) == enabled) return;
+		List<BlockPos> next = new ArrayList<>(prior);
+		if (enabled) next.add(origin.immutable());
+		else next.remove(origin);
+		if (next.isEmpty()) ref.bellEntity().removeAttached(de.villagerplus.VillagerPlus.WAREHOUSE_V3_PLANS);
+		else ref.bellEntity().setAttached(de.villagerplus.VillagerPlus.WAREHOUSE_V3_PLANS, List.copyOf(next));
+		ref.dirty();
 	}
 
 	private static boolean storageTemplateV2(VillageRef ref, BlockPos origin) {
@@ -896,12 +978,14 @@ public final class Builder {
 		return markers.contains(origin.asLong()) || markers.contains(~origin.asLong());
 	}
 
-	/** A complemented marker selects v2 for storage; positive markers preserve the original saved NBT. */
+	/** Persist v3 independently; keep reading the old positive and complemented markers as v1 and v2. */
 	static void markStorageTemplatePlan(VillageRef ref, BlockPos origin) {
 		List<Long> next = new ArrayList<>(ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, List.<Long>of()));
 		// The marker predates typed NBT choices: normalize both encodings when a site is reused across plan types.
 		next.removeIf(marker -> marker == origin.asLong() || marker == ~origin.asLong());
-		next.add(~origin.asLong());
+		boolean v3 = STORAGE_TEMPLATE_V3.equals(newStorageTemplateType());
+		if (!v3) next.add(~origin.asLong());
+		setStorageTemplateV3(ref, origin, v3);
 		ref.bellEntity().setAttached(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, List.copyOf(next));
 		ref.dirty();
 	}
@@ -913,16 +997,18 @@ public final class Builder {
 
 	private static List<Step> storageTemplateSteps(ServerLevel level, VillageRef ref, BlockPos origin, Direction dir,
 			boolean requireMarked, Palette palette) {
-		if (!storageTemplateAvailable() || requireMarked && !storageTemplatePlanMarked(ref, origin)) return null;
-		String templateType = !requireMarked || storageTemplateV2(ref, origin) ? STORAGE_TEMPLATE_V2 : STORAGE_TEMPLATE;
+		if (requireMarked && !storageTemplatePlanMarked(ref, origin)) return null;
+		String templateType = !requireMarked ? newStorageTemplateType() : storageTemplateV3(ref, origin)
+			? STORAGE_TEMPLATE_V3 : storageTemplateV2(ref, origin) ? STORAGE_TEMPLATE_V2 : STORAGE_TEMPLATE;
 		List<Step> template = previewTemplateSteps(level, ref, origin, dir, templateType, palette);
-		return addPaidTemplateStorageChest(template, origin, dir);
+		// In v3 the reachable fitted barrels are the entire public storage; the aisle stays clear.
+		return STORAGE_TEMPLATE_V3.equals(templateType) ? template : addPaidTemplateStorageChest(template, origin, dir);
 	}
 
 	static List<Step> storageTemplatePreviewForCheck(ServerLevel level, VillageRef ref, BlockPos origin, Direction dir) {
 		List<Step> preview = storageTemplateSteps(level, ref, origin, dir, false);
 		if (preview == null || preview.isEmpty()) return preview;
-		Container publicStock = de.villagerplus.village.Lager.combined(level, ref);
+		Container publicStock = de.villagerplus.village.Lager.constructionStock(level, ref);
 		return fenceWindows(preview, 0, windowStock(publicStock, null, List.of(), Items.GLASS),
 			windowStock(publicStock, null, List.of(), Items.GLASS_PANE), true);
 	}
@@ -1017,9 +1103,9 @@ public final class Builder {
 		}
 		Palette palette = Palette.ofIds(b.palette());
 		if (palette == null) {
-			palette = PALETTES.computeIfAbsent(b.origin().asLong(), k -> Palette.detect(level, ref.bell(), v));
+			palette = PALETTES.computeIfAbsent(b.origin().asLong(), k -> Palette.inferUnsavedLegacyPalette(level, ref.bell(), v));
 		}
-		return Architect.build(designForPlan(b.type(), b.variant()), palette, b.origin(), Direction.from2DDataValue(b.dir()));
+		return Architect.build(designForSavedBuilding(ref, b.type(), b.variant(), b.origin()), palette, b.origin(), Direction.from2DDataValue(b.dir()));
 	}
 
 	/** Candidate bed pairs reconstructed only from the saved design of a completed mod-owned house. */
@@ -1033,7 +1119,7 @@ public final class Builder {
 			Architect.Design saved = designForPlan(Blueprints.HOUSE, building.variant());
 			if (saved == null) return List.of();
 			Palette palette = Palette.ofIds(building.palette());
-			if (palette == null) palette = Palette.detect(level, ref.bell(), null, building.variant() >>> 2, building.origin());
+			if (palette == null) palette = Palette.inferUnsavedLegacyPalette(level, ref.bell(), null, building.variant() >>> 2, building.origin());
 			if (palette == null) return List.of();
 			Architect.Design twoBeds = new Architect.Design(saved.kind(), saved.hw(), saved.hd(), saved.wallH(),
 				saved.ridgeAlongPerp(), saved.overhang(), saved.useBase(), saved.frameBeams(), saved.halfTimber(),
@@ -1067,6 +1153,30 @@ public final class Builder {
 		return tick(c, mason, null, -1, false);
 	}
 
+	/** Admit one optional, fully funded lookout without replacing or preempting an existing project. */
+	public static boolean requestWatchDeck(ServerLevel level, VillageRef ref, BlockPos center, Direction uphill) {
+		if (level == null || ref == null || center == null || uphill == null || uphill.getAxis().isVertical()
+			|| center.distSqr(ref.bell()) > 48.0 * 48.0
+			|| ref.data().hasPlan() || !ref.data().buildProjects.isEmpty() || Specials.has(ref, Blueprints.WATCH_DECK)
+			|| !de.villagerplus.world.LoadedColumns.ready(level, ref.bell())
+			|| level.getBlockEntity(ref.bell()) != ref.bellEntity()) return false;
+		Container stock = Lager.constructionStock(level, ref);
+		var plan = WatchDeckLayout.atCenter(null, center, uphill);
+		Map<Item, Integer> costs = WatchDeckLayout.requiredItems(plan);
+		if (stock == null || costs.entrySet().stream().anyMatch(entry ->
+				JobUtil.count(stock, stack -> stack.is(entry.getKey())) < entry.getValue())) return false;
+		if (!WatchDeckSites.admissible(level, ref, center, uphill)) return false;
+		VillageData d = ref.data();
+		List<String> wanted = costs.entrySet().stream()
+			.map(entry -> BuiltInRegistries.ITEM.getKey(entry.getKey()) + "#" + entry.getValue()).sorted().toList();
+		d.putBuildProject(new VillageData.BuildProject(Blueprints.WATCH_DECK, center, uphill.get2DDataValue(), 0, 0,
+			Optional.empty(), level.getGameTime(), Optional.empty(), 0L, wanted, VillageData.ProjectHaul.empty(),
+			Optional.empty(), Optional.empty(), Optional.of(boundsOf(plan.steps())), false, false));
+		d.syncPrimaryProjectView();
+		ref.dirty();
+		return true;
+	}
+
 	private static boolean tick(Ctx c, boolean mason, BlockPos requestedOrigin, int standSlot, boolean helper) {
 		VillageRef ref = c.village();
 		if (ref == null) return helper ? false : tickProject(c, mason,
@@ -1074,7 +1184,7 @@ public final class Builder {
 		VillageData data = ref.data();
 		migrateLegacyProjects(c, ref, data);
 		reconcileProjectManifests(c, ref, data);
-		Container box = Lager.combined(c.level(), ref);
+		Container box = Lager.constructionStock(c.level(), ref);
 		if (!helper && cleanOneAbandonedSite(c, ref, data, box)) return true;
 		if (!helper) retryUnstaffedProjectOwner(c, ref, data, box);
 
@@ -1213,7 +1323,7 @@ public final class Builder {
 			return true;
 		}
 		// Gebaut wird aus Dorfkiste UND Lager (gemeinsam gezaehlt und bezahlt).
-		Container box = Lager.combined(c.level(), ref);
+		Container box = Lager.constructionStock(c.level(), ref);
 		if (box == null) {
 			de.villagerplus.dev.G02SupplyTrace.stage(c, "builder-skipped", "village storage unavailable");
 			return false;
@@ -1265,12 +1375,34 @@ public final class Builder {
 			if (helper && (d.planType.equals(Blueprints.WALL) || helperSite == null
 				|| !helperSite.origin().equals(d.planOrigin.orElseThrow()))) return false;
 			boolean setupHaulOnly = helper && !helperSite.prepared();
+			BlockPos planOrigin = d.planOrigin.orElseThrow();
+			boolean buildingRepair = buildingRepair(d, planOrigin);
+			List<Step> preparedSteps = null;
+			if (buildingRepair) {
+				preparedSteps = stepsFor(c.level(), ref, planOrigin, Direction.from2DDataValue(d.planDir), c);
+				if (preparedSteps == INVALID_REPAIR) {
+					if (!helper) {
+						why = "keine gueltige Ausbesserung am gespeicherten Gebaeude";
+						abort(d, ref, c.now());
+					}
+					return false;
+				}
+				if (preparedSteps == null) {
+					if (!helper) d.wanted.clear();
+					return false;
+				}
+				if (d.planStep >= preparedSteps.size()) {
+					boolean complete = !helper && d.planStep == preparedSteps.size();
+					if (complete) finish(c, ref, planOrigin);
+					return complete;
+				}
+			}
 			List<Villager> currentResidents = !helper && mason ? villagers(c.level(), ref) : List.of();
 			String pendingSpecial = !helper && mason ? nextSpecial(ref, currentResidents.size()) : null;
 			// A house whose persisted cursor has reached the end is waiting only for its
 			// street connection. Do not abort it for a stale progress timer, preempt it
 			// for a new milestone, request materials, or navigate back to a work stand.
-			if (!helper && d.planType.equals(Blueprints.HOUSE) && !REPAIRS.contains(d.planOrigin.orElseThrow().asLong())) {
+			if (!helper && d.planType.equals(Blueprints.HOUSE) && !buildingRepair) {
 				BlockPos house = d.planOrigin.orElseThrow();
 				List<Step> houseSteps = stepsFor(c.level(), ref, house, Direction.from2DDataValue(d.planDir), c);
 				if (houseSteps != null && d.planStep >= houseSteps.size()) {
@@ -1279,7 +1411,7 @@ public final class Builder {
 					return true;
 				}
 			}
-			boolean fullStoreNeedsExpansion = !helper && mason && d.planStep == 0 && !d.planType.equals(Blueprints.STORAGE)
+			boolean fullStoreNeedsExpansion = !helper && mason && !buildingRepair && d.planStep == 0 && !d.planType.equals(Blueprints.STORAGE)
 				&& !JobUtil.hasEmptySlot(box) && Development.needsStorage(box, d, c.level()) && storageFree(c, ref);
 			boolean firstPublicStorageMissing = firstPublicStorageMissing(c.level(), d);
 			boolean needHouse = false;
@@ -1296,7 +1428,9 @@ public final class Builder {
 				ref.dirty();
 				return false;
 			}
-			if (!helper && c.now() - d.planProgress > STUCK_TICKS && d.wanted.isEmpty()) {
+			if (!helper && c.now() - d.planProgress > STUCK_TICKS && d.wanted.isEmpty()
+				&& !(tracksGranaryShape(ref, d, d.planOrigin.orElseThrow())
+					&& stepsFor(c.level(), ref, d.planOrigin.orElseThrow(), Direction.from2DDataValue(d.planDir), c) == null)) {
 				// Haengender Auftrag (Platz nicht erreichbar, Chunk entladen ...): aufgeben.
 				abort(d, ref, c.now());
 				return false;
@@ -1312,19 +1446,18 @@ public final class Builder {
 					return false;
 				}
 			}
-			List<Step> preparedSteps = null;
 			if (!d.planType.equals(Blueprints.WALL)) {
-				BlockPos origin = d.planOrigin.orElseThrow();
+				BlockPos origin = planOrigin;
 				Direction dir = Direction.from2DDataValue(d.planDir);
-				preparedSteps = stepsFor(c.level(), ref, origin, dir, c);
-				if (helper && preparedSteps == null) return false;
-				if ((preparedSteps == null || preparedSteps.isEmpty()) && templateRepair(ref, d, origin)) {
-					if (preparedSteps == null) return false;
-					if (!helper && preparedSteps.isEmpty()) {
-						finish(c, ref, origin);
-						return true;
-					}
+				if (Blueprints.WATCH_DECK.equals(d.planType)
+					&& (!WatchDeckLayout.loaded(c.level(), origin, dir)
+						|| !WatchDeckSites.stillReserved(c.level(), ref, origin, dir))) {
+					c.setActivity("wartet auf einen freien Aussichtsbauplatz");
+					return false;
 				}
+				if (!buildingRepair) preparedSteps = stepsFor(c.level(), ref, origin, dir, c);
+				if (preparedSteps == null && (helper || tracksGranaryShape(ref, d, origin))) return false;
+				if (pauseProtectedPlanCursor(c, ref, origin, preparedSteps)) return false;
 				if (!helper && d.planType.equals(Blueprints.FARM) && preparedSteps != null
 					&& !stageFarmSeeds(box, siteStock, preparedSteps, d.planStep, c.level())) {
 					c.setActivity("wartet auf bezahlbares Saatgut für das Feld");
@@ -1390,7 +1523,7 @@ public final class Builder {
 							List<String> priorManifest = List.copyOf(cargoManifest);
 							boolean hauled;
 							try {
-								hauled = de.villagerplus.job.BuildHaul.tick(c, origin, deliveryStand, List.copyOf(d.wanted), true, siteStock);
+								hauled = de.villagerplus.job.BuildHaul.tick(c, origin, deliveryStand, List.copyOf(d.wanted), true, siteStock, !siteReady ? exactUpperCursorNeed(c, origin, preparedSteps, siteStock, priorManifest) : null);
 							} finally {
 								List<String> reconciled = de.villagerplus.job.BuildHaul.manifest(c, origin, priorManifest);
 								cargoManifest.clear();
@@ -1406,6 +1539,9 @@ public final class Builder {
 								return true;
 							}
 						}
+						// An owner with the needed timber can finish its physical trip while a public-stock scan is still warming.
+						if (!helper && !siteReady && Blueprints.STORAGE.equals(d.planType)
+								&& resumeWarehouseTimber(c, d.wanted, box)) return true;
 						PublicStockStage stage = stageSpecialBuildingStock(c, ref, d.wanted);
 						if (stage == PublicStockStage.MOVED) {
 							d.planProgress = c.now();
@@ -1457,7 +1593,7 @@ public final class Builder {
 						// Stall = same step and same open demand for a long time, even while a supplier keeps looking busy
 						// (e.g. endlessly searching a tree that never yields what the plan needs).
 						long stallKey = d.planOrigin.map(BlockPos::asLong).orElse(0L);
-						if (!helper) {
+						if (!helper && !Blueprints.WATCH_DECK.equals(d.planType)) {
 							String stallSignature = d.planType + "|" + d.planVariant + "|" + d.planStep + "|" + String.join(",", d.wanted);
 							PlanStall stall = observePlanStall(PLAN_STALLS.get(stallKey), stallSignature, c.now());
 							PLAN_STALLS.put(stallKey, stall);
@@ -1529,7 +1665,7 @@ public final class Builder {
 			d.wanted.clear();
 			ref.dirty();
 		}
-		if (c.now() < c.st().buildCheckAt) {
+		if (c.now() < c.st().buildCheckAt && !(mason && de.villagerplus.job.WallFunding.readyToRecheck(c.level(), ref, box))) {
 			return holdForSpecial(c, ref, mason);
 		}
 		c.st().buildCheckAt = c.now() + 600;
@@ -1956,7 +2092,13 @@ public final class Builder {
 		BlockPos refundStand = null;
 		for (VillageData.BuildProject candidate : data.buildProjects.stream()
 			.filter(VillageData.BuildProject::cleanupOnly)
-			.sorted(Comparator.comparingLong((VillageData.BuildProject project) -> project.origin().asLong())).toList()) {
+			// A persisted cleanup cursor's progress is the last attempt. Rotating it behind
+			// older work prevents a blocked lower-origin scaffold from starving later sites.
+			.sorted(Comparator.comparingLong(VillageData.BuildProject::progress)
+				.thenComparingLong(project -> project.origin().asLong())).toList()) {
+			// A second mason in this same level tick must not repeat the just-tested
+			// occupancy scan, even if it is the only remaining cleanup cursor.
+			if (candidate.progress() == c.now()) continue;
 			List<String> candidateManifest = de.villagerplus.job.BuildHaul.manifest(c, candidate.origin(), candidate.cargoManifest());
 			boolean candidateHasCargo = !de.villagerplus.job.BuildHaul.inTransit(candidateManifest).isEmpty();
 			boolean candidateOwnerCanRefund = candidate.owner().filter(c.v().getUUID()::equals).isPresent();
@@ -2428,17 +2570,29 @@ public final class Builder {
 		VillageData data = ref.data();
 		migrateLegacyProjects(c, ref, data);
 		VillageData.BuildProject project = data.buildProject(origin).orElse(null);
-		if (project == null || !project.active()
-			|| (!Blueprints.FARM.equals(project.type()) && !supportsConstructionHaul(project))) return false;
+		if (project == null || !project.active()) return false;
+		boolean standaloneDeck = Blueprints.WATCH_DECK.equals(project.type());
+		if (!Blueprints.FARM.equals(project.type()) && !standaloneDeck && !supportsConstructionHaul(project)) return false;
+		BlockPos workerPos = c.v().blockPosition();
+		if (c.st().waitsForConstructionStand(c.level(), origin, workerPos, project.step(), c.now())) return false;
+		// A paid watch deck deliberately has no scaffold/workbench attachment. Its real in-transit cargo
+		// still needs the ordinary delivery path, but only to the same valid, loaded reserved deck.
+		Direction direction = Direction.from2DDataValue(project.dir());
+		if (standaloneDeck && (!WatchDeckLayout.loaded(c.level(), origin, direction)
+				|| !WatchDeckSites.stillReserved(c.level(), ref, origin, direction))) return false;
 		Container stock = siteStock(project);
 		List<String> manifest = new ArrayList<>(de.villagerplus.job.BuildHaul.manifest(c, origin, project.cargoManifest()));
 		loadProjectView(ref, data, project);
 		try {
 			Direction dir = Direction.from2DDataValue(project.dir());
 			List<Step> steps = stepsFor(c.level(), ref, origin, dir, c);
-			if (steps == null) return false;
+			if (steps == null || steps.isEmpty()) return false;
 			BlockPos stand = workStand(c, origin, dir, steps, villageGroundY(c.level(), ref.bell()) - 12);
-			if (stand == null) return false;
+			if (stand == null) {
+				c.st().noteConstructionStandMiss(c.level(), origin, workerPos, project.step(), c.now());
+				return false;
+			}
+			c.st().clearConstructionStandMiss();
 			return de.villagerplus.job.BuildHaul.tick(c, origin, stand, List.of(), true, stock);
 		} finally {
 			try {
@@ -2456,7 +2610,7 @@ public final class Builder {
 		VillageRef ref = c.village();
 		if (ref == null || !eligibleBuildHelper(c.level(), ref, c.v())) return false;
 		VillageData data = ref.data();
-		retryUnstaffedProjectOwner(c, ref, data, Lager.combined(c.level(), ref));
+		retryUnstaffedProjectOwner(c, ref, data, Lager.constructionStock(c.level(), ref));
 		VillageData.BuildProject owned = ownedProjectForWorker(data.buildProjects, c.v().getUUID());
 		if (teamBuildProject(owned)) return tick(c, true, owned.origin(), 0, false);
 		Map<java.util.UUID, BuildCrewAssignment> assignments = buildCrewAssignments(c.level(), ref, data);
@@ -2593,7 +2747,7 @@ public final class Builder {
 			de.villagerplus.dev.G02SupplyTrace.stage(c, "supply-strip-plan-logs", c.st().activity);
 			return true;
 		}
-		Container combined = Lager.combined(c.level(), ref);
+		Container combined = Lager.constructionStock(c.level(), ref);
 		var materialWait = PlanMaterialWait.forPlan(ref.data(), combined == null ? box : combined,
 			de.villagerplus.village.Specials.has(ref, Blueprints.KITCHEN));
 		if (!ref.data().extra.planMaterialWait.equals(materialWait)) {
@@ -2679,7 +2833,8 @@ public final class Builder {
 		Container stoneStock = combined == null ? box : combined;
 		boolean needsFurnaceNow = de.villagerplus.job.PlanStoneSupply.needsFurnace(c.level(), ref.data(), stoneStock);
 		if (needsFurnaceNow) stoneTrace(c, "Ofen noetig, Bestand Bruchstein=" + JobUtil.count(stoneStock, st0 -> st0.is(Items.COBBLESTONE)));
-		boolean furnaceBusy = needsFurnaceNow && de.villagerplus.job.Workstation.ensurePlanStoneFurnace(c);
+		boolean furnaceBusy = (needsFurnaceNow || de.villagerplus.job.Workshop.hasPlanAnvilOre(c, box))
+			&& de.villagerplus.job.Workstation.ensurePlanStoneFurnace(c);
 		if (needsFurnaceNow) stoneTrace(c, "Ofen-Ergebnis=" + furnaceBusy + ", Aktivitaet='" + c.st().activity + "', needsCobble="
 			+ de.villagerplus.job.PlanStoneSupply.needsCobble(c.level(), ref.data(), stoneStock));
 		if (furnaceBusy) {
@@ -2768,19 +2923,21 @@ public final class Builder {
 	 * ordinary work cycle runs. This also keeps concurrent builders from choosing one another's claimed tree.
 	 */
 	public static BlockPos selectPlanWoodTree(ServerLevel level, VillageRef ref, Villager worker, Set<String> demandedLogs) {
+		if (level == null || ref == null || worker == null || demandedLogs == null || demandedLogs.isEmpty()) return null;
 		int nearRadius = de.villagerplus.job.Woodcutting.searchRadius(true);
+		var claims = de.villagerplus.job.Woodcutting.ordinaryTreeClaims(level, worker, level.getGameTime());
 		// Order: protected village footprint respected near, then only buildings protected near, then the same further out.
-		BlockPos tree = selectPlanWoodTree(level, ref, worker, demandedLogs, nearRadius, false);
-		if (tree == null) tree = selectPlanWoodTree(level, ref, worker, demandedLogs, nearRadius, true);
-		if (tree == null) tree = selectPlanWoodTree(level, ref, worker, demandedLogs, de.villagerplus.job.Woodcutting.EXTENDED_PLAN_RADIUS, false);
-		if (tree == null) tree = selectPlanWoodTree(level, ref, worker, demandedLogs, de.villagerplus.job.Woodcutting.EXTENDED_PLAN_RADIUS, true);
+		BlockPos tree = selectPlanWoodTree(level, ref, worker, demandedLogs, nearRadius, false, claims);
+		if (tree == null) tree = selectPlanWoodTree(level, ref, worker, demandedLogs, nearRadius, true, claims);
+		if (tree == null) tree = selectPlanWoodTree(level, ref, worker, demandedLogs, de.villagerplus.job.Woodcutting.EXTENDED_PLAN_RADIUS, false, claims);
+		if (tree == null) tree = selectPlanWoodTree(level, ref, worker, demandedLogs, de.villagerplus.job.Woodcutting.EXTENDED_PLAN_RADIUS, true, claims);
 		// Only when even the wide search finds no matching tree does the nearest other species decide the village's wood.
 		if (tree == null && lastWrongStem != null && ref != null) de.villagerplus.village.VillageAdmin.noteNearestLog(ref, lastWrongStem);
 		return tree;
 	}
 
-	private static BlockPos selectPlanWoodTree(ServerLevel level, VillageRef ref, Villager worker, Set<String> demandedLogs, int radius, boolean relaxed) {
-		if (level == null || ref == null || worker == null || demandedLogs == null || demandedLogs.isEmpty()) return null;
+	private static BlockPos selectPlanWoodTree(ServerLevel level, VillageRef ref, Villager worker, Set<String> demandedLogs, int radius,
+			boolean relaxed, de.villagerplus.job.Woodcutting.OrdinaryTreeClaims claims) {
 		BlockPos center = worker.blockPosition();
 		var village = Development.bounds(level, ref);
 		var sites = relaxed ? de.villagerplus.job.Woodcutting.buildingSites(level, ref) : null;
@@ -2790,33 +2947,45 @@ public final class Builder {
 		int seenLogs = 0, inVillage = 0, wrongSpecies = 0, notHarvestable = 0, blocked = 0, unreachable = 0, unloaded = 0, noWayBack = 0, deferred = 0;
 		long nearestWrong = Long.MAX_VALUE;
 		String nearestWrongStem = null;
-		for (int dx = -radius; dx <= radius; dx++) for (int dz = -radius; dz <= radius; dz++) {
-			long distance = (long)dx * dx + (long)dz * dz;
-			int x = center.getX() + dx, z = center.getZ() + dz;
-			if (!de.villagerplus.world.LoadedColumns.readyChunk(level, x >> 4, z >> 4)) continue;
-			int y = de.villagerplus.world.LoadedColumns.heightOrMinY(level, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z) - 1;
-			if (Math.abs(y - center.getY()) > 24 || !level.getBlockState(probe.set(x, y, z)).is(BlockTags.OVERWORLD_NATURAL_LOGS)) continue;
-			int baseY = y;
-			while (y - baseY < 48 && level.getBlockState(probe.set(x, baseY - 1, z)).is(BlockTags.LOGS)) baseY--;
-			BlockPos root = new BlockPos(x, baseY, z);
-			seenLogs++;
-			if (!planTreeNeighborhoodLoaded(level, root)) { unloaded++; continue; }
-			if (relaxed ? de.villagerplus.job.Woodcutting.nearSite(sites, root)
-				: root.getX() >= village.minX() && root.getX() <= village.maxX() && root.getY() >= village.minY() && root.getY() <= village.maxY()
-					&& root.getZ() >= village.minZ() && root.getZ() <= village.maxZ()) { inVillage++; continue; }
-			if (!de.villagerplus.job.Woodcutting.matchesRequestedLog(level.getBlockState(root).getBlock(), demandedLogs)) {
-				wrongSpecies++;
-				if (distance < nearestWrong && de.villagerplus.job.Woodcutting.isHarvestableTree(level, root)) {
-					String logPath = BuiltInRegistries.BLOCK.getKey(level.getBlockState(root).getBlock()).getPath();
-					if (logPath.endsWith("_log")) {
-						nearestWrong = distance;
-						nearestWrongStem = logPath.substring(0, logPath.length() - "_log".length());
-					}
+		var chunkSource = level.getChunkSource();
+		for (int dx = -radius; dx <= radius; dx++) {
+			int x = center.getX() + dx;
+			int cachedChunkZ = Integer.MIN_VALUE;
+			net.minecraft.world.level.chunk.LevelChunk chunk = null;
+			for (int dz = -radius; dz <= radius; dz++) {
+				int z = center.getZ() + dz;
+				int chunkZ = z >> 4;
+				if (chunkZ != cachedChunkZ) {
+					chunk = chunkSource.getChunkNow(x >> 4, chunkZ);
+					cachedChunkZ = chunkZ;
 				}
-				continue;
+				if (chunk == null) continue;
+				long distance = (long)dx * dx + (long)dz * dz;
+				// Raw height is the top occupied cell, as in heightOrMinY minus one for a full column.
+				int y = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+				if (Math.abs(y - center.getY()) > 24 || !level.getBlockState(probe.set(x, y, z)).is(BlockTags.OVERWORLD_NATURAL_LOGS)) continue;
+				int baseY = y;
+				while (y - baseY < 48 && level.getBlockState(probe.set(x, baseY - 1, z)).is(BlockTags.LOGS)) baseY--;
+				BlockPos root = new BlockPos(x, baseY, z);
+				seenLogs++;
+				if (!planTreeNeighborhoodLoaded(level, root)) { unloaded++; continue; }
+				if (relaxed ? de.villagerplus.job.Woodcutting.nearSite(sites, root)
+					: root.getX() >= village.minX() && root.getX() <= village.maxX() && root.getY() >= village.minY() && root.getY() <= village.maxY()
+						&& root.getZ() >= village.minZ() && root.getZ() <= village.maxZ()) { inVillage++; continue; }
+				if (!de.villagerplus.job.Woodcutting.matchesRequestedLog(level.getBlockState(root).getBlock(), demandedLogs)) {
+					wrongSpecies++;
+					if (distance < nearestWrong && de.villagerplus.job.Woodcutting.isHarvestableTree(level, root)) {
+						String logPath = BuiltInRegistries.BLOCK.getKey(level.getBlockState(root).getBlock()).getPath();
+						if (logPath.endsWith("_log")) {
+							nearestWrong = distance;
+							nearestWrongStem = logPath.substring(0, logPath.length() - "_log".length());
+						}
+					}
+					continue;
+				}
+				if (de.villagerplus.job.Woodcutting.treeUnreachable(worker.getUUID(), root, level.getGameTime())) { unreachable++; continue; }
+				candidates.add(root.immutable());
 			}
-			if (de.villagerplus.job.Woodcutting.treeUnreachable(worker.getUUID(), root, level.getGameTime())) { unreachable++; continue; }
-			candidates.add(root.immutable());
 		}
 		candidates.sort(java.util.Comparator.comparingLong(root -> {
 			long ddx = root.getX() - center.getX(), ddz = root.getZ() - center.getZ();
@@ -2827,7 +2996,7 @@ public final class Builder {
 		BlockPos best = null;
 		for (BlockPos root : candidates) {
 			if (!de.villagerplus.job.Woodcutting.isHarvestableTree(level, root)) { notHarvestable++; continue; }
-			if (planTreeOnRoad(level, root) || planTreeClaimed(level, worker, root)) { blocked++; continue; }
+			if (planTreeOnRoad(level, root) || claims.blocksBuilder(root)) { blocked++; continue; }
 			// A tree whose stand cells cannot walk back to the village street is a strand trap (remembered, not offered again).
 			if (!de.villagerplus.job.Woodcutting.walkBackAcceptable(level, street, root)) {
 				if (de.villagerplus.job.Woodcutting.walkBackUnsafe(level, street, root)) noWayBack++; else deferred++;
@@ -2859,10 +3028,8 @@ public final class Builder {
 	}
 
 	private static boolean planTreeNeighborhoodLoaded(ServerLevel level, BlockPos root) {
-		for (int x = root.getX() - 3; x <= root.getX() + 3; x++)
-			for (int z = root.getZ() - 3; z <= root.getZ() + 3; z++)
-				if (!de.villagerplus.world.LoadedColumns.ready(level, new BlockPos(x, root.getY(), z))) return false;
-		return true;
+		return de.villagerplus.world.LoadedColumns.readyRectangle(level,
+			root.getX() - 3, root.getZ() - 3, root.getX() + 3, root.getZ() + 3);
 	}
 
 	private static boolean planTreeClaimed(ServerLevel level, Villager worker, BlockPos root) {
@@ -2952,6 +3119,7 @@ public final class Builder {
 	}
 
 	private static void abort(VillageData d, VillageRef ref, long now) {
+		d.planOrigin.ifPresent(origin -> de.villagerplus.job.PlanStoneSupply.forgetPlanShovel(ref, origin));
 		if (Blueprints.HOUSE.equals(d.planType)) {
 			StackTraceElement caller = Thread.currentThread().getStackTrace()[2];
 			LOGGER.info("Villagers: Repurposed: Hausplan-Abbruch Glocke {} Ursprung {} Schritt {} Tick {} letzter Fortschritt {} Grund {} Aufrufer {}:{}",
@@ -2972,7 +3140,7 @@ public final class Builder {
 			Map<Long, Integer> dug = PREP_RECORD.remove(planKey);
 			if (dug != null && d.planStep == 0 && ref.bellEntity().getLevel() instanceof ServerLevel sl) {
 				// Bau kam nicht ueber die Vorbereitung hinaus: Gelaende wieder herrichten (keine verlassenen Gruben).
-				Prep.restore(sl, d.planOrigin.get(), dug);
+				Prep.restore(sl, d.planOrigin.get(), dug, ref);
 			}
 			STEPS.remove(planKey);
 			PLAN_DIAGNOSTICS.remove(planKey);
@@ -3340,16 +3508,18 @@ public final class Builder {
 			} else if (homeless == 0 && firstPublicStorageMissing && pop >= Config.STORAGE_POP
 				&& !d.hasBuildProjectType(Blueprints.STORAGE)) {
 				type = Blueprints.STORAGE;
-			} else if (homeless == 0 && d.townHallBuilt && pop >= Config.WALL_POP && (!d.wallBuilt || wallTooSmall(level, ref))
+			} else if (homeless == 0 && d.townHallBuilt && pop >= Config.WALL_POP && (!d.wallBuilt || d.wallStockRequest(c.now()).isPresent() || wallTooSmall(level, ref))
 				&& !d.hasBuildProjectType(Blueprints.WALL)) {
-				return startWall(c, ref, box, all);
+				return startWall(c, ref, box);
 			} else if (homeless == 0 && Wealth.tier(Wealth.score(level, ref, pop)) > d.extra.decor
 				&& !d.hasBuildProjectType(Blueprints.DECOR)) {
 				type = Blueprints.DECOR;
 				variant = d.extra.decor;
 			} else {
+				if (d.clearWallStockRequest()) ref.dirty();
 				return false;
 			}
+			if (d.clearWallStockRequest()) ref.dirty();
 		} else {
 			// Farmers run separately from the mason; only the first field waits for the completed public food depot.
 			if (c.now() < d.extra.nextFarm) return false;
@@ -3412,10 +3582,10 @@ public final class Builder {
 				// Vorlagen aus den Haeusern, die dem Bauplatz am naechsten stehen -> der Stil der Umgebung.
 				// Das naechste gueltige Haus bestimmt die Vorlage; zufaelliges Mischen liess Neubauten optisch aus
 				// einem anderen Viertel stammen, obwohl dort passende lokale Vorlagen standen.
-				List<BlockPos> nearest = beds.stream().sorted(Comparator.comparingDouble(b -> b.distSqr(cand))).limit(6).collect(Collectors.toCollection(ArrayList::new));
+				List<BlockPos> nearest = HouseTemplateSelectionCache.nearest(beds, bed -> bed.distSqr(cand));
 				int mirror = c.v().getRandom().nextBoolean() ? 1 : 0;
 				for (BlockPos bed : nearest) {
-					HouseTemplate t = TEMPLATES.computeIfAbsent(bed.asLong(), k -> Optional.ofNullable(HouseTemplate.capture(level, bed, ref.bell()))).orElse(null);
+					HouseTemplate t = TEMPLATES.get(level, bed, ref.bell(), c.now());
 					if (t == null || t.sizeTier() != requestedTier
 						|| !templateMeetsHousingBedDemand(type, needsBeds, t.beds())) {
 						continue;
@@ -3504,7 +3674,7 @@ public final class Builder {
 				return false;
 			}
 			variant = Architect.withRoleMarkerVersion(kindOf(type), search.variants[search.variantIndex]);
-			design = designForPlan(type, variant);
+			design = designForCivicSearch(type, variant);
 			int half = siteHalf(type, variant, design);
 			int headroom = siteHeadroom(type, variant, design);
 			int min = type.equals(Blueprints.STORAGE) || type.equals(Blueprints.SCHOOL) || Blueprints.special(type) ? 6 : 10;
@@ -3522,14 +3692,25 @@ public final class Builder {
 				if (rejectedPlot(ref, p)) { civicReject[17]++; return false; }
 				if (!ZoneAwareSites.allowsPlan(ref, selectedType, candidateSteps)) { civicReject[18]++; return false; }
 				if (planSiteConflicts(ref, candidateSteps, p)) { civicReject[19]++; return false; }
+				if (SchoolEntranceAdmission.applies(selectedType,selectedVariant) && SchoolEntranceAdmission.inspect(level,ref,p,
+					Sites.facingTowards(p,civicAnchor),candidateSteps).status()==SchoolEntranceAdmission.Status.BLOCKED) return false;
 				if (search.terraced) {
 					// Last-resort pass: rooted natural trees count as clearable vegetation, but only when the site
 					// preparation can really remove every one of them (otherwise the plan would stall or skip steps).
 					BlockPos[] prepBox = civicPrepBox(p, candidateSteps, siteHeadroom(selectedType, selectedVariant, selectedDesign));
-					NaturalSitePreparation.Status preparable = NaturalSitePreparation.inspect(level, prepBox[0], prepBox[1],
-						MAX_CIVIC_SITE_OBSTACLES).status();
-					if (preparable != NaturalSitePreparation.Status.READY && preparable != NaturalSitePreparation.Status.CLEARABLE) {
+					NaturalSitePreparation.Scan prep = NaturalSitePreparation.inspect(level, prepBox[0], prepBox[1],
+						MAX_CIVIC_SITE_OBSTACLES);
+					if (prep.status() != NaturalSitePreparation.Status.READY && prep.status() != NaturalSitePreparation.Status.CLEARABLE) {
 						civicReject[21]++;
+						// The per-pass rejection counters reset after each periodic summary.
+						if (de.villagerplus.dev.G02SupplyTrace.enabled() && civicReject[21] <= 2) {
+							BlockPos blocker = prep.next();
+							String block = blocker != null && de.villagerplus.world.LoadedColumns.ready(level, blocker)
+								? BuiltInRegistries.BLOCK.getKey(level.getBlockState(blocker).getBlock()).toString() : "-";
+							LOGGER.info("Civic site clearance rejected: type={} bell={} candidate={} variant={} status={} blocker={} block={}",
+								selectedType, ref.bell().toShortString(), p.toShortString(), selectedVariant, prep.status(),
+								blocker == null ? "-" : blocker.toShortString(), block);
+						}
 						return false;
 					}
 				}
@@ -3585,7 +3766,7 @@ public final class Builder {
 			clearSpecialSiteSearchFailure(ref);
 			site = page.site();
 			dir = siteFacing(level, ref, type, site);
-			steps = freshSteps(c, ref, type, variant, style, site, dir);
+			steps = freshSteps(c, ref, type, variant, style, site, dir, design);
 			Palette palette = PALETTES.get(site.asLong());
 			constructionPaletteIds = palette.ids();
 		} else {
@@ -3778,7 +3959,7 @@ public final class Builder {
 		}
 
 		// Re-read current persisted zones before publishing the plan, including roof overhang, courtyard decoration and setup space.
-		// A plot is committed only when workStand can already reach it; otherwise the same pit is chosen again for the whole budget.
+		// A plot is committed only with a usable work edge; new homes prove it without changing their terrain.
 	int plotAttempts = civicSite(type) ? 1 : 8;
 		for (int plotTry = 0; plotTry < plotAttempts; plotTry++) {
 			plannedHouseLotBounds = null;
@@ -3820,7 +4001,22 @@ public final class Builder {
 					if (!naturalHouseBlocked) plannedHouseLotBounds = lot.bounds();
 				}
 			}
-			if (naturalHouseBlocked) {
+			SchoolEntranceAdmission.Status schoolAccess = source == null && SchoolEntranceAdmission.applies(type,variant)
+				&& !planSiteConflicts(ref,steps,site) && ZoneAwareSites.allowsPlan(ref,type,steps)
+				? SchoolEntranceAdmission.confirm(c,ref,site,dir,steps) : SchoolEntranceAdmission.Status.READY;
+			if (schoolAccess == SchoolEntranceAdmission.Status.UNLOADED) {
+				CivicSiteSearch search=CIVIC_SITE_SEARCHES.get(ref.bell().asLong());
+				if (search!=null) {
+					search.deferCandidate(site);
+					search.retryAt=c.now()+CIVIC_SITE_REPROBE_TICKS;
+					persistCivicSiteSearch(ref,search);
+				}
+				c.st().buildCheckAt=c.now()+40;
+				return false;
+			}
+			if (schoolAccess == SchoolEntranceAdmission.Status.BLOCKED) {
+				rejectPlot(ref,site);
+			} else if (naturalHouseBlocked) {
 				rejectPlot(ref, site);
 				LOGGER.info("Villagers: Repurposed: Wohnbauplatz {} verworfen (kein sicherer Naturboden oder zu viele Hindernisse)", site.toShortString());
 			} else if (planSiteConflicts(ref, steps, site)) {
@@ -3832,13 +4028,13 @@ public final class Builder {
 			} else {
 				if (architect(type) && source == null) {
 					Palette palette = PALETTES.get(site.asLong());
-					Architect.Design planDesign = designForPlan(type, variant);
+					Architect.Design planDesign = Blueprints.GRANARY.equals(type) ? designForCivicSearch(type, variant) : designForPlan(type, variant);
 					steps = ConstructionSite.order(steps, site, planDesign, palette);
 					constructionPhaseEnds = ConstructionSite.phaseEnds(steps, site, planDesign, palette);
 				}
 				// A farm with no walkable work edge can be paid and saved but leave the farmer
 				// cycling forever at its fence. Reject it here and search another complete plot.
-				if (reachablePlot(c, ref, site, dir, steps)) {
+				if (reachablePlot(c, ref, site, dir, steps, Blueprints.HOUSE.equals(type))) {
 					break;
 				}
 				if (lastStandReport(c.v()).contains("unloaded/deferred")) {
@@ -3895,6 +4091,10 @@ public final class Builder {
 			c.st().buildCheckAt = c.now() + FARM_PLAN_RETRY_TICKS;
 			return false;
 		}
+		setStorageTemplateV3(ref, site, false);
+		boolean compactGranary = Blueprints.GRANARY.equals(type) && Architect.isCompactGranaryVariant(variant);
+		markCompactGranary(ref, site, compactGranary);
+		if (compactGranary) variant &= ~2; // The committed low bit 1 belongs only to material substitution.
 		d.planType = type;
 		d.planOrigin = Optional.of(site);
 		d.planDir = dir.get2DDataValue();
@@ -3917,7 +4117,7 @@ public final class Builder {
 			if (WOODLESS_STEM.equals(de.villagerplus.village.VillageAdmin.woodStem(ref))) steps = woodlessStone(steps, 0);
 		}
 		String earlyPalette = source == null ? EARLY_PALETTE_SITES.remove(site.asLong()) : null;
-		if (earlyPalette != null && !houseTemplatePlanMarked(ref, site)) {
+		if (earlyPalette != null && !houseTemplatePlanMarked(ref, site) && !storageTemplateV3(ref, site)) {
 			// The village cannot obtain part of the detected palette (deepslate, fired bricks ...). The plan starts with the
 			// look-alike palette it can build and carries the material-substitution marker (bit 1), so a restart keeps it and
 			// no caravan wait or 3000-tick stall precedes the switch. Fixed role-marker full blocks follow the local wall.
@@ -4010,7 +4210,11 @@ public final class Builder {
 
 	/** Same footprint the committed plan will use, so the reach test matches the later work stand. */
 	private static List<Step> freshSteps(Ctx c, VillageRef ref, String type, int variant, VillageStyle style, BlockPos site, Direction dir) {
-		Architect.Design design = architect(type) ? designForPlan(type, variant) : null;
+		return freshSteps(c, ref, type, variant, style, site, dir, architect(type) ? designForPlan(type, variant) : null);
+	}
+
+	private static List<Step> freshSteps(Ctx c, VillageRef ref, String type, int variant, VillageStyle style, BlockPos site, Direction dir,
+			Architect.Design design) {
 		if (design != null) {
 			Palette palette = detectForNewPlan(c.level(), ref, c.v(), variant >>> 2, site, type);
 			boolean storage = Blueprints.STORAGE.equals(type) && storageTemplateAvailable();
@@ -4133,9 +4337,16 @@ public final class Builder {
 	}
 
 	/** The path check continuePlan will use, applied before the plan is stored. */
-	private static boolean reachablePlot(Ctx c, VillageRef ref, BlockPos site, Direction dir, List<Step> steps) {
+	private static boolean reachablePlot(Ctx c, VillageRef ref, BlockPos site, Direction dir, List<Step> steps,
+			boolean freshHouse) {
 		int minimumStandY = villageGroundY(c.level(), ref.bell()) - 12;
-		return workStand(c, site, dir, steps, minimumStandY) != null;
+		return (freshHouse ? previewHouseWorkStand(c, site, dir, steps, minimumStandY)
+			: workStand(c, site, dir, steps, minimumStandY)) != null;
+	}
+
+	/** New plans may inspect the existing ground, never clear foliage or dig a speculative work stand. */
+	static BlockPos previewHouseWorkStand(Ctx c, BlockPos site, Direction dir, List<Step> steps, int minimumStandY) {
+		return workStand(c, site, dir, steps, minimumStandY, -1, true);
 	}
 
 	/**
@@ -4229,7 +4440,7 @@ public final class Builder {
 			return false;
 		}
 		BlockPos origin = d.planOrigin.get();
-		if (templateRepair(ref, d, origin)) return false;
+		if (buildingRepair(d, origin)) return false;
 		long key = origin.asLong();
 		List<Step> current = STEPS.get(key);
 		if (current == null) {
@@ -4542,6 +4753,10 @@ public final class Builder {
 		int start = Math.max(0, Math.min(fromStep, steps.size()));
 		int end = materialDemandWindowEnd(steps, start);
 		List<Step> demandWindow = steps.subList(start, end);
+		if (buildingRepair(d, origin)) {
+			demandWindow = demandWindow.stream().filter(step -> repairStillNeeded(type, step,
+				de.villagerplus.world.LoadedColumns.state(c.level(), step.pos()))).toList();
+		}
 		Map<Item, Integer> support = supportDemand(c, ref, origin, steps, start);
 		net.minecraft.world.SimpleContainer empty = new net.minecraft.world.SimpleContainer(1);
 		List<Gap> required = missing(c.level(), demandWindow, 0, empty, support);
@@ -4553,7 +4768,7 @@ public final class Builder {
 		construction = waiveUncraftableScaffolding(c, ref, origin, construction, publicStock);
 		if (construction != null && construction.origin().equals(origin) && construction.needsSetup()) {
 			Map<Item, Integer> setup = ConstructionSite.missingSetupMaterials(c.level(), construction, steps, origin,
-				Direction.from2DDataValue(d.planDir), empty);
+				Direction.from2DDataValue(d.planDir), empty, ref);
 			for (Map.Entry<Item, Integer> entry : setup.entrySet()) {
 				if (entry.getValue() > 0) targets.add(new DemandTarget(entry.getKey(), null, entry.getValue()));
 			}
@@ -4601,9 +4816,10 @@ public final class Builder {
 			if (d.wanted.size() >= 256) break;
 			d.wanted.add(entry.getKey() + "#" + Math.min(Integer.MAX_VALUE, entry.getValue()));
 		}
-		List<Gap> publicMissing = publicStock == null ? required
+		// The second scan formats the initial player notice only; recurring logistics use the requests above.
+		List<Gap> publicMissing = !announce ? List.of() : publicStock == null ? required
 			: missing(c.level(), demandWindow, 0, new net.minecraft.world.CompoundContainer(publicStock, siteStock), support);
-		if (announce && !publicMissing.isEmpty()) {
+		if (!publicMissing.isEmpty()) {
 			MutableComponent list = Component.empty();
 			int shown = Math.min(7, publicMissing.size());
 			for (int i = 0; i < shown; i++) {
@@ -4617,7 +4833,7 @@ public final class Builder {
 		ref.dirty();
 		if (construction != null && construction.origin().equals(origin) && !construction.prepared()
 			&& !ConstructionSite.missingSetupMaterials(c.level(), construction, steps, origin,
-				Direction.from2DDataValue(d.planDir), siteStock).isEmpty()) return false;
+				Direction.from2DDataValue(d.planDir), siteStock, ref).isEmpty()) return false;
 		return nextPlacementHasSiteMaterials(c, ref, steps, origin, start, siteStock);
 	}
 
@@ -4648,6 +4864,18 @@ public final class Builder {
 			if (used > 0) reserved.put(item, used);
 		});
 		return reserved;
+	}
+
+	private static boolean resumeWarehouseTimber(Ctx c, List<String> wanted, Container exactPublicStock) {
+		var logs = de.villagerplus.job.Woodcutting.demandedLogIds(wanted);
+		if (logs.isEmpty()) return false;
+		java.util.function.Predicate<ItemStack> relevant = stack ->
+			de.villagerplus.job.Woodcutting.matchesRequestedLog(stack, logs);
+		if (JobUtil.depositWarehousePlanTimber(c, relevant)) return true;
+		// Do not wait on newly loaded storeroom discovery when these exact public raw inputs can already be crafted.
+		if (!PlanSupplyOrder.shortages(wanted).keySet().stream().anyMatch(item -> new ItemStack(item).is(ItemTags.PLANKS))
+				|| JobUtil.count(exactPublicStock, relevant) == 0) return false;
+		return de.villagerplus.job.Workshop.tick(c);
 	}
 
 	private enum PublicStockStage { MOVED, SCANNING, NONE }
@@ -4688,8 +4916,10 @@ public final class Builder {
 			scan.retryAt = 0L;
 		}
 		int budget = PUBLIC_STOCK_SCAN_BLOCKS_PER_TICK;
-		while (budget-- > 0 && scan.scanIndex < total && scan.sources.size() < MAX_PUBLIC_STOCK_SOURCES) {
-			int index = scan.scanIndex++;
+		int fastSpanBudget = PUBLIC_STOCK_EMPTY_SPANS_PER_TICK;
+		int nextSpan = scan.scanIndex;
+		while (budget > 0 && scan.scanIndex < total && scan.sources.size() < MAX_PUBLIC_STOCK_SOURCES) {
+			int index = scan.scanIndex;
 			BlockPos anchor = scan.anchors.get(index / PUBLIC_STOCK_BUILDING_VOLUME);
 			int local = index % PUBLIC_STOCK_BUILDING_VOLUME;
 			int dy = local / (19 * 19) - 2;
@@ -4697,9 +4927,20 @@ public final class Builder {
 			int dx = withinLayer / 19 - 9;
 			int dz = withinLayer % 19 - 9;
 			BlockPos pos = anchor.offset(dx, dy, dz);
+			if (fastSpanBudget > 0 && index >= nextSpan) {
+				// Neither the Y/X row nor the loaded section can change within this contiguous Z run.
+				nextSpan = index + Math.min(19 - (dz + 9), 16 - (pos.getZ() & 15));
+				if (knownEmptyPublicStockSection(c.level(), pos)) {
+					scan.scanIndex = nextSpan;
+					fastSpanBudget--;
+					continue;
+				}
+			}
+			scan.scanIndex++;
+			budget--;
 			if (pos.equals(depotPos) || !de.villagerplus.world.LoadedColumns.ready(c.level(), pos)) continue;
 			var block = c.level().getBlockState(pos).getBlock();
-			if (!(block instanceof ChestBlock) && !(block instanceof BarrelBlock)) continue;
+			if (!publicStockBlock(block)) continue;
 			if (Lager.publicStorageAt(c.level(), pos)) scan.sources.add(pos.immutable());
 		}
 		if (scan.sources.size() >= MAX_PUBLIC_STOCK_SOURCES) scan.scanIndex = total;
@@ -4729,6 +4970,17 @@ public final class Builder {
 			return PublicStockStage.NONE;
 		}
 		return PublicStockStage.SCANNING;
+	}
+
+	private static boolean publicStockBlock(net.minecraft.world.level.block.Block block) {
+		return block instanceof ChestBlock || block instanceof BarrelBlock;
+	}
+
+	/** Do not skip unavailable columns or infer storage from block entities: the latter may be lazily created. */
+	private static boolean knownEmptyPublicStockSection(ServerLevel level, BlockPos pos) {
+		var chunk = level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+		if (chunk == null || chunk.isOutsideBuildHeight(pos.getY())) return false;
+		return !chunk.getSection(chunk.getSectionIndex(pos.getY())).maybeHas(state -> publicStockBlock(state.getBlock()));
 	}
 
 	/** Move one requested stack at most, conserving real items and failing closed for private/non-public stores. */
@@ -4809,10 +5061,13 @@ public final class Builder {
 
 	private static boolean nextPlacementHasSiteMaterials(Ctx c, VillageRef ref, List<Step> steps, BlockPos origin,
 			int fromStep, Container siteStock) {
+		boolean repairing = buildingRepair(ref.data(), origin);
 		for (int i = Math.max(0, fromStep); i < steps.size(); i++) {
 			Step step = steps.get(i);
 			if (step.free()) return true;
-			BlockState current = c.level().getBlockState(step.pos());
+			BlockState current = repairing ? de.villagerplus.world.LoadedColumns.state(c.level(), step.pos())
+				: c.level().getBlockState(step.pos());
+			if (repairing && !repairStillNeeded(ref.data().planType, step, current)) continue;
 			boolean done = step.linkedTo() != null ? current.is(c.level().getBlockState(step.linkedTo()).getBlock())
 				: step.item() != null && current.is(Block.byItem(step.item()));
 			if (done) continue;
@@ -4845,8 +5100,29 @@ public final class Builder {
 		return end;
 	}
 
+	// Exact upper-body placement only; foundation funding and alternative materials retain normal ordering.
+	private static de.villagerplus.job.BuildHaul.CursorNeed exactUpperCursorNeed(Ctx c, BlockPos origin,
+			List<Step> steps, Container siteStock, List<String> cargoManifest) {
+		VillageRef ref = c.village();
+		VillageData d = ref.data();
+		int cursor = d.planStep;
+		if (cursor < 0 || cursor >= steps.size() || d.wanted.isEmpty()
+				|| !Blueprints.SCHOOL.equals(d.planType) || buildingRepair(d, origin)) return null;
+		Step step = steps.get(cursor);
+		if (step.pos().getY() <= origin.getY() || step.free() || step.optional() || step.linkedTo() != null
+				|| step.tag() != null || step.item() == null || step.cost() != 1 || canSubstituteCobble(d.planType, step)) return null;
+		BlockState current = de.villagerplus.world.LoadedColumns.state(c.level(), step.pos());
+		if (current == null || !current.isAir() || ZonePolicy.blocksWork(ref, step.pos())
+				|| occupied(c.level(), step.pos())) return null;
+		int onSite = JobUtil.count(siteStock, stack -> stack.is(step.item()));
+		int moving = de.villagerplus.job.BuildHaul.inTransit(cargoManifest).getOrDefault(step.item(), 0);
+		int needed = Math.max(0, step.cost() - onSite - moving);
+		return needed > 0 ? new de.villagerplus.job.BuildHaul.CursorNeed(origin, cursor, step.item(), needed) : null;
+	}
+
 	private static Map<Item, Integer> supportDemand(Ctx c, VillageRef ref, BlockPos origin, List<Step> steps, int fromStep) {
-		if (fromStep < 0 || fromStep >= steps.size()) return Map.of();
+		if (fromStep < 0 || fromStep >= steps.size() || Blueprints.WATCH_DECK.equals(ref.data().planType)
+			|| buildingRepair(ref.data(), origin)) return Map.of();
 		Step step = steps.get(fromStep);
 		if (step.free() || step.item() == null || step.optional() || step.linkedTo() != null
 			|| step.pos().getY() > origin.getY()
@@ -4859,7 +5135,7 @@ public final class Builder {
 
 	private static Block supportBase(Ctx c, VillageRef ref, BlockPos origin) {
 		VillageData data = ref.data();
-		Palette palette = PALETTES.computeIfAbsent(origin.asLong(), key -> Palette.detect(c.level(), ref.bell(), c.v(),
+		Palette palette = PALETTES.computeIfAbsent(origin.asLong(), key -> Palette.inferUnsavedLegacyPalette(c.level(), ref.bell(), c.v(),
 			data.planVariant >>> 2, origin));
 		palette = paletteForPlan(c.level(), origin, palette, biomeAt(c.level(), origin), data.planVariant);
 		return palette.base();
@@ -5052,7 +5328,7 @@ public final class Builder {
 		long key = d.planOrigin.get().asLong();
 		List<Step> current = STEPS.get(key);
 		if (current == null || current.isEmpty()) return false;
-		Container box = de.villagerplus.village.Lager.combined(level, ref);
+		Container box = de.villagerplus.village.Lager.constructionStock(level, ref);
 		List<Step> converted = fenceWindows(current, d.planStep,
 			windowStock(box, siteStock, cargoManifest, Items.GLASS),
 			windowStock(box, siteStock, cargoManifest, Items.GLASS_PANE), fullGlassFallback);
@@ -5124,7 +5400,7 @@ public final class Builder {
 		// and, because the stem is village-wide, put every later plan on stone as well.
 		if (stoneShort(d)) return false;
 		BlockPos origin = d.planOrigin.get();
-		if (templateRepair(ref, d, origin)) return false;
+		if (buildingRepair(d, origin)) return false;
 		long key = origin.asLong();
 		List<Step> current = STEPS.get(key);
 		if (current == null || current.isEmpty()) return false;
@@ -5193,7 +5469,7 @@ public final class Builder {
 		}
 		if (!needsSmelted) return false;
 		BlockPos origin = d.planOrigin.get();
-		if (templateRepair(ref, d, origin)) return false;
+		if (buildingRepair(d, origin)) return false;
 		long key = origin.asLong();
 		List<Step> current = STEPS.get(key);
 		if (current == null || current.isEmpty()) return false;
@@ -5228,7 +5504,7 @@ public final class Builder {
 		VillageData d = ref.data();
 		if (!d.hasPlan() || (!generated(d.planType) && d.planSource.isEmpty()) || d.planOrigin.isEmpty()) return false;
 		BlockPos origin = d.planOrigin.get();
-		if (templateRepair(ref, d, origin)) return false;
+		if (buildingRepair(d, origin)) return false;
 		long key = origin.asLong();
 		List<Step> current = STEPS.get(key);
 		if (current == null || current.isEmpty()) return false;
@@ -5345,6 +5621,7 @@ public final class Builder {
 			case Blueprints.STATION -> "den Bahnhof";
 			case Blueprints.TOWNHALL -> "das Rathaus";
 			case Blueprints.WALL -> "die Stadtmauer";
+			case Blueprints.WATCH_DECK -> "den Aussichtsposten";
 			default -> "einen Brunnen";
 		};
 	}
@@ -5393,6 +5670,7 @@ public final class Builder {
 	}
 
 	static void markTemplatePlan(VillageRef ref, BlockPos origin, Architect.Design design) {
+		setStorageTemplateV3(ref, origin, false);
 		List<Long> marked = ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, List.of());
 		List<Long> next = new ArrayList<>(marked);
 		// A site may be reused after demolition (or change from a warehouse plan to a house).
@@ -5432,7 +5710,8 @@ public final class Builder {
 		boolean mirrored = (Long.hashCode(origin.asLong()) & 1) == 1;
 		if (palette != null) {
 			return template.steps(origin, dir, Config.MATERIAL_COST_PERCENT, mirrored,
-				(relative, block) -> TemplatePalette.material(relative, block, palette, biome, HOUSE_TEMPLATE_VILLAGE.equals(type)), true);
+				(relative, block) -> STORAGE_TEMPLATE_V3.equals(type) ? TemplatePalette.warehouseV3Material(relative, block, palette, biome)
+					: TemplatePalette.material(relative, block, palette, biome, HOUSE_TEMPLATE_VILLAGE.equals(type)), true);
 		}
 		VillageStyle finalStyle = VillageStyleCache.detect(level, ref.bell(), null);
 		return template.steps(origin, dir, Config.MATERIAL_COST_PERCENT, mirrored,
@@ -5444,6 +5723,15 @@ public final class Builder {
 		return stepsFor(level, ref, origin, dir, null);
 	}
 
+	static boolean invalidRepairForCheck(List<Step> steps) {
+		return steps == INVALID_REPAIR;
+	}
+
+	static void forgetRepairForCheck(BlockPos origin) {
+		STEPS.remove(origin.asLong());
+		REPAIRS.remove(origin.asLong());
+	}
+
 	/** Dev check hook: drops the cached steps like a restart does. */
 	static void forgetStepsForCheck(BlockPos origin) {
 		STEPS.remove(origin.asLong());
@@ -5451,12 +5739,16 @@ public final class Builder {
 
 	private static List<Step> stepsFor(ServerLevel level, VillageRef ref, BlockPos origin, Direction dir, Ctx c) {
 		VillageData d = ref.data();
+		// Independent of biome, board palette, fallback and transient caches on restart.
+		if (Blueprints.WATCH_DECK.equals(d.planType)) {
+			return WatchDeckLayout.atCenter(null, origin, dir).steps();
+		}
 		List<Step> steps = STEPS.get(origin.asLong());
 		if (steps != null) {
 			return steps;
 		}
-		if (templateRepair(ref, d, origin)) {
-			return recoverTemplateRepair(level, ref, origin, c);
+		if (buildingRepair(d, origin)) {
+			return recoverBuildingRepair(level, ref, origin, c);
 		}
 		boolean templated = false;
 		if (generated(d.planType) && d.planSource.isEmpty()) {
@@ -5469,7 +5761,7 @@ public final class Builder {
 			} else {
 				Palette savedPalette = Palette.ofIds(paletteIds);
 				palette = PALETTES.computeIfAbsent(origin.asLong(), k -> savedPalette != null ? savedPalette
-					: Palette.detect(level, ref.bell(), c == null ? null : c.v(), d.planVariant >>> 2, origin));
+					: Palette.inferUnsavedLegacyPalette(level, ref.bell(), c == null ? null : c.v(), d.planVariant >>> 2, origin));
 				palette = paletteForPlan(level, origin, palette, biomeAt(level, origin), d.planVariant);
 			}
 			if (savedSite != null && savedSite.origin().equals(origin) && !TemplatePalette.marked(paletteIds)
@@ -5478,9 +5770,14 @@ public final class Builder {
 					new ConstructionSite(savedSite.origin(), savedSite.temporary(), savedSite.phaseEnds(), savedSite.prepared(), palette.ids(), savedSite.scaffoldingWaived()));
 				ref.dirty();
 			}
-			Architect.Design planDesign = architect(d.planType) ? designForPlan(d.planType, d.planVariant) : null;
+			boolean granary = Blueprints.GRANARY.equals(d.planType);
+			Architect.Design planDesign = granary ? recoverGranaryDesign(ref, d, origin, dir, palette, savedSite)
+				: architect(d.planType) ? designForPlan(d.planType, d.planVariant) : null;
+			if (granary && planDesign == null) return null;
 			steps = architect(d.planType) ? Architect.build(planDesign, palette, origin, dir)
 				: Landmarks.build(d.planType, d.planVariant >>> 2, palette, origin, dir);
+			int savedGranaryTotal = storedGranaryTotal(d, origin, savedSite);
+			if (granary && savedGranaryTotal > 0 && steps.size() != savedGranaryTotal) return null;
 			ConstructionSite site = ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.CONSTRUCTION, null);
 			templated = false;
 			if (d.planType.equals(Blueprints.HOUSE) && planDesign != null && templateEligible(planDesign)) {
@@ -5537,7 +5834,7 @@ public final class Builder {
 		if (steps != null && WOODLESS_STEM.equals(de.villagerplus.village.VillageAdmin.woodStem(ref))) steps = woodlessStone(steps, 0);
 		// Preserve the old pane/hay utility-plan fallback. Full blocks change only on generated, non-repair utility plans.
 		if (steps != null && utilityPlan(d.planType)) {
-			Container box = de.villagerplus.village.Lager.combined(level, ref);
+			Container box = de.villagerplus.village.Lager.constructionStock(level, ref);
 			VillageData.BuildProject project = d.buildProject(origin).orElse(null);
 			Container reservedSiteStock = project == null ? null : siteStock(project);
 			List<String> reservedCargo = project == null ? List.of() : c == null ? project.cargoManifest()
@@ -5549,13 +5846,40 @@ public final class Builder {
 		return steps;
 	}
 
+	private static boolean pauseProtectedPlanCursor(Ctx c, VillageRef ref, BlockPos origin, List<Step> steps) {
+		int cursor = ref.data().planStep;
+		if (steps == null || cursor < 0 || cursor >= steps.size() || !ZonePolicy.blocksWork(ref, steps.get(cursor).pos())) return false;
+		pauseProtectedStep(c, ref, origin);
+		return true;
+	}
+
+	private static void pauseProtectedStep(Ctx c, VillageRef ref, BlockPos origin) {
+		VillageData data = ref.data();
+		VillageData.BuildProject project = data.buildProject(origin).orElse(null);
+		if (project != null && project.haul().emergencyWait().isPresent()) {
+			data.putBuildProject(project.withHaul(new VillageData.ProjectHaul(project.siteStock(), project.cargoManifest())));
+			ref.dirty();
+		}
+		c.setActivity("wartet wegen einer Sperrzone am Bauplatz");
+	}
+
 	private static boolean continuePlan(Ctx c, VillageRef ref, Container box, Container siteStock,
 			List<String> cargoManifest, List<Step> preparedSteps, int standSlot, boolean helper, Step emergencyStep) {
 		ServerLevel level = c.level();
 		VillageData d = ref.data();
 		BlockPos origin = d.planOrigin.get();
 		Direction dir = Direction.from2DDataValue(d.planDir);
+		boolean watchDeck = Blueprints.WATCH_DECK.equals(d.planType);
 		List<Step> steps = preparedSteps == null ? stepsFor(level, ref, origin, dir, c) : preparedSteps;
+		if (pauseProtectedPlanCursor(c, ref, origin, steps)) return false;
+		// The owner already reached this exact step's WAITING_FOR_TOOL branch and selected a paid source.
+		// Do not steer back to the site while that exact preparation trip still needs to finish.
+		if (!helper && steps != null && d.planStep == 0 && emergencyStep == null
+			&& de.villagerplus.job.PlanStoneSupply.resumePlanShovel(c, origin)) {
+			d.planProgress = c.now();
+			ref.dirty();
+			return true;
+		}
 		// Keep supplier demand aligned with the persisted cursor, but do not gate the plan on
 		// materials for later blocks. The placement loop stops only at its first unavailable input.
 		if (!helper && preparedSteps == null && steps != null && !d.planType.equals(Blueprints.FARM)) {
@@ -5680,8 +6004,9 @@ public final class Builder {
 			return true;
 		}
 		if (steps == null) {
+			// An unverified persisted granary footprint is neither a missing template nor a completed building.
+			if (helper || tracksGranaryShape(ref, d, origin)) return false;
 			// Vorlagenhaus ist verschwunden: Auftrag abbrechen.
-			if (helper) return false;
 			abort(d, ref, c.now());
 			return false;
 		}
@@ -5691,10 +6016,15 @@ public final class Builder {
 		List<Step> prepSteps = d.planType.equals(Blueprints.HOUSE)
 			? steps.stream().filter(step -> !Paths.isYardStep(level, origin, dir, step.pos())).toList() : steps;
 		java.util.Set<Long> fp = d.planType.equals(Blueprints.FARM) ? null : FOOT.computeIfAbsent(origin.asLong(), k -> Prep.footprint(prepSteps, origin));
+		if (!watchDeck && d.planStep == 0 && !REPAIRS.contains(origin.asLong())
+			&& Prep.protectedMutationPending(level, ref, origin, steps, fp)) {
+			pauseProtectedStep(c, ref, origin);
+			return false;
+		}
 		if (d.planStep == 0 && civicSite(d.planType) && architect(d.planType) && !REPAIRS.contains(origin.asLong())) {
 			// Trees inside a last-resort civic site are removed by the same verified natural-site clearing the house lots use.
 			// A site without natural obstacles reports READY and costs nothing; anything it cannot clear keeps the old behaviour.
-			BlockPos[] prepBox = civicPrepBox(origin, steps, designForPlan(d.planType, d.planVariant).headroom());
+			BlockPos[] prepBox = civicPrepBox(origin, steps, designForSavedBuilding(ref, d.planType, d.planVariant, origin).headroom());
 			if (helper) {
 				// Helpers must not start the (free) foundation steps over standing trees; the plan owner clears them first.
 				NaturalSitePreparation.Status pending = NaturalSitePreparation.inspect(level, prepBox[0], prepBox[1], MAX_CIVIC_SITE_OBSTACLES).status();
@@ -5720,7 +6050,7 @@ public final class Builder {
 					return true;
 				}
 				if (civicPrep.status() == NaturalSitePreparation.Status.WAITING_FOR_TOOL
-					&& de.villagerplus.job.PlanStoneSupply.supplyPlanShovel(c, box)) {
+					&& de.villagerplus.job.PlanStoneSupply.supplyPlanShovel(c, box, origin, civicPrep.next())) {
 					// No toolshed shovel to wait for: fetch one from the toolshed or craft a plain one from public stock.
 					d.planProgress = c.now();
 					ref.dirty();
@@ -5751,7 +6081,7 @@ public final class Builder {
 			}
 		}
 		if (d.planStep == 0 && needsNaturalHousePreparation(d.planType, d.planVariant, d.planSource.isPresent())
-			&& !templateRepair(ref, d, origin)) {
+			&& !buildingRepair(d, origin)) {
 			if (!houseLotStillSafe(level, ref, origin, dir, prepSteps, steps, d.planVariant, d.planSource.isPresent())) {
 				why = "Hausbauplatz ist inzwischen geschuetzt oder nicht mehr sicher";
 				rejectPlot(ref, origin);
@@ -5783,7 +6113,8 @@ public final class Builder {
 				return false;
 			}
 			if (preparation.status() == NaturalSitePreparation.Status.WAITING_FOR_TOOL) {
-				if (de.villagerplus.job.PlanStoneSupply.supplyPlanShovel(c, box)) {
+				if (helper ? de.villagerplus.job.PlanStoneSupply.supplyPlanShovel(c, box)
+					: de.villagerplus.job.PlanStoneSupply.supplyPlanShovel(c, box, origin, preparation.next())) {
 					d.planProgress = c.now();
 					ref.dirty();
 					return true;
@@ -5803,8 +6134,8 @@ public final class Builder {
 				return false;
 			}
 		}
-		if (!helper && d.planStep == 0 && !REPAIRS.contains(origin.asLong())
-			&& !Prep.run(level, origin, steps, 48, fp, PREP_RECORD.computeIfAbsent(origin.asLong(), k -> new HashMap<>()))) {
+		if (!watchDeck && !helper && d.planStep == 0 && !REPAIRS.contains(origin.asLong())
+			&& !Prep.run(level, origin, steps, 48, fp, PREP_RECORD.computeIfAbsent(origin.asLong(), k -> new HashMap<>()), ref)) {
 			why = "bereitet Gelaende vor";
 			d.planProgress = c.now();
 			ref.dirty();
@@ -5835,15 +6166,26 @@ public final class Builder {
 		int freeBudget = 40;
 		int supportBudget = SUPPORT_BLOCKS_PER_TICK;
 		boolean madeProgress = false;
+		boolean repairing = buildingRepair(d, origin);
 		while (paidBudget > 0 && freeBudget > 0) {
 			if (d.planStep >= steps.size()) {
-				if (helper) return madeProgress;
+				if (helper || d.planStep > steps.size()) return madeProgress;
 				finish(c, ref, origin);
 				return true;
 			}
 			// Leave completion and its cleanup/registration side effects to the project owner.
 			if (helper && d.planStep >= steps.size() - 1) return madeProgress;
 			Step s = steps.get(d.planStep);
+			if (ZonePolicy.blocksWork(ref, s.pos())) {
+				pauseProtectedStep(c, ref, origin);
+				return madeProgress;
+			}
+			if (watchDeck && (!de.villagerplus.world.LoadedColumns.ready(level, s.pos())
+				|| !level.getBlockState(s.pos()).isAir())) {
+				// Every unprocessed deck cell was initially air. Never consume, overwrite, or count someone else's block.
+				c.setActivity("wartet auf einen freien Aussichtsbauplatz");
+				return madeProgress;
+			}
 			PLAN_DIAGNOSTICS.put(origin.asLong(), describeStep(level, s, d.planStep, steps.size()));
 			if (fp != null && s.free() && !Prep.contains(fp, s.pos().getX(), s.pos().getZ())) {
 				s = snap(level, origin, s);
@@ -5854,16 +6196,22 @@ public final class Builder {
 					continue;
 				}
 			}
+			// A snapped free decoration can have different horizontal coordinates from its original plan.
+			if (ZonePolicy.blocksWork(ref, s.pos())) {
+				pauseProtectedStep(c, ref, origin);
+				return madeProgress;
+			}
 			BlockState cur = level.getBlockState(s.pos());
 			boolean ground = s.pos().getY() < origin.getY();
-			boolean replaceable = cur.isAir() || cur.canBeReplaced() || (ground && !cur.hasBlockEntity());
+			boolean replaceable = repairing ? repairCellReplaceable(cur)
+				: cur.isAir() || cur.canBeReplaced() || (ground && !cur.hasBlockEntity());
 			boolean done;
 			if (s.linkedTo() != null) {
 				done = cur.is(level.getBlockState(s.linkedTo()).getBlock());
 			} else if (s.free()) {
 				done = cur.is(s.make().apply(Blocks.AIR).getBlock());
 			} else {
-				done = cur.is(Block.byItem(s.item()));
+				done = repairing ? repairStepSatisfied(d.planType, s, cur) : cur.is(Block.byItem(s.item()));
 			}
 
 			if (!done && replaceable && occupied(level, s.pos())) {
@@ -5885,7 +6233,7 @@ public final class Builder {
 				freeBudget--;
 				continue;
 			}
-			if ((done || replaceable) && !s.free() && !s.optional() && s.linkedTo() == null) {
+			if (!watchDeck && !repairing && (done || replaceable) && !s.free() && !s.optional() && s.linkedTo() == null) {
 				SupportResult support = fillSupport(c, ref, origin, s, siteStock, supportBudget);
 				supportBudget -= support.placed();
 				if (!support.complete()) {
@@ -5978,7 +6326,7 @@ public final class Builder {
 							return madeProgress;
 						}
 					}
-					boolean changed = level.setBlock(s.pos(), ns, 3);
+					boolean changed = placePaidPlanBlock(level, d.planType, s, ns, payment, emergencyAmount, repairing);
 					if (!level.getBlockState(s.pos()).is(ns.getBlock())) {
 						if (payment != null && payment.count() > 0) {
 							refund(level, c, siteStock, new ItemStack(payment.item(), payment.count()));
@@ -6014,6 +6362,32 @@ public final class Builder {
 		}
 		ref.dirty();
 		return madeProgress || !helper;
+	}
+
+	/**
+	 * Called after the real material debit or an existing authorized emergency step. Register only a
+	 * fresh kitchen smoker at this write; furnishing may retain an existing smoker without claiming it.
+	 */
+	static boolean placePaidPlanBlock(ServerLevel level, String type, Step step, BlockState state,
+			Payment receipt, int emergencyAmount, boolean repairing) {
+		BlockPos pos = step.pos();
+		boolean freshKitchenSmoker = !repairing && Blueprints.KITCHEN.equals(type)
+			&& receipt != null && receipt.item() == Items.SMOKER
+			&& (receipt.count() == 1 && emergencyAmount == 0 || receipt.count() == 0 && emergencyAmount == 1)
+			&& receipt.block() == Blocks.SMOKER && step.item() == Items.SMOKER
+			&& step.cost() == 1 && !step.optional() && step.linkedTo() == null
+			&& state.is(Blocks.SMOKER) && level.getBlockState(pos).isAir() && level.getBlockEntity(pos) == null;
+		boolean changed = level.setBlock(pos, state, 3);
+		if (changed && freshKitchenSmoker && level.getBlockState(pos).is(Blocks.SMOKER)
+			&& level.getBlockEntity(pos) instanceof net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity smoker
+			&& smoker.isEmpty() && smoker.getAttached(de.villagerplus.VillagerPlus.OWNER) == null
+			&& smoker.getAttached(de.villagerplus.VillagerPlus.COMMUNAL_FURNACE) == null
+			&& smoker.getAttached(de.villagerplus.VillagerPlus.SMITH_FURNACE) == null) {
+			smoker.setAttached(de.villagerplus.VillagerPlus.COMMUNAL_FURNACE, 0);
+			smoker.setAttached(de.villagerplus.VillagerPlus.SMITH_FURNACE, ItemStack.EMPTY);
+			smoker.setChanged();
+		}
+		return changed;
 	}
 
 	private static Item Items_BRICK() {
@@ -6092,8 +6466,18 @@ public final class Builder {
 		return new PlanStall(signature, now, previous.elapsedAt(now));
 	}
 	private static final java.util.Map<Long, PlanStall> PLAN_STALLS = new java.util.HashMap<>();
-	/** Elapsed game ticks since this placement was first observed short of material. */
-	static final long EMERGENCY_MATERIAL_TICKS = 6_000L;
+	/** Elapsed game ticks since this project was first observed short of this material. */
+	static final long EMERGENCY_MATERIAL_TICKS = Config.EMERGENCY_RESOURCE_WAIT_TICKS;
+
+	static String emergencyMaterialSignature(String type, int dir, int variant, Item material) {
+		return "material-v2|" + type + "|" + dir + "|" + variant + "|" + BuiltInRegistries.ITEM.getKey(material);
+	}
+
+	static VillageData.EmergencyMaterialWait migrateEmergencyMaterialSignature(VillageData.EmergencyMaterialWait previous,
+			String legacySignature, String materialSignature) {
+		return previous != null && previous.signature().equals(legacySignature)
+			? new VillageData.EmergencyMaterialWait(materialSignature, previous.blockedSince()) : previous;
+	}
 
 	static VillageData.EmergencyMaterialWait observeEmergencyMaterialWait(VillageData.EmergencyMaterialWait previous,
 			boolean blocked, String signature, long now) {
@@ -6104,7 +6488,7 @@ public final class Builder {
 	}
 
 	static boolean emergencyMaterialDue(VillageData.EmergencyMaterialWait wait, long now) {
-		return wait != null && wait.blockedSince() >= 0 && now >= wait.blockedSince()
+		return EMERGENCY_MATERIAL_TICKS > 0 && wait != null && wait.blockedSince() >= 0 && now >= wait.blockedSince()
 			&& now - wait.blockedSince() >= EMERGENCY_MATERIAL_TICKS;
 	}
 
@@ -6114,11 +6498,17 @@ public final class Builder {
 		VillageData.BuildProject project = data.buildProject(origin).orElse(null);
 		if (project == null) return null;
 		VillageData.EmergencyMaterialWait previous = project.haul().emergencyWait().orElse(null);
-		Step step = siteReady || data.planStep >= steps.size() ? null : steps.get(data.planStep);
+		Step step = EMERGENCY_MATERIAL_TICKS == 0 || siteReady || Blueprints.WATCH_DECK.equals(data.planType)
+			|| data.planStep >= steps.size() ? null : steps.get(data.planStep);
 		if (step != null && !emergencyPlacementBlocked(c, ref, origin, steps, siteStock, cargoManifest, step)) step = null;
-		String signature = step == null ? "" : data.planType + "|" + data.planDir + "|" + data.planVariant + "|" + data.planStep + "|"
-			+ step.pos().subtract(origin).asLong() + "|" + BuiltInRegistries.ITEM.getKey(step.item());
-		VillageData.EmergencyMaterialWait observed = observeEmergencyMaterialWait(previous, step != null, signature, c.now());
+		String signature = step == null ? "" : emergencyMaterialSignature(data.planType, data.planDir, data.planVariant, step.item());
+		VillageData.EmergencyMaterialWait normalized = previous;
+		if (step != null && previous != null && !previous.signature().startsWith("material-v2|")) {
+			String legacy = data.planType + "|" + data.planDir + "|" + data.planVariant + "|" + data.planStep + "|"
+				+ step.pos().subtract(origin).asLong() + "|" + BuiltInRegistries.ITEM.getKey(step.item());
+			normalized = migrateEmergencyMaterialSignature(previous, legacy, signature);
+		}
+		VillageData.EmergencyMaterialWait observed = observeEmergencyMaterialWait(normalized, step != null, signature, c.now());
 		if (!java.util.Objects.equals(previous, observed)) {
 			data.putBuildProject(project.withHaul(new VillageData.ProjectHaul(project.siteStock(), project.cargoManifest(),
 				Optional.ofNullable(observed))));
@@ -6128,7 +6518,8 @@ public final class Builder {
 
 	private static boolean emergencyPlacementBlocked(Ctx c, VillageRef ref, BlockPos origin, List<Step> steps,
 			Container siteStock, List<String> cargoManifest, Step step) {
-		if (!de.villagerplus.world.LoadedColumns.ready(c.level(), step.pos())) return false;
+		if (ZonePolicy.blocksWork(ref, step.pos())
+			|| !de.villagerplus.world.LoadedColumns.ready(c.level(), step.pos())) return false;
 		VillageData data = ref.data();
 		if (!emergencyPaymentNeeded(data.planType, step, siteStock, de.villagerplus.job.BuildHaul.inTransit(cargoManifest))) return false;
 		BlockState current = c.level().getBlockState(step.pos());
@@ -6137,7 +6528,7 @@ public final class Builder {
 		ConstructionSite construction = ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.CONSTRUCTION, null);
 		if (construction != null && construction.origin().equals(origin) && !construction.prepared()
 			&& !ConstructionSite.missingSetupMaterials(c.level(), construction, steps, origin,
-				Direction.from2DDataValue(data.planDir), siteStock).isEmpty()) return false;
+				Direction.from2DDataValue(data.planDir), siteStock, ref).isEmpty()) return false;
 		for (Map.Entry<Item, Integer> requirement : supportDemand(c, ref, origin, steps, data.planStep).entrySet()) {
 			if (JobUtil.count(siteStock, stack -> stack.is(requirement.getKey())) < requirement.getValue()) return false;
 		}
@@ -6385,7 +6776,7 @@ public final class Builder {
 		}
 
 		CivicSiteSearch(de.villagerplus.village.VillageData.Extra.CivicSiteSearch saved) {
-			this(saved.type(), saved.variants().stream().mapToInt(Integer::intValue).toArray(), saved.phaseSeed());
+			this(saved.type(), civicSearchVariants(saved.type(), saved.variants().stream().mapToInt(Integer::intValue).toArray()), saved.phaseSeed());
 			variantIndex = saved.variantIndex();
 			nextCandidate = saved.nextCandidate();
 			tolerant = saved.tolerant() || saved.terraced();
@@ -6434,6 +6825,15 @@ public final class Builder {
 		}
 	}
 
+	/** Add a deterministic last-resort footprint without resetting the cursor of an existing site search. */
+	static int[] civicSearchVariants(String type, int[] variants) {
+		if (!Blueprints.GRANARY.equals(type) || variants.length == 0
+			|| java.util.Arrays.stream(variants).anyMatch(Architect::isCompactGranaryVariant)) return variants;
+		int[] all = java.util.Arrays.copyOf(variants, variants.length + 1);
+		all[variants.length] = Architect.compactGranaryVariant(variants[0]);
+		return all;
+	}
+
 	private static CivicSiteSearch civicSiteSearch(Ctx c, VillageRef ref, String type) {
 		long key = ref.bell().asLong();
 		CivicSiteSearch search = CIVIC_SITE_SEARCHES.get(key);
@@ -6456,7 +6856,7 @@ public final class Builder {
 				variants[i] = 0;
 			}
 		}
-		search = new CivicSiteSearch(type, variants, c.v().getRandom().nextLong());
+		search = new CivicSiteSearch(type, civicSearchVariants(type, variants), c.v().getRandom().nextLong());
 		CIVIC_SITE_SEARCHES.put(key, search);
 		persistCivicSiteSearch(ref, search);
 		return search;
@@ -6794,6 +7194,23 @@ public final class Builder {
 	/** Crew members use stable, separated slots so owner and helpers do not crowd the same work point. */
 	private static BlockPos workStand(Ctx c, BlockPos origin, Direction dir, List<Step> steps,
 			int minimumStandY, int crewSlot) {
+		return workStand(c, origin, dir, steps, minimumStandY, crewSlot, false);
+	}
+
+	private static BlockPos workStand(Ctx c, BlockPos origin, Direction dir, List<Step> steps,
+			int minimumStandY, int crewSlot, boolean housePreview) {
+		if (!housePreview && c.village() != null && c.village().data().buildProject(origin)
+				.filter(project -> Blueprints.WATCH_DECK.equals(project.type())).isPresent()) {
+			// This exact exterior landing was reserved at admission. Do not clear the surrounding street to find a generic stand.
+			BlockPos landing = origin.relative(dir.getOpposite(), WatchDeckLayout.LENGTH / 2 + 1);
+			ServerLevel level = c.level();
+			if (landing.getY() < minimumStandY || ZonePolicy.blocksWork(c.village(), landing)
+				|| !safeWorkFloor(level, landing)) return null;
+			if (c.v().position().distanceToSqr(net.minecraft.world.phys.Vec3.atBottomCenterOf(landing)) <= 36.0) return landing;
+			if (!workCorridorLoaded(level, c.v().blockPosition(), landing)) return null;
+			var path = workPath(c, landing);
+			return path != null && path.canReach() && landing.equals(path.getTarget()) ? landing : null;
+		}
 		if (crewSlot >= 0) {
 			CrewStandCache cached = cachedCrewStand(c, origin, crewSlot);
 			if (cached != null) {
@@ -6851,6 +7268,7 @@ public final class Builder {
 			}
 			if (feet == null) continue;
 			if (feet.getX() >= minX && feet.getX() <= maxX && feet.getZ() >= minZ && feet.getZ() <= maxZ) continue;
+			if (housePreview && (!safeWorkFloor(c.level(), feet) || ZonePolicy.blocksWork(c.village(), feet))) continue;
 			floors.add(feet);
 		}
 		if (floors.isEmpty()) {
@@ -6872,6 +7290,28 @@ public final class Builder {
 		final int pitReference = streetLevel;
 		floors.removeIf(feet -> pitReference - feet.getY() > 4 || feet.getY() < minimumStandY);
 		boolean corridorLoaded = workCorridorLoaded(c.level(), c.v().blockPosition(), origin);
+		if (housePreview) {
+			BlockPos here = c.v().blockPosition();
+			if (c.v().onGround() && floors.contains(here)) return here;
+			var goals = new java.util.LinkedHashSet<>(floors);
+			// One exact multi-goal search replaces up to 44 paths with temporary world edits.
+			var path = !corridorLoaded || goals.isEmpty() ? null : workPathToStands(c, origin, goals);
+			if (path != null && path.canReach() && goals.contains(path.getTarget()) && path.getEndNode() != null
+				&& path.getTarget().equals(path.getEndNode().asBlockPos())) {
+				boolean loaded = true;
+				for (int i = 0; i < path.getNodeCount(); i++) {
+					if (!de.villagerplus.world.LoadedColumns.ready(c.level(), path.getNodePos(i))) {
+						loaded = false;
+						break;
+					}
+				}
+				if (loaded) return path.getTarget();
+				corridorLoaded = false;
+			}
+			rememberStandReport(c.v(), "worker=" + here.toShortString() + " preview floors=" + goals.size()
+				+ " corridor=" + (corridorLoaded && !missingStandChunk ? "loaded; no exact path" : "unloaded/deferred"));
+			return null;
+		}
 		if (crewSlot >= 0) {
 			List<BlockPos> crewStands = new ArrayList<>();
 			if (frontFeet != null && floors.contains(frontFeet)) crewStands.add(frontFeet);
@@ -6971,7 +7411,7 @@ public final class Builder {
 
 	/** A crew member must not claim terrain occupied or already claimed by another slot this tick. */
 	private static boolean crewStandFree(Ctx c, BlockPos origin, int slot, int candidateSlot, BlockPos feet) {
-		if (!standable(c.level(), feet)) return false;
+		if (ZonePolicy.blocksWork(c.village(), feet) || !standable(c.level(), feet)) return false;
 		AABB occupiedArea = new AABB(feet).inflate(0.35, 0.05, 0.35);
 		if (!c.level().getEntitiesOfClass(net.minecraft.world.entity.LivingEntity.class, occupiedArea,
 			entity -> entity.isAlive() && entity != c.v()).isEmpty()) return false;
@@ -6998,6 +7438,8 @@ public final class Builder {
 
 	/** Keep a cleared stand when the mason can use it; put leaves and the one-block lip back when the path fails. */
 	private static boolean acceptStand(Ctx c, BlockPos feet, boolean corridorLoaded) {
+		// A site can predate today's Sperrzone. Even a temporary cut/restore outside the footprint changes the world.
+		if (ZonePolicy.blocksWork(c.village(), feet)) return false;
 		double distance = c.v().position().distanceToSqr(net.minecraft.world.phys.Vec3.atBottomCenterOf(feet));
 		if (distance > 36.0 && !corridorLoaded) return false;
 		List<SavedBlock> cleared = exposeStand(c.level(), feet);
@@ -7244,6 +7686,17 @@ public final class Builder {
 
 	private static void finish(Ctx c, VillageRef ref, BlockPos origin) {
 		VillageData d = ref.data();
+		boolean watchDeck = Blueprints.WATCH_DECK.equals(d.planType);
+		int totalSteps = STEPS.getOrDefault(origin.asLong(), List.of()).size();
+		if (watchDeck) {
+			var plan = WatchDeckLayout.atCenter(null, origin, Direction.from2DDataValue(d.planDir));
+			if (!WatchDeckSites.stillReserved(c.level(), ref, origin, plan.uphill()) || !WatchDeckLayout.completed(c.level(), plan)) {
+				c.setActivity("wartet auf einen vollständigen Aussichtsposten");
+				return;
+			}
+			Specials.set(ref, Blueprints.WATCH_DECK, plan.watchFeet());
+			totalSteps = plan.steps().size();
+		}
 		if (d.planType.equals(Blueprints.HOUSE) && !REPAIRS.contains(origin.asLong())) {
 			List<Step> houseSteps = STEPS.get(origin.asLong());
 			BlockPos entrance = Paths.entrance(houseSteps, origin, Direction.from2DDataValue(d.planDir));
@@ -7255,12 +7708,17 @@ public final class Builder {
 		}
 		// A finished side project (shed, house) must not leave a stale "site search failing" clock behind that lets the next
 		// house jump the open milestone before it got a single fresh search pass.
-		clearSpecialSiteSearchFailure(ref);
-		LOGGER.info("Villagers: Repurposed: Bauplan {} fertiggestellt bei {} (Tick {}, Schritt {}/{})",
-			d.planType, origin.toShortString(), c.now(), d.planStep, STEPS.getOrDefault(origin.asLong(), List.of()).size());
+		if (!watchDeck) clearSpecialSiteSearchFailure(ref);
+		if (REPAIRS.contains(origin.asLong())) {
+			LOGGER.info("Villagers: Repurposed: Reparatur {} abgeschlossen bei {} (Tick {}, Schritt {}/{})",
+				d.planType, origin.toShortString(), c.now(), d.planStep, totalSteps);
+		} else {
+			LOGGER.info("Villagers: Repurposed: Bauplan {} fertiggestellt bei {} (Tick {}, Schritt {}/{})",
+				d.planType, origin.toShortString(), c.now(), d.planStep, totalSteps);
+		}
 		ConstructionSite construction = ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.CONSTRUCTION, null);
 		if (construction != null && construction.origin().equals(origin)) {
-			ConstructionSite remaining = ConstructionSite.cleanup(c.level(), construction, Lager.combined(c.level(), ref), ref);
+			ConstructionSite remaining = ConstructionSite.cleanup(c.level(), construction, Lager.constructionStock(c.level(), ref), ref);
 			if (remaining.temporary().isEmpty()) ref.bellEntity().removeAttached(de.villagerplus.VillagerPlus.CONSTRUCTION);
 			else ref.bellEntity().setAttached(de.villagerplus.VillagerPlus.CONSTRUCTION, remaining);
 		}
@@ -7285,7 +7743,7 @@ public final class Builder {
 			List<Built> list = new ArrayList<>(ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.BUILDINGS, List.of()));
 			Palette used = PALETTES.get(origin.asLong());
 			if (used == null) {
-				used = Palette.detect(c.level(), ref.bell(), c.v(), d.planVariant >>> 2, origin);
+				used = Palette.inferUnsavedLegacyPalette(c.level(), ref.bell(), c.v(), d.planVariant >>> 2, origin);
 			}
 			used = paletteForPlan(c.level(), origin, used, biomeAt(c.level(), origin), d.planVariant);
 			List<BlockPos> fallbackOpenings = STEPS.getOrDefault(origin.asLong(), List.of()).stream()
@@ -7332,10 +7790,11 @@ public final class Builder {
 					net.minecraft.world.level.levelgen.structure.BoundingBox bb = Furnisher.boxOf(built);
 					// The compact first shed already bought and placed its chest as a saved plan step.
 					// Do not grant it an unpriced second stock of containers at completion.
-					if (!storageTemplateV2(ref, origin) && (!compactStorage(designForPlan(Blueprints.STORAGE, d.planVariant)) || storageTemplatePlanMarked(ref, origin))) {
+					boolean paidStorage = storageTemplateV2(ref, origin) || storageTemplateV3(ref, origin);
+					if (!paidStorage && (!compactStorage(designForPlan(Blueprints.STORAGE, d.planVariant)) || storageTemplatePlanMarked(ref, origin))) {
 						Furnisher.placeDoubleChests(c.level(), bb, 8);
 					}
-					List<BlockPos> storagePositions = storageTemplateV2(ref, origin)
+					List<BlockPos> storagePositions = paidStorage
 						? built.stream().filter(step -> step.item() == Items.BARREL || step.item() == Items.CHEST)
 							.map(Step::pos).filter(pos -> de.villagerplus.village.Lager.publicStorageAt(c.level(), pos)).distinct().toList()
 						: Furnisher.collectChests(c.level(), bb);
@@ -7347,6 +7806,7 @@ public final class Builder {
 				}
 			}
 			case Blueprints.DECOR -> d.extra.decor++;
+			case Blueprints.WATCH_DECK -> { } // Registration was verified against the complete paid deck above.
 			case Blueprints.TOWNHALL -> d.townHallBuilt = true;
 			default -> d.wellBuilt = true;
 		}
@@ -7362,7 +7822,7 @@ public final class Builder {
 			if (Blueprints.FARM.equals(d.planType) && d.farms == 1 && d.extra.pen.isEmpty()) {
 				c.st().buildCheckAt = c.now();
 			}
-		} else {
+		} else if (!watchDeck) {
 			d.nextBuild = c.now() + Config.BUILD_COOLDOWN;
 		}
 		d.wanted.clear();
@@ -7387,7 +7847,7 @@ public final class Builder {
 	}
 
 	static boolean canSubstituteCobble(String planType, Step step) {
-		return !Blueprints.HOUSE.equals(planType) && CobbleLike.substitutable(step);
+		return !Blueprints.HOUSE.equals(planType) && !Blueprints.WATCH_DECK.equals(planType) && CobbleLike.substitutable(step);
 	}
 
 	static Payment paymentFor(String planType, Step s, Container box) {
@@ -7460,6 +7920,14 @@ public final class Builder {
 		RepairDamage { damaged = List.copyOf(damaged); }
 	}
 
+	static boolean repairCellReplaceable(BlockState current) {
+		return current != null && !current.hasBlockEntity() && (current.isAir() || current.canBeReplaced());
+	}
+
+	private static boolean repairStillNeeded(String type, Step step, BlockState current) {
+		return repairCellReplaceable(current) && !repairStepSatisfied(type, step, current);
+	}
+
 	static RepairDamage repairDamageForCheck(Built building, List<Step> all,
 			java.util.function.Function<BlockPos, BlockState> stateAt) {
 		List<Step> damaged = new ArrayList<>();
@@ -7469,8 +7937,7 @@ public final class Builder {
 			BlockState current = stateAt.apply(step.pos());
 			if (step.free()) continue;
 			paid++;
-			boolean done = current != null && repairStepSatisfied(building.type(), step, current);
-			if (!done && (current == null || current.isAir() || current.canBeReplaced())) damaged.add(step);
+			if (repairStillNeeded(building.type(), step, current)) damaged.add(step);
 		}
 		return new RepairDamage(damaged, paid);
 	}
@@ -7483,6 +7950,45 @@ public final class Builder {
 		return new RepairDamage(damaged, repair.paid());
 	}
 
+	/**
+	 * While a granary's first tool chamber is pending, an unfunded optional window or a
+	 * decorative hay bale must not occupy the only mason. Do not waive structural work:
+	 * the caller already checked the complete shape for real damage and ruin bounds.
+	 */
+	static List<Step> fundableEarlyGranaryRepairs(List<Step> damage, int panes, int hay) {
+		List<Step> ready = new ArrayList<>();
+		for (Step step : damage) {
+			if (step.free() || step.tag() != null || step.linkedTo() != null || step.cost() <= 0) {
+				ready.add(step);
+				continue;
+			}
+			if (step.item() == Items.GLASS_PANE) {
+				if (panes < step.cost()) continue;
+				panes -= step.cost();
+			} else if (step.item() == Items.HAY_BLOCK) {
+				if (hay < step.cost()) continue;
+				hay -= step.cost();
+			}
+			ready.add(step);
+		}
+		return List.copyOf(ready);
+	}
+
+	private static boolean earlyGranaryRepair(VillageRef ref, Built building) {
+		return Blueprints.GRANARY.equals(building.type())
+			&& !de.villagerplus.village.Specials.has(ref, Blueprints.TOOLSHED);
+	}
+
+	private static List<Step> earlyGranaryRepairSteps(ServerLevel level, VillageRef ref, Built building, List<Step> damage) {
+		if (!earlyGranaryRepair(ref, building) || damage.isEmpty()) return damage;
+		Container stock = Lager.constructionStock(level, ref);
+		VillageData.BuildProject project = ref.data().buildProject(building.origin()).orElse(null);
+		Container reserved = project == null ? null : siteStock(project);
+		List<String> cargo = project == null ? List.of() : project.cargoManifest();
+		return fundableEarlyGranaryRepairs(damage, windowStock(stock, reserved, cargo, Items.GLASS_PANE),
+			windowStock(stock, reserved, cargo, Items.HAY_BLOCK));
+	}
+
 	private static boolean repairFootprintLoaded(ServerLevel level, List<Step> steps) {
 		Set<Long> checked = new HashSet<>();
 		for (Step step : steps) {
@@ -7493,41 +7999,60 @@ public final class Builder {
 		return true;
 	}
 
-	private static boolean templateRepair(VillageRef ref, VillageData data, BlockPos origin) {
-		boolean repair = REPAIRS.contains(origin.asLong())
-			|| data.buildProject(origin).filter(VillageData.BuildProject::active).map(VillageData.BuildProject::repair).orElse(false);
-		if (!repair) return false;
-		return switch (data.planType) {
-			case Blueprints.HOUSE -> houseTemplatePlanMarked(ref, origin);
-			case Blueprints.STORAGE -> storageTemplatePlanMarked(ref, origin);
-			default -> false;
-		};
+	private static boolean buildingRepair(VillageData data, BlockPos origin) {
+		return architect(data.planType) && (REPAIRS.contains(origin.asLong())
+			|| data.buildProject(origin).filter(VillageData.BuildProject::active)
+				.filter(project -> project.type().equals(data.planType)).map(VillageData.BuildProject::repair).orElse(false));
 	}
 
-	private static List<Step> recoverTemplateRepair(ServerLevel level, VillageRef ref, BlockPos origin, Ctx c) {
-		VillageData data = ref.data();
-		Built building = builtOf(ref).stream().filter(b -> b.type().equals(data.planType) && b.origin().equals(origin)).findFirst().orElse(null);
-		List<Step> remaining = List.of();
-		if (building != null) {
-			List<Step> shape = stepsOfBuilt(level, ref, building, c == null ? null : c.v());
-			if (!repairFootprintLoaded(level, shape)) return null;
-			RepairDamage repair;
-			if (Blueprints.STORAGE.equals(building.type())) {
-				VillageData.BuildProject project = data.buildProject(origin).orElse(null);
-				Container box = Lager.combined(level, ref);
-				Container reserved = project == null ? null : siteStock(project);
-				List<String> cargo = project == null ? List.of() : project.cargoManifest();
-				repair = storageTemplateRepairDamage(building, shape, level::getBlockState,
-					windowStock(box, reserved, cargo, Items.GLASS), windowStock(box, reserved, cargo, Items.GLASS_PANE));
-			} else {
-				repair = repairDamageForCheck(building, shape, level::getBlockState);
-			}
-			if (repair.damaged().size() * 2 <= repair.paid()) remaining = repair.damaged();
+	private static boolean storageTemplateBuilt(VillageRef ref, Built building) {
+		return Blueprints.STORAGE.equals(building.type()) && storageTemplatePlanMarked(ref, building.origin());
+	}
+
+	private static List<Step> repairShape(ServerLevel level, VillageRef ref, Built building, Villager worker) {
+		BlockPos origin = building.origin();
+		if (storageTemplateBuilt(ref, building) || Blueprints.HOUSE.equals(building.type()) && houseTemplatePlanMarked(ref, origin)) {
+			return stepsOfBuilt(level, ref, building, worker);
 		}
+		Palette palette = Palette.ofIds(building.palette());
+		if (palette == null) {
+			palette = PALETTES.computeIfAbsent(origin.asLong(), k -> Palette.inferUnsavedLegacyPalette(level, ref.bell(), worker));
+		}
+		palette = paletteForPlan(level, origin, palette, biomeAt(level, origin), building.variant());
+		return Architect.build(designForSavedBuilding(ref, building.type(), building.variant(), origin), palette,
+			origin, Direction.from2DDataValue(building.dir()));
+	}
+
+	private static List<Step> recoverBuildingRepair(ServerLevel level, VillageRef ref, BlockPos origin, Ctx c) {
+		VillageData data = ref.data();
+		Built building = builtOf(ref).stream().filter(b -> b.type().equals(data.planType)
+			&& b.origin().equals(origin) && b.dir() == data.planDir).findFirst().orElse(null);
+		if (building == null) return INVALID_REPAIR;
+		if (!de.villagerplus.world.LoadedColumns.ready(level, origin)) return null;
+		List<Step> shape = repairShape(level, ref, building, c == null ? null : c.v());
+		if (shape.isEmpty()) return INVALID_REPAIR;
+		if (!repairFootprintLoaded(level, shape)) return null;
+		RepairDamage repair;
+		if (storageTemplateBuilt(ref, building)) {
+			VillageData.BuildProject project = data.buildProject(origin).orElse(null);
+			Container box = Lager.constructionStock(level, ref);
+			Container reserved = project == null ? null : siteStock(project);
+			List<String> cargo = project == null ? List.of() : project.cargoManifest();
+			repair = storageTemplateRepairDamage(building, shape, level::getBlockState,
+				windowStock(box, reserved, cargo, Items.GLASS), windowStock(box, reserved, cargo, Items.GLASS_PANE));
+		} else {
+			repair = repairDamageForCheck(building, shape, level::getBlockState);
+		}
+		if (repair.damaged().size() * 2 > repair.paid()) return INVALID_REPAIR;
+		List<Step> ready = earlyGranaryRepairSteps(level, ref, building, repair.damaged());
+		// Use normal abort/stock cleanup rather than reporting deferred decor as repaired.
+		if (ready.isEmpty() && !repair.damaged().isEmpty()) return INVALID_REPAIR;
 		// The saved cursor indexed a previous damage list. Only confirmed remaining damage is safe to resume.
 		data.planStep = 0;
-		STEPS.put(origin.asLong(), remaining);
-		return remaining;
+		if (c != null) data.planProgress = c.now();
+		REPAIRS.add(origin.asLong());
+		STEPS.put(origin.asLong(), ready);
+		return ready;
 	}
 
 	/** Maurer pruefen reihum ein eigenes Gebaeude bzw. die Stadtmauer und bessern fehlende Bloecke aus. true = Ausbesserung gestartet. */
@@ -7548,25 +8073,12 @@ public final class Builder {
 		if (!de.villagerplus.world.LoadedColumns.ready(level, b.origin())) {
 			return false;
 		}
-		boolean templateStorage = Blueprints.STORAGE.equals(b.type()) && storageTemplatePlanMarked(ref, b.origin());
-		boolean templateHouse = Blueprints.HOUSE.equals(b.type()) && houseTemplatePlanMarked(ref, b.origin());
-		List<Step> all;
-		if (templateStorage || templateHouse) {
-			all = stepsOfBuilt(level, ref, b, c.v());
-			if (!repairFootprintLoaded(level, all)) return false;
-		} else {
-			// Keep the recorded palette for older generated buildings.
-			Palette palette = Palette.ofIds(b.palette());
-			if (palette == null) {
-				palette = PALETTES.computeIfAbsent(b.origin().asLong(), k -> Palette.detect(level, ref.bell(), c.v()));
-			}
-			palette = paletteForPlan(level, b.origin(), palette, biomeAt(level, b.origin()), b.variant());
-			all = Architect.build(designForPlan(b.type(), b.variant()), palette, b.origin(), Direction.from2DDataValue(b.dir()));
-		}
-		if (all.isEmpty()) return false;
+		boolean templateStorage = storageTemplateBuilt(ref, b);
+		List<Step> all = repairShape(level, ref, b, c.v());
+		if (all.isEmpty() || !repairFootprintLoaded(level, all)) return false;
 		RepairDamage repair;
 		if (templateStorage) {
-			Container box = Lager.combined(level, ref);
+			Container box = Lager.constructionStock(level, ref);
 			repair = storageTemplateRepairDamage(b, all, level::getBlockState, count(box, Items.GLASS), count(box, Items.GLASS_PANE));
 		} else {
 			repair = repairDamageForCheck(b, all, level::getBlockState);
@@ -7577,12 +8089,16 @@ public final class Builder {
 			return false;
 		}
 		if (damaged.size() * 2 > paid) {
-			// Mehr als die Haelfte fehlt: abgerissen oder zerstoert - nicht von selbst neu bauen, Eintrag vergessen.
+			// Ruin confirmation takes two sightings. Keep its ownership record even if protection or
+			// private storage temporarily prevents dismantling; only Demolition may retire that record.
+			if (de.villagerplus.village.Demolition.hasRuinShape(level, b, all)) return false;
 			List<Built> rest = new ArrayList<>(list);
 			rest.remove(b);
 			ref.bellEntity().setAttached(de.villagerplus.VillagerPlus.BUILDINGS, rest);
 			return false;
 		}
+		damaged = earlyGranaryRepairSteps(level, ref, b, damaged);
+		if (damaged.isEmpty()) return false;
 		d.planType = b.type();
 		d.planOrigin = Optional.of(b.origin());
 		d.planDir = b.dir();
@@ -7687,6 +8203,7 @@ public final class Builder {
 	 * (zum Testen des echten Bauablaufs). {@code seed} = Entwurfs-Seed; bei "wall" der Radius.
 	 */
 	public static boolean debugPlan(ServerLevel level, VillageRef ref, String type, BlockPos hintSite, Direction hintDir, long seed, Villager hint) {
+		if (Blueprints.WATCH_DECK.equals(type)) return requestWatchDeck(level, ref, hintSite, hintDir);
 		VillageData d = ref.data();
 		if (d.hasPlan()) {
 			return false;
@@ -7825,28 +8342,46 @@ public final class Builder {
 		return Math.abs(k - r) <= 1;
 	}
 
-	private static boolean startWall(Ctx c, VillageRef ref, Container box, List<Villager> all) {
+	/** Recheck the admitted last-priority wall request before paying for supplier work. */
+	public static boolean wallFundingEligible(ServerLevel level, VillageRef ref, VillageData.WallStockRequest request) {
+		VillageData d = ref.data();
+		if (d.hasPlan() || d.activeBuildProjectCount() != 0 || !d.wanted.isEmpty() || !d.townHallBuilt || !d.wellBuilt
+			|| !de.villagerplus.world.LoadedColumns.ready(level, ref.bell()) || level.getBlockEntity(ref.bell()) != ref.bellEntity()) return false;
+		List<Villager> residents = villagers(level, ref);
+		int population = residents.size();
+		if (population < Config.WALL_POP || residents.stream().anyMatch(v -> !Housing.hasHome(v))
+			|| firstPublicStorageMissing(level, d) || nextSpecial(ref, population) != null
+			|| needsHouse(population, 0, VillagePoiCache.homeCount(level, ref.bell()))) return false;
+		// startWall verifies live extent/old ring before promotion. It is not a supplier hot-path scan.
+		VillageStyle style = WALL_STYLES.computeIfAbsent(ref.bell().asLong(), k -> wallStyle(level, ref.bell(), null));
+		return BuiltInRegistries.ITEM.getKey(style.wall().asItem()).equals(request.itemId());
+	}
+
+	private static boolean startWall(Ctx c, VillageRef ref, Container box) {
 		ServerLevel level = c.level();
 		VillageData d = ref.data();
 		int radius = neededWallRadius(level, ref);
 		if (radius == 0) {
+			if (d.clearWallStockRequest()) ref.dirty();
 			c.st().buildCheckAt = c.now() + 6000;
 			return false;
 		}
 		VillageStyle style = WALL_STYLES.computeIfAbsent(ref.bell().asLong(), k -> wallStyle(level, ref.bell(), c.v()));
 		int old = d.wallBuilt ? detectWallRadius(level, ref.bell(), style) : 0;
 		if (old >= radius) {
+			if (d.clearWallStockRequest()) ref.dirty();
 			c.st().buildCheckAt = c.now() + 6000;
 			return false;
 		}
 		Item wallItem = style.wall().asItem();
 		d.wanted.clear();
-		if (JobUtil.count(box, s -> s.is(wallItem)) < 192) {
-			d.wanted.add(BuiltInRegistries.ITEM.getKey(wallItem) + "#900");
-			ref.dirty();
+		if (JobUtil.count(box, s -> s.is(wallItem)) < de.villagerplus.job.WallFunding.START_STOCK) {
+			if (d.setWallStockRequest(radius, BuiltInRegistries.ITEM.getKey(wallItem), c.now(),
+				c.now() + VillageData.MAX_WALL_STOCK_REQUEST_TTL)) ref.dirty();
 			c.st().buildCheckAt = c.now() + 1800;
 			return false;
 		}
+		d.clearWallStockRequest();
 		d.planType = Blueprints.WALL;
 		d.planOrigin = Optional.of(ref.bell());
 		d.planStep = 0;
@@ -7911,28 +8446,23 @@ public final class Builder {
 			// Chunk nicht geladen: Saeule spaeter, Auftrag wartet.
 			return waitForWall(c, ref, "wartet auf den geladenen Mauerabschnitt");
 		}
-		// Etwas Abstand zur Mauer (innen), nie auf der Mauer selbst und nicht auf der Treppe.
-		net.minecraft.core.Direction in = Wall.inward(r, d.planStep);
-		int sx = bx + in.getStepX() * 11;
-		int sz = bz + in.getStepZ() * 11;
-		BlockPos standSpot = new BlockPos(sx, Wall.groundHeight(level, sx, sz, style.wall()), sz);
-		if (!JobUtil.approach(c, standSpot, 7.0)) {
-			return true;
-		}
-		BlockPos selfPos = c.v().blockPosition();
-		if (Math.abs(selfPos.getX() - bx) < 5 && Math.abs(selfPos.getZ() - bz) < 5 && Math.abs(selfPos.getY() - standSpot.getY()) < 12) {
-			// Zu nah an der Baustelle (z. B. auf dem Wehrgang): zurueck auf festen Boden.
-			c.v().teleportTo(standSpot.getX() + 0.5, standSpot.getY(), standSpot.getZ() + 0.5);
-			return true;
-		}
+		// Choose a supported inner stand before asking the villager to walk; never relocate it onto a guessed floor.
+		Direction in = Wall.inward(r, d.planStep);
+		BlockPos standSpot = wallWorkStand(level, ref, style, bx, bz, in);
+		if (standSpot == null) return waitForWall(c, ref, "wartet auf einen sicheren Stand an der Stadtmauer");
+		BlockPos feet = c.v().blockPosition();
+		double reach = Math.abs(feet.getY() - standSpot.getY()) <= 1 && safeWorkFloor(level, feet) && !ZonePolicy.blocksWork(ref, feet) ? 2.5 : 1.0;
+		if (!JobUtil.approach(c, standSpot, reach)) return true;
+		if (!safeWorkFloor(level, c.v().blockPosition()) || ZonePolicy.blocksWork(ref, c.v().blockPosition())) return waitForWall(c, ref, "wartet auf sicheren Boden an der Stadtmauer");
 		for (int col = 0; col < 2 && d.planStep < 8 * r; col++) {
 			int t = d.planStep;
 			List<Wall.Cell> cells = Wall.column(level, ref.bell(), style.wall(), style.stairs(), style.fence(), r, t);
 			if (cells.isEmpty()) return waitForWall(c, ref, "wartet auf einen geladenen, tragfähigen Mauerabschnitt");
-			// Do not consume resources or advance the cursor through a foreign building/obstacle.
+			// Check the whole column before debiting or changing any paid or unpaid cell.
 			for (Wall.Cell cell : cells) {
 				BlockState current = level.getBlockState(cell.pos());
-				if (!Wall.matches(cell, current) && (!Wall.mayReplace(cell, current) || occupied(level, cell.pos())))
+				if (Wall.matches(cell, current)) continue;
+				if (ZonePolicy.blocksWork(ref, cell.pos()) || !Wall.mayReplace(cell, current) || occupied(level, cell.pos()))
 					return waitForWall(c, ref, "Mauerabschnitt blockiert bei " + cell.pos().toShortString());
 			}
 			if (t == 0 || t % 40 == 0) {
@@ -7961,6 +8491,20 @@ public final class Builder {
 		}
 		ref.dirty();
 		return true;
+	}
+
+	private static BlockPos wallWorkStand(ServerLevel level, VillageRef ref, VillageStyle style, int bx, int bz, Direction in) {
+		Direction tangent = in.getClockWise();
+		int sx = bx + in.getStepX() * 11;
+		int sz = bz + in.getStepZ() * 11;
+		for (int offset : new int[] {0, 1, -1, 2, -2}) {
+			int x = sx + offset * tangent.getStepX(), z = sz + offset * tangent.getStepZ();
+			if (!de.villagerplus.world.LoadedColumns.readyChunk(level, x >> 4, z >> 4)
+				|| ZonePolicy.protectedCell(ref, x, z)) continue;
+			BlockPos stand = new BlockPos(x, Wall.groundHeight(level, x, z, style.wall()), z);
+			if (safeWorkFloor(level, stand)) return stand;
+		}
+		return null;
 	}
 
 	private static boolean waitForWall(Ctx c, VillageRef ref, String activity) {
@@ -8138,7 +8682,7 @@ public final class Builder {
 			int style = yardStyle(level, origin, dir);
 			List<Step> garden = yardSteps(level, origin, dir, style);
 			if (!ZoneAwareSites.allowsPlan(ref, Blueprints.HOUSE, garden) || !yardPlotFits(level, garden, style)) return;
-			Container store = Lager.combined(level, ref);
+			Container store = Lager.constructionStock(level, ref);
 			if (store == null) return;
 			for (Step step : garden) {
 				Block block = Block.byItem(step.item());

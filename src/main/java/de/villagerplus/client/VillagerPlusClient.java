@@ -2,6 +2,7 @@ package de.villagerplus.client;
 
 import de.villagerplus.net.InfoRequest;
 import de.villagerplus.net.InfoResponse;
+import de.villagerplus.net.OpenVillagerInventory;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
@@ -111,7 +112,8 @@ public class VillagerPlusClient implements ClientModInitializer {
 				}
 			});
 		}
-		ClientPlayNetworking.registerGlobalReceiver(de.villagerplus.net.StockPolicyData.TYPE, (payload, context) -> context.client().execute(() -> BoardScreen.stockRows = payload.rows()));
+		ClientPlayNetworking.registerGlobalReceiver(de.villagerplus.net.StockPolicyData.TYPE, (payload, context) -> context.client().execute(() -> BoardScreen.updateStockRows(payload)));
+		ClientPlayNetworking.registerGlobalReceiver(de.villagerplus.net.StockPolicyDataV2.TYPE, (payload, context) -> context.client().execute(() -> BoardScreen.updateStockRows(payload)));
 		ClientPlayNetworking.registerGlobalReceiver(InfoResponse.TYPE, (payload, context) -> context.client().execute(() -> {
 			InfoPanelState state = INFO_PANELS.get(context.client().gui.screen());
 			if (state == null || state.closed || !state.visible || state.requestId != payload.requestId()) {
@@ -127,7 +129,13 @@ public class VillagerPlusClient implements ClientModInitializer {
 					BoardScreen.noticeComponent(payload.success(), payload.message(), "gui.villagerplus.board_no_village_reply")));
 			}
 		}));
-		ClientPlayNetworking.registerGlobalReceiver(de.villagerplus.net.QuotaData.TYPE, (payload, context) -> context.client().execute(() -> BoardScreen.quota = payload.rows()));
+		ClientPlayNetworking.registerGlobalReceiver(de.villagerplus.net.QuotaData.TYPE, (payload, context) -> context.client().execute(() -> {
+			if (context.client().gui.screen() instanceof BoardScreen open) open.acceptQuotaRows(payload.rows());
+			else BoardScreen.quota = payload.rows();
+		}));
+		ClientPlayNetworking.registerGlobalReceiver(de.villagerplus.net.CityTeleport.State.TYPE, (payload, context) -> context.client().execute(() -> {
+			if (context.client().gui.screen() instanceof BoardScreen open) open.acceptCityTeleport(payload);
+		}));
 		ClientPlayNetworking.registerGlobalReceiver(de.villagerplus.net.BoardData.TYPE, (payload, context) -> context.client().execute(() -> {
 			if (context.client().gui.screen() instanceof BoardScreen open) {
 				if (BoardScreen.autoPending > 0) BoardScreen.autoPending--;
@@ -144,7 +152,7 @@ public class VillagerPlusClient implements ClientModInitializer {
 				registerBoardTalkScrollbar(board);
 				return;
 			}
-			if (!(screen instanceof MerchantScreen)) {
+			if (!(screen instanceof MerchantScreen merchant)) {
 				return;
 			}
 			InfoPanelState existing = INFO_PANELS.get(screen);
@@ -180,6 +188,22 @@ public class VillagerPlusClient implements ClientModInitializer {
 				}
 			}).bounds(state.buttonX, state.buttonY, 48, 20).build();
 			Screens.getWidgets(screen).add(info);
+			if (ClientPlayNetworking.canSend(OpenVillagerInventory.TYPE)) {
+				Component title = Component.translatable("gui.villagerplus.inventory_button");
+				int buttonWidth = Math.min(174, Math.max(76, Screens.getFont(screen).width(title) + 12));
+				int x = state.buttonX + 52;
+				int y = state.buttonY;
+				if (x + buttonWidth > width - 2) {
+					x = Math.max(2, width - buttonWidth - 2);
+					y = state.buttonY + 22;
+				}
+				Button inventory = Button.builder(title, b ->
+					ClientPlayNetworking.send(new OpenVillagerInventory(merchant.getMenu().containerId)))
+					.bounds(x, y, buttonWidth, 20)
+					.tooltip(net.minecraft.client.gui.components.Tooltip.create(Component.translatable("gui.villagerplus.inventory_button_hint")))
+					.build();
+				Screens.getWidgets(screen).add(inventory);
+			}
 		});
 	}
 

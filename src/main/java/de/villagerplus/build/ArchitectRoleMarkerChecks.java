@@ -146,6 +146,25 @@ final class ArchitectRoleMarkerChecks {
 				checks++;
 			}
 		}
+		int oldGranary = Architect.withRoleMarkerVersion(Architect.Kind.GRANARY, 123456 << 2);
+		int[] olderSearch = {oldGranary, (123457 << 2), (123458 << 2), (123459 << 2)};
+		int[] expandedSearch = Builder.civicSearchVariants(Blueprints.GRANARY, olderSearch);
+		int compactVariant = expandedSearch[expandedSearch.length - 1];
+		Architect.Design regularGranary = Builder.designForPlan(Blueprints.GRANARY, oldGranary);
+		Architect.Design tightGranary = Builder.designForCivicSearch(Blueprints.GRANARY, compactVariant);
+		check(expandedSearch.length == olderSearch.length + 1
+			&& java.util.Arrays.equals(olderSearch, java.util.Arrays.copyOf(expandedSearch, olderSearch.length))
+			&& Builder.civicSearchVariants(Blueprints.GRANARY, expandedSearch) == expandedSearch
+			&& Builder.civicSearchVariants(Blueprints.STORAGE, olderSearch) == olderSearch,
+			"existing granary searches keep their cursors and gain one last compact variant; unrelated searches are unchanged");
+		check(regularGranary.hw() == 4 && regularGranary.hd() == 3 && tightGranary.hw() == 3 && tightGranary.hd() == 2
+			&& tightGranary.half() < regularGranary.half()
+			&& tightGranary.headroom() < regularGranary.headroom()
+			&& regularGranary.equals(Builder.designForPlan(Blueprints.GRANARY, compactVariant))
+			&& hasPaidItem(Architect.build(tightGranary, palette, new BlockPos(0, 80, 0), Direction.NORTH), Blocks.HAY_BLOCK),
+			"the narrower search shape retains its paid marker without reusing the material bit in a saved design");
+		checks += 2;
+
 		check(coreRoleRoofProfiles.size() == 4,
 			"school, granary, tool shed and kitchen have four distinct roof geometries in their actual paid steps");
 		checks++;

@@ -44,6 +44,7 @@ public final class G02SupplyTrace {
 	private static final Map<UUID, Trace> TRACES = new LinkedHashMap<>();
 	private static final Map<UUID, Trace> DISPATCHES = new LinkedHashMap<>();
 	private static final Map<UUID, Trace> SUPPLY_TRACES = new LinkedHashMap<>();
+	private static final LinkedHashMap<UUID, HomeChestTrace> HOME_CHEST_TRACES = new LinkedHashMap<>();
 	private static final boolean DEV = FabricLoader.getInstance().isDevelopmentEnvironment();
 
 	private G02SupplyTrace() { }
@@ -56,9 +57,22 @@ public final class G02SupplyTrace {
 	private record Trace(UUID villager, String dimension, BlockPos bell, String profession, String job,
 		String timePhase, long selectedAt, String stage, String detail, long stageAt) { }
 
+	private record HomeChestTrace(String dimension, BlockPos bell, String outcome, long tick) { }
+
+	/** Record an existing provisioning decision, not a second housing or chunk scan. */
+	public static void homeChestOutcome(ServerLevel level, Villager villager, VillageRef ref, String outcome) {
+		if (!DEV || ref == null) return;
+		UUID id = villager.getUUID();
+		HOME_CHEST_TRACES.remove(id);
+		HOME_CHEST_TRACES.put(id, new HomeChestTrace(level.dimension().identifier().toString(),
+			ref.bell().immutable(), outcome, level.getGameTime()));
+		if (HOME_CHEST_TRACES.size() > MAX_ENTRIES) HOME_CHEST_TRACES.pollFirstEntry();
+	}
+
 	private record Request(String raw, String itemId, int amount, Item item) { }
 	private record ChestView(Container container, String status) { }
 	private record PlanView(BlockPos bell, BellBlockEntity bellEntity, VillageData data) { }
+	private record ParallelPlanView(BlockPos bell, VillageData.BuildProject project) { }
 
 	/** Called once where the normal job manager has already chosen this resident's job. */
 	public static void jobSelected(ServerLevel level, Villager villager, VillageRef village, Job job, Phase phase, JobState state, long now) {
@@ -125,6 +139,7 @@ public final class G02SupplyTrace {
 		lines.add("VP090 G02 supply status — READ ONLY; dimension=" + level.dimension().identifier()
 			+ "; gameTick=" + now + "; loadedVillagers=" + loadedVillagers.size());
 		Map<BlockPos, PlanView> plans = new LinkedHashMap<>();
+		List<ParallelPlanView> parallelPlans = new ArrayList<>();
 		List<String> unavailable = new ArrayList<>();
 		for (BlockPos bellPos : candidateBells) {
 			if (!level.hasChunkAt(bellPos)) {
@@ -140,11 +155,27 @@ public final class G02SupplyTrace {
 				unavailable.add("bell " + bellPos.toShortString() + ": village attachment absent");
 				continue;
 			}
-			if (data.hasPlan()) plans.put(bellPos.immutable(), new PlanView(bellPos.immutable(), bell, data));
+			BlockPos primary = data.hasPlan() ? data.planOrigin.orElse(null) : null;
+			if (primary != null) plans.put(bellPos.immutable(), new PlanView(bellPos.immutable(), bell, data));
+			for (VillageData.BuildProject project : data.buildProjects) {
+				if (project.active() && !project.origin().equals(primary)) {
+					parallelPlans.add(new ParallelPlanView(bellPos.immutable(), project));
+				}
+			}
 		}
-		lines.add("Observed bells=" + candidateBells.size() + "; active loaded plans=" + plans.size());
+		lines.add("Observed bells=" + candidateBells.size() + "; active loaded plans=" + (plans.size() + parallelPlans.size()));
 		for (String missing : unavailable) lines.add("  unavailable: " + missing);
-		if (plans.isEmpty()) {
+		String dimension = level.dimension().identifier().toString();
+		Map<BlockPos, Map<String, Integer>> homeChest = new LinkedHashMap<>();
+		for (UUID id : loadedVillagers.keySet()) {
+			HomeChestTrace trace = HOME_CHEST_TRACES.get(id);
+			if (trace == null || !trace.dimension().equals(dimension) || !candidateBells.contains(trace.bell())
+				|| trace.tick() > now || now - trace.tick() > 24000L) continue;
+			homeChest.computeIfAbsent(trace.bell(), bell -> new java.util.TreeMap<>())
+				.merge(trace.outcome(), 1, Integer::sum);
+		}
+		homeChest.forEach((bell, outcomes) -> lines.add("  homeChestLastDay bell=" + bell.toShortString() + " " + outcomes));
+		if (plans.isEmpty() && parallelPlans.isEmpty()) {
 			lines.add("No active plan is present in loaded bell data. Any unloaded bell/data is listed above.");
 			for (BlockPos bellPos : candidateBells) {
 				if (!level.hasChunkAt(bellPos) || !(level.getBlockEntity(bellPos) instanceof BellBlockEntity bell)) continue;
@@ -194,14 +225,66 @@ public final class G02SupplyTrace {
 		} else {
 			int number = 0;
 			for (PlanView plan : plans.values()) appendPlan(lines, level, plan, loadedVillagers, ++number, now);
+			for (ParallelPlanView view : parallelPlans) {
+				VillageData.BuildProject project = view.project();
+				int total = project.construction().filter(site -> !site.phaseEnds().isEmpty())
+					.map(site -> site.phaseEnds().getLast()).orElse(0);
+				lines.add("Plan " + (++number) + ": bell=" + view.bell().toShortString() + " type=" + project.type()
+					+ " origin=" + loadedPos(level, project.origin()) + " parallel step=" + project.step()
+					+ (total > 0 ? "/" + total : "") + " owner=" + project.owner().map(UUID::toString).orElse("unassigned")
+					 + " repair=" + project.repair()
+					+ " requested=" + (project.wanted().isEmpty() ? "none" : String.join(", ", project.wanted())));
+				appendParallelWork(lines, level, project, loadedVillagers);
+			}
 		}
 		for (String line : lines) source.sendSuccess(() -> Component.literal(line), false);
+	}
+
+	private static void appendParallelWork(List<String> lines, ServerLevel level, VillageData.BuildProject project,
+		Map<UUID, Villager> loaded) {
+		var steps = Builder.cachedPlanForCheck(project.origin());
+		if (steps != null && project.step() < steps.size()) {
+			var step = steps.get(project.step());
+			var target = step.pos();
+			String current = de.villagerplus.world.LoadedColumns.ready(level, target)
+				? BuiltInRegistries.BLOCK.getKey(level.getBlockState(target).getBlock()).toString() : "unloaded";
+			lines.add("  cachedStep target=" + target.toShortString() + " item="
+				+ (step.item() == null ? "none" : BuiltInRegistries.ITEM.getKey(step.item()))
+				+ " cost=" + step.cost() + " optional=" + step.optional() + " current=" + current);
+		} else {
+			lines.add("  cachedStep unavailable (no plan generation attempted by the diagnostic)");
+		}
+		var owner = project.owner().map(loaded::get).orElse(null);
+		if (owner != null) {
+			lines.add("  ownerActivity " + parallelWorker(level, owner));
+			var supply = SUPPLY_TRACES.get(owner.getUUID());
+			if (supply != null && supply.dimension().equals(level.dimension().identifier().toString()))
+				appendTrace(lines, supply, level.getGameTime(), "  latestSupplyTrace: ");
+		}
+		for (String row : project.cargoManifest().stream().limit(8).toList()) {
+			String[] parts = row.split("\\|", 4);
+			if (parts.length != 4) continue;
+			Villager carrier;
+			try { carrier = loaded.get(UUID.fromString(parts[0])); }
+			catch (IllegalArgumentException ex) { continue; }
+			lines.add("  cargo " + parts[1] + " x" + parts[2] + " carrier="
+				+ (carrier == null ? parts[0] + " (unloaded)" : parallelWorker(level, carrier)));
+		}
+	}
+
+	private static String parallelWorker(ServerLevel level, Villager worker) {
+		String walk = worker.getBrain().getMemory(MemoryModuleType.WALK_TARGET)
+			.map(target -> target.getTarget().currentBlockPosition().toShortString()).orElse("none");
+		return worker.getName().getString() + " location=" + worker.blockPosition().toShortString()
+			+ " walkTarget=" + walk + " activity=" + JobManager.activityOf(worker, level);
 	}
 
 	private static void appendPlan(List<String> lines, ServerLevel level, PlanView plan,
 		Map<UUID, Villager> loadedVillagers, int number, long now) {
 		VillageData data = plan.data();
 		BlockPos origin = data.planOrigin.orElse(null);
+		VillageData.BuildProject persistedProject = origin == null ? null : data.buildProject(origin).orElse(null);
+		List<String> requested = persistedProject == null ? List.copyOf(data.wanted) : persistedProject.wanted();
 		ConstructionSite construction = plan.bellEntity().getAttachedOrElse(VillagerPlus.CONSTRUCTION, null);
 		String constructionPhase;
 		if (construction != null && origin != null && construction.origin().equals(origin) && !construction.phaseEnds().isEmpty()) {
@@ -215,8 +298,9 @@ public final class G02SupplyTrace {
 			+ (level.hasChunkAt(origin) ? " (chunk loaded)" : " (chunk unloaded)");
 		lines.add("");
 		lines.add("Plan " + number + ": bell=" + plan.bell().toShortString() + " type=" + data.planType
-			+ " origin=" + originText + " phase=" + constructionPhase);
-		lines.add("  requested=" + (data.wanted.isEmpty() ? "none" : String.join(", ", data.wanted)));
+			+ " origin=" + originText + " phase=" + constructionPhase
+			+ (persistedProject == null ? "" : " repair=" + persistedProject.repair()));
+		lines.add("  requested=" + (requested.isEmpty() ? "none" : String.join(", ", requested)));
 
 		UUID ownerId = data.planBuilder().orElse(null);
 		Villager owner = ownerId == null ? null : loadedVillagers.get(ownerId);
@@ -252,11 +336,11 @@ public final class G02SupplyTrace {
 		if (owner == null) lines.add("  worker cursors=unavailable (no loaded plan owner)");
 
 		ChestView chest = chest(level, plan);
-		if (data.wanted.isEmpty()) {
+		if (requested.isEmpty()) {
 			lines.add("  stock: no requested item counts; village chest=" + chest.status()
 				+ "; worker inventory=" + (owner == null ? "unavailable" : "loaded"));
 		} else {
-			for (String raw : data.wanted) {
+			for (String raw : requested) {
 				Request request = parseRequest(raw);
 				if (request.item() == null) {
 					lines.add("  stock " + raw + ": unrecognized item id; chest=" + chest.status()

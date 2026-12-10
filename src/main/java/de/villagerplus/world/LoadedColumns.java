@@ -54,6 +54,21 @@ public final class LoadedColumns {
 		return server.getChunkSource().getChunkNow(chunkX, chunkZ) != null;
 	}
 
+	/** Checks every distinct full X/Z chunk of an inclusive rectangle, without loading terrain. */
+	public static boolean readyRectangle(ServerLevel level, int x0, int z0, int x1, int z1) {
+		int minChunkX = SectionPos.blockToSectionCoord(Math.min(x0, x1));
+		int maxChunkX = SectionPos.blockToSectionCoord(Math.max(x0, x1));
+		int minChunkZ = SectionPos.blockToSectionCoord(Math.min(z0, z1));
+		int maxChunkZ = SectionPos.blockToSectionCoord(Math.max(z0, z1));
+		var source = level.getChunkSource();
+		for (int x = minChunkX; x <= maxChunkX; x++) {
+			for (int z = minChunkZ; z <= maxChunkZ; z++) {
+				if (source.getChunkNow(x, z) == null) return false;
+			}
+		}
+		return true;
+	}
+
 	/** {@link Level#getHeight} when the column is ready, otherwise {@link Level#getMinY()} and never a chunk load. */
 	public static int heightOrMinY(Level level, Heightmap.Types type, int blockX, int blockZ) {
 		Integer h = height(level, type, blockX, blockZ);

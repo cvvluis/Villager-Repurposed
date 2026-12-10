@@ -31,6 +31,15 @@ public final class VillagerInventoryChecks {
 	private VillagerInventoryChecks() { }
 
 	public static int run(ServerLevel level, BlockPos at) {
+		if (!ButcherChecks.prepareEntityTickingFixture(level, at)) return -1;
+		try {
+			return runReady(level, at);
+		} finally {
+			ButcherChecks.releaseEntityTickingFixture(level, at);
+		}
+	}
+
+	private static int runReady(ServerLevel level, BlockPos at) {
 		Villager villager = create(level);
 		var trader = Objects.requireNonNull(EntityTypes.WANDERING_TRADER.create(level, EntitySpawnReason.COMMAND));
 		var player = new FixturePlayer(level);
@@ -109,7 +118,130 @@ public final class VillagerInventoryChecks {
 		player.setPos(feet.add(20.0, 0.0, 0.0));
 		checks += check(click(level, player, villager, InteractionHand.MAIN_HAND, new ItemStack(Items.DIAMOND)) == InteractionResult.FAIL
 			&& player.getMainHandItem().getCount() == 1, "a server-side out-of-range handoff cannot move items");
-		return checks;
+		return checks + editorChecks(level, at, cargo);
+	}
+
+	private static int editorChecks(ServerLevel level, BlockPos at, ItemStack cargo) {
+		level.getChunkAt(at);
+		var villager = create(level);
+		var player = new FixturePlayer(level);
+		var intruder = new FixturePlayer(level);
+		var feet = Vec3.atBottomCenterOf(at);
+		var stock = villager.getInventory();
+		var wall = at.east().above();
+		var oldWall = level.getBlockState(wall);
+		villager.setPos(feet);
+		villager.setNoAi(true);
+		player.setPos(feet.add(2, 0, 0));
+		intruder.setPos(feet.add(2, 0, 0));
+		if (!level.addFreshEntity(villager)) throw new IllegalStateException("Inventory editor fixture could not register villager");
+		try {
+			int checks = 0;
+			var menu = new VillagerInventoryMenu(27, player.getInventory(), player, villager);
+			villager.setTradingPlayer(player);
+			player.containerMenu = new net.minecraft.world.inventory.MerchantMenu(26, player.getInventory(), villager);
+			checks += check(!menu.stillValid(player) && VillagerInventoryMenu.tradeTarget(player, 26) == null,
+				"ordinary Survival cannot open or act in the villager inventory editor");
+			player.operator = true;
+			checks += check(level.getEntity(villager.getUUID()) == villager,
+				"editor fixture villager is reachable in the live server entity index");
+			checks += check(player.permissions().hasPermission(net.minecraft.server.permissions.Permissions.COMMANDS_GAMEMASTER)
+				&& !player.isCreative() && !player.isSpectator(), "fixture player is a non-Creative game-master operator");
+			checks += check(player.isWithinEntityInteractionRange(villager, 0.0) && player.hasLineOfSight(villager),
+				"operator and real villager are within vanilla interaction range and have a clear sight line");
+			checks += check(menu.stillValid(player) && !menu.stillValid(intruder),
+				"only the qualifying operator can use this open editor instance");
+			checks += check(player.containerMenu.stillValid(player) && villager.getTradingPlayer() == player
+				&& VillagerInventoryMenu.tradeTarget(player, 26) == villager && VillagerInventoryMenu.tradeTarget(player, 25) == null,
+				"only the exact current trade id resolves the live villager from its own merchant session");
+			player.operator = false;
+			player.creative = true;
+			checks += check(menu.stillValid(player), "Creative mode can edit without operator permission");
+			player.spectator = true;
+			checks += check(!menu.stillValid(player), "spectators cannot edit even if the player also has Creative authority");
+			player.spectator = false;
+			villager.setTradingPlayer(intruder);
+			checks += check(!menu.stillValid(player) && VillagerInventoryMenu.tradeTarget(player, 26) == null,
+				"another player's live trade cannot authorize this player");
+			villager.setTradingPlayer(null);
+			player.containerMenu = menu;
+
+			var copper = new ItemStack(Items.COPPER_INGOT, 7);
+			copper.set(DataComponents.CUSTOM_NAME, Component.literal("Editor copper"));
+			var pickup = net.minecraft.world.inventory.ContainerInput.PICKUP;
+			var quickMove = net.minecraft.world.inventory.ContainerInput.QUICK_MOVE;
+			menu.setCarried(copper.copy());
+			menu.clicked(26, 0, pickup, player);
+			var reloadedStock = reload(level, villager).getInventory();
+			// Vanilla stores nonempty item stacks in order and compacts empty slots on reload.
+			checks += check(menu.getCarried().isEmpty() && ItemStack.matches(stock.getItem(26), copper)
+				&& ItemStack.matches(reloadedStock.getItem(0), copper) && reloadedStock.countItem(Items.COPPER_INGOT) == 7,
+				"native slot edit writes the real 27th slot and vanilla reload preserves its stack and components");
+			menu.clicked(26, 0, pickup, player);
+			checks += check(stock.getItem(26).isEmpty() && ItemStack.matches(menu.getCarried(), copper),
+				"normal removal transfers the same stack without making a copy");
+			menu.setCarried(ItemStack.EMPTY);
+			player.getInventory().setItem(0, copper.copy());
+			menu.clicked(54, 0, quickMove, player);
+			menu.clicked(0, 0, quickMove, player);
+			checks += check(stock.countItem(Items.COPPER_INGOT) == 0
+				&& player.getInventory().countItem(Items.COPPER_INGOT) == 7,
+				"shift-click moves ordinary items both ways without loss or duplication");
+
+			stock.setItem(9, cargo.copy());
+			var schoolCargo = new ItemStack(Items.GLASS, 2);
+			var schoolTag = new net.minecraft.nbt.CompoundTag();
+			schoolTag.putString("vp_school_furnish_dimension", level.dimension().identifier().toString());
+			schoolCargo.set(DataComponents.CUSTOM_DATA, net.minecraft.world.item.component.CustomData.of(schoolTag));
+			stock.setItem(10, schoolCargo.copy());
+			for (var mode : new net.minecraft.world.inventory.ContainerInput[]{
+					pickup, quickMove, net.minecraft.world.inventory.ContainerInput.SWAP,
+					net.minecraft.world.inventory.ContainerInput.CLONE, net.minecraft.world.inventory.ContainerInput.THROW,
+					net.minecraft.world.inventory.ContainerInput.PICKUP_ALL}) {
+				menu.clicked(9, 0, mode, player);
+				menu.clicked(10, 0, mode, player);
+			}
+			checks += check(menu.getSlot(9).getItem().isEmpty() && menu.getSlot(10).getItem().isEmpty()
+				&& ItemStack.matches(stock.getItem(9), cargo) && ItemStack.matches(stock.getItem(10), schoolCargo)
+				&& menu.getCarried().isEmpty() && player.getInventory().countItem(Items.OAK_PLANKS) == 0,
+				"reserved construction and furnishing stacks remain unchanged and expose no receipt data to the client");
+
+			player.getInventory().setItem(0, cargo.copy());
+			menu.clicked(54, 0, quickMove, player);
+			menu.clicked(11, 0, net.minecraft.world.inventory.ContainerInput.SWAP, player);
+			menu.setCarried(schoolCargo.copy());
+			menu.clicked(11, 0, pickup, player);
+			menu.clicked(-999, 0, net.minecraft.world.inventory.ContainerInput.QUICK_CRAFT, player);
+			menu.clicked(11, 1, net.minecraft.world.inventory.ContainerInput.QUICK_CRAFT, player);
+			menu.clicked(-999, 2, net.minecraft.world.inventory.ContainerInput.QUICK_CRAFT, player);
+			checks += check(stock.getItem(11).isEmpty() && ItemStack.matches(player.getInventory().getItem(0), cargo)
+				&& ItemStack.matches(menu.getCarried(), schoolCargo) && !menu.getSlot(11).mayPlace(schoolCargo),
+				"shift-click, hotbar swap, pickup and drag cannot inject transaction-marked stock");
+
+			menu.setCarried(copper.copy());
+			menu.clicked(-999, 8, net.minecraft.world.inventory.ContainerInput.QUICK_CRAFT, player);
+			menu.clicked(11, 9, net.minecraft.world.inventory.ContainerInput.QUICK_CRAFT, player);
+			menu.clicked(-999, 10, net.minecraft.world.inventory.ContainerInput.QUICK_CRAFT, player);
+			menu.clicked(11, 0, pickup, player);
+			menu.clicked(11, 0, net.minecraft.world.inventory.ContainerInput.CLONE, player);
+			checks += check(ItemStack.matches(stock.getItem(11), copper) && menu.getCarried().isEmpty(),
+				"Creative fill or clone cannot multiply ordinary stacks through the villager editor");
+
+			level.setBlock(wall, net.minecraft.world.level.block.Blocks.STONE.defaultBlockState(), 2);
+			menu.clicked(11, 0, pickup, player);
+			checks += check(!menu.stillValid(player) && ItemStack.matches(stock.getItem(11), copper),
+				"a wall built between player and villager invalidates the open menu before a click");
+			level.setBlock(wall, oldWall, 2);
+			player.setPos(feet.add(20, 0, 0));
+			menu.clicked(11, 0, pickup, player);
+			checks += check(!menu.stillValid(player) && menu.getCarried().isEmpty()
+				&& ItemStack.matches(stock.getItem(11), copper),
+				"moving away invalidates an already open editor and cannot change the real villager stock");
+			return checks;
+		} finally {
+			level.setBlock(wall, oldWall, 2);
+			villager.discard();
+		}
 	}
 
 	private static Villager create(ServerLevel level) {
@@ -136,6 +268,8 @@ public final class VillagerInventoryChecks {
 
 	private static final class FixturePlayer extends ServerPlayer {
 		boolean spectator;
+		boolean operator;
+		boolean creative;
 
 		FixturePlayer(ServerLevel level) {
 			super(level.getServer(), level, new GameProfile(UUID.randomUUID(), "HandoffFixture"), ClientInformation.createDefault());
@@ -144,6 +278,17 @@ public final class VillagerInventoryChecks {
 		@Override
 		public boolean isSpectator() {
 			return spectator;
+		}
+
+		@Override
+		public boolean isCreative() {
+			return creative;
+		}
+
+		@Override
+		public net.minecraft.server.permissions.PermissionSet permissions() {
+			return operator ? net.minecraft.server.permissions.PermissionSet.ALL_PERMISSIONS
+				: net.minecraft.server.permissions.PermissionSet.NO_PERMISSIONS;
 		}
 
 		@Override

@@ -16,6 +16,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.Container;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityTypes;
@@ -67,6 +68,13 @@ public final class MiningCycleChecks {
 			worker.addTag("vp090_fixture");
 			level.addFreshEntity(worker);
 			Ctx context = new Ctx(level, worker, new JobState(), worker.getAttachedOrCreate(VillagerPlus.MEMORY), null, level.getGameTime());
+
+			List<ItemStack> silkOre = ResourceYield.scaleExcavated(Items.IRON_ORE,
+				List.of(new ItemStack(Items.IRON_ORE, 2)), 150, 1L);
+			List<ItemStack> rawOre = ResourceYield.scaleExcavated(Items.IRON_ORE,
+				List.of(new ItemStack(Items.RAW_IRON, 2)), 150, 1L);
+			check(silkOre.getFirst().getCount() == 2 && rawOre.getFirst().getCount() == 3,
+				"re-placeable Silk Touch ore does not multiply; converted raw ore still receives the configured bonus"); checks++;
 
 			VillageData.Mine waitingMine = new VillageData.Mine(origin, Direction.EAST.get2DDataValue(), 4, origin.getY() - 2, false);
 			int preferredA = Mining.preferredMineWaitingSlot(new UUID(0L, 1L));
@@ -199,6 +207,14 @@ public final class MiningCycleChecks {
 			check(assignedWaitingSlots.size() == 24 && assignedWaitingTargets.size() == 24
 				&& waitingMine.index == 4 && !waitingMine.done,
 				"more than 18 residents disperse while the active mine section remains unchanged"); checks++;
+			check(Mining.nextMineWorkWaypoint(waitingMine, -1, 3, 0).equals(waitingMine.entrance)
+				&& Mining.nextMineWorkWaypoint(waitingMine, -1, 3, 1).equals(waitingMine.entrance)
+				&& Mining.nextMineWorkWaypoint(waitingMine, -1, 3, 2).equals(waitingMine.entrance),
+				"all deep lanes enter via the same center portal used by the surface admission probe"); checks++;
+			check(Mining.nextMineWorkWaypoint(waitingMine, 0, 3, 2).equals(Mining.mineWorkStand(waitingMine, 1, 2))
+				&& Mining.nextMineWorkWaypoint(waitingMine, -1, 0, 2).equals(Mining.mineWorkStand(waitingMine, 0, 2)),
+				"on arrival the walker still uses its assigned lane, including shallow work at section zero"); checks++;
+
 
 			BlockPos vein = origin.east();
 			level.setBlock(vein, Blocks.STONE.defaultBlockState(), 3);
@@ -312,11 +328,130 @@ public final class MiningCycleChecks {
 			plan.wanted.add("minecraft:stone_bricks#4");
 			check(Mining.needed(level, null, plan, stock, Mining.Need.STONE),
 				"a loaded-recipe stone-brick shortage authorizes only the required mine input"); checks++;
+			checks += checkPlanIronDelivery(level, origin.east(60), worker);
 			return checks;
 		} finally {
 			for (Villager queued : queueWorkers) queued.discard();
 			if (worker != null) worker.discard();
 			before.forEach((pos, state) -> level.setBlock(pos, state, 2));
+		}
+	}
+
+	private static int checkPlanIronDelivery(ServerLevel level, BlockPos bell, Villager worker) {
+		Map<BlockPos, BlockState> before = new java.util.LinkedHashMap<>();
+		BlockPos chest = bell.east(3), entrance = bell.north(10);
+		for (BlockPos p : List.of(bell, bell.below(), chest, chest.below())) {
+			level.getChunkAt(p);
+			before.put(p, level.getBlockState(p));
+		}
+		var ref = de.villagerplus.dev.Checks090.fixtureForEquipment(level, bell);
+		var depot = ref.chest(level);
+		try {
+			for (int x = -4; x <= 4; x++) for (int z = -4; z <= 4; z++) {
+				if (x == 0 && z == 0 || chest.offset(x, 0, z).equals(bell)) continue;
+				BlockPos feet = chest.offset(x, 0, z);
+				level.getChunkAt(feet);
+				for (BlockPos pos : List.of(feet.below(), feet, feet.above())) before.putIfAbsent(pos, level.getBlockState(pos));
+				level.setBlock(feet.below(), Blocks.STONE.defaultBlockState(), 3);
+				level.setBlock(feet, Blocks.AIR.defaultBlockState(), 3);
+				level.setBlock(feet.above(), Blocks.AIR.defaultBlockState(), 3);
+			}
+			for (int step = 0; step <= 5; step++) {
+				BlockPos feet = entrance.north(step).below(step);
+				level.getChunkAt(feet);
+				for (BlockPos pos : List.of(feet.below(), feet, feet.above())) before.putIfAbsent(pos, level.getBlockState(pos));
+				level.setBlock(feet.below(), Blocks.STONE.defaultBlockState(), 3);
+				level.setBlock(feet, Blocks.AIR.defaultBlockState(), 3);
+				level.setBlock(feet.above(), Blocks.AIR.defaultBlockState(), 3);
+			}
+			int dispatchChecks = checkPaidAnvilDispatch(level, ref, depot, chest.south(18));
+			ref.data().mine = Optional.of(new VillageData.Mine(entrance, Direction.NORTH.get2DDataValue(), 5, entrance.getY() - 6, false));
+			ref.data().planType = de.villagerplus.build.Blueprints.TOOLSHED;
+			ref.data().planOrigin = Optional.of(chest.south(18));
+			var state = new JobState();
+			var memory = worker.getAttachedOrCreate(VillagerPlus.MEMORY);
+			long now = level.getGameTime() + 200;
+			worker.getInventory().clearContent();
+			worker.getInventory().setItem(0, new ItemStack(Items.RAW_IRON, 4));
+			worker.getInventory().setItem(1, new ItemStack(Items.RAW_COPPER, 3));
+			worker.setPos(net.minecraft.world.phys.Vec3.atBottomCenterOf(entrance.north(3).below(3)));
+			check(!Mining.deliverPlanIron(new Ctx(level, worker, state, memory, ref, now), ref, depot),
+				"metal still in the mine is not diverted for a background anvil with no current build request");
+			ref.data().wanted.add("minecraft:anvil#1");
+			worker.getInventory().getItem(0).setCount(3);
+			check(!Mining.deliverPlanIron(new Ctx(level, worker, state, memory, ref, now + 5), ref, depot),
+				"three iron units do not yet interrupt a large anvil request while safely underground");
+			worker.getInventory().getItem(0).setCount(4);
+			check(Mining.deliverPlanIron(new Ctx(level, worker, state, memory, ref, now + 10), ref, depot)
+				&& state.mineCheckAt > now + 10 && depot.isEmpty()
+				&& worker.getInventory().getItem(0).getCount() == 4,
+				"a useful raw-iron batch starts the real mine exit process instead of inserting into the depot remotely");
+			worker.setPos(net.minecraft.world.phys.Vec3.atBottomCenterOf(chest.south(7)));
+			Mining.deliverPlanIron(new Ctx(level, worker, state, memory, ref, now + 60), ref, depot);
+			check(depot.isEmpty() && state.target != null && state.target.distSqr(chest) < 20,
+				"the surfaced worker chooses a nearby public delivery stand, still without inserting from afar");
+			worker.setPos(net.minecraft.world.phys.Vec3.atBottomCenterOf(state.target));
+			check(Mining.deliverPlanIron(new Ctx(level, worker, state, memory, ref, now + 80), ref, depot)
+				&& JobUtil.count(depot, stack -> stack.is(Items.RAW_IRON)) == 4
+				&& JobUtil.count(worker.getInventory(), stack -> stack.is(Items.RAW_IRON)) == 0
+				&& JobUtil.count(worker.getInventory(), stack -> stack.is(Items.RAW_COPPER)) == 3,
+				"only the four real iron units move, after arrival at the public stand");
+			ref.bellEntity().setAttached(VillagerPlus.STOCK_POLICIES, Map.of("minecraft:raw_iron", 0));
+			worker.getInventory().setItem(0, new ItemStack(Items.RAW_IRON, 4));
+			check(!Mining.deliverPlanIron(new Ctx(level, worker, state, memory, ref, now + 200), ref, depot)
+				&& JobUtil.count(worker.getInventory(), stack -> stack.is(Items.RAW_IRON)) == 4,
+				"a closed public ore target retains the whole load");
+			return 6 + dispatchChecks;
+		} finally {
+			before.forEach((pos, block) -> level.setBlock(pos, block, 3));
+		}
+	}
+
+	private static int checkPaidAnvilDispatch(ServerLevel level, VillageRef ref, Container depot, BlockPos projectOrigin) {
+		VillageData data = ref.data();
+		String toolshed = de.villagerplus.build.Blueprints.TOOLSHED;
+		List<String> request = List.of("minecraft:anvil#1");
+		check(!data.hasPlan() && !Mining.needed(level, ref, data, depot, Mining.Need.STONE)
+			&& Workstation.anvilIronShortage(level, ref, data, depot) == 31
+			&& !MasonJob.shouldMinePaidAnvil(level, ref, depot),
+			"a missing background anvil alone does not dispatch a mason for iron, even with no stone demand");
+
+		data.wanted.addAll(request);
+		check(!MasonJob.shouldMinePaidAnvil(level, ref, depot),
+			"an obsolete anvil desire without a current plan does not dispatch a mason");
+		data.wanted.clear();
+		try {
+			data.buildProjects.add(new VillageData.BuildProject(toolshed, projectOrigin, 0, 0, 0, Optional.empty(), 0L,
+				Optional.empty(), 0L, request, VillageData.ProjectHaul.empty(), Optional.empty(), Optional.empty(), Optional.empty(), false, true));
+			check(!MasonJob.shouldMinePaidAnvil(level, ref, depot),
+				"a saved cleanup-only anvil request cannot dispatch a mason");
+			data.buildProjects.clear();
+			data.buildProjects.add(new VillageData.BuildProject(toolshed, projectOrigin, 0, 0, 0, Optional.empty(), 0L,
+				Optional.empty(), 0L, request, VillageData.ProjectHaul.empty(), Optional.empty(), Optional.empty(), Optional.empty(), false, false));
+			check(!data.hasPlan() && MasonJob.shouldMinePaidAnvil(level, ref, depot),
+				"an active secondary toolshed with an unfilled paid anvil request can dispatch iron work");
+			data.buildProjects.clear();
+
+			data.planType = toolshed;
+			data.planOrigin = Optional.of(projectOrigin);
+			data.wanted.addAll(request);
+			check(MasonJob.shouldMinePaidAnvil(level, ref, depot),
+				"an active primary toolshed requests real anvil iron when stone is covered");
+			depot.setItem(0, new ItemStack(Items.ANVIL));
+			check(!MasonJob.shouldMinePaidAnvil(level, ref, depot),
+				"an existing paid output stops iron dispatch without removing that anvil");
+			depot.setItem(0, ItemStack.EMPTY);
+			data.wanted.add("minecraft:cobblestone#4");
+			check(Mining.needed(level, ref, data, depot, Mining.Need.STONE)
+				&& !MasonJob.shouldMinePaidAnvil(level, ref, depot),
+				"an unmet stone request still wins over an active paid anvil");
+			return 7;
+		} finally {
+			depot.setItem(0, ItemStack.EMPTY);
+			data.planType = "";
+			data.planOrigin = Optional.empty();
+			data.wanted.clear();
+			data.buildProjects.clear();
 		}
 	}
 
@@ -346,6 +481,62 @@ public final class MiningCycleChecks {
 			Map.entry(Blocks.EMERALD_ORE, Items.EMERALD), Map.entry(Blocks.DEEPSLATE_EMERALD_ORE, Items.EMERALD),
 			Map.entry(Blocks.NETHER_GOLD_ORE, Items.GOLD_NUGGET), Map.entry(Blocks.NETHER_QUARTZ_ORE, Items.QUARTZ),
 			Map.entry(Blocks.ANCIENT_DEBRIS, Items.ANCIENT_DEBRIS));
+		context.v().getInventory().clearContent();
+		ItemStack weak = new ItemStack(Items.WOODEN_PICKAXE);
+		context.v().getInventory().setItem(0, weak);
+		level.setBlock(face, Blocks.IRON_ORE.defaultBlockState(), 3);
+		level.setBlock(vein, Blocks.DEEPSLATE_IRON_ORE.defaultBlockState(), 3);
+		VillageData.Mine ironFace = new VillageData.Mine(base, Direction.NORTH.get2DDataValue(), 0, base.getY(), false);
+		Mining.dig(context, ref, ironFace, weak);
+		check(ironFace.index == 0 && level.getBlockState(face).is(Blocks.IRON_ORE)
+			&& !Mining.breakBlock(context, vein, weak) && level.getBlockState(vein).is(Blocks.DEEPSLATE_IRON_ORE)
+			&& JobUtil.count(context.v().getInventory(), stack -> stack.is(Items.RAW_IRON)) == 0,
+			"wooden pick preserves exposed iron, adjoining deep ore and the saved section");
+		context.v().getInventory().setItem(1, new ItemStack(Items.STONE_PICKAXE));
+		Mining.dig(context, ref, ironFace, weak);
+		check(ironFace.index == 1 && level.getBlockState(face).isAir() && level.getBlockState(vein).isAir()
+			&& JobUtil.count(context.v().getInventory(), stack -> stack.is(Items.RAW_IRON)) >= 2,
+			"the carried stone upgrade, not the first wooden tool, mines the real iron and advances the section");
+		var zoneRef = (net.minecraft.world.level.block.entity.BellBlockEntity) level.getBlockEntity(bell);
+		var protectedContext = new Ctx(level, context.v(), context.st(), context.mem(), ref, context.now());
+		BlockPos floor = base.below();
+		BlockState previousFloor = level.getBlockState(floor), previousSupport = level.getBlockState(floor.below());
+		BlockPos beyondVein = vein.east();
+		BlockState previousVeinNeighbor = level.getBlockState(beyondVein);
+		try {
+			var pick = new ItemStack(Items.DIAMOND_PICKAXE);
+			context.v().getInventory().clearContent();
+			context.v().getInventory().setItem(0, pick);
+			context.v().getInventory().setItem(1, new ItemStack(Items.COBBLESTONE));
+			level.setBlock(floor.below(), Blocks.STONE.defaultBlockState(), 3);
+			level.setBlock(floor, Blocks.AIR.defaultBlockState(), 3);
+			level.setBlock(face, Blocks.DIAMOND_ORE.defaultBlockState(), 3);
+			level.setBlock(vein, Blocks.DIAMOND_ORE.defaultBlockState(), 3);
+			var protectedFace = new de.villagerplus.village.ZonePolicy.Zone("mine-face", "protected",
+				face.getX(), face.getZ(), face.getX(), face.getZ());
+			var protectedVein = new de.villagerplus.village.ZonePolicy.Zone("mine-vein", "protected",
+				vein.getX(), vein.getZ(), vein.getX(), vein.getZ());
+			zoneRef.setAttached(VillagerPlus.ZONES, List.of(protectedFace, protectedVein));
+			var section = new VillageData.Mine(base, Direction.NORTH.get2DDataValue(), 0, base.getY(), false);
+			Mining.dig(protectedContext, ref, section, pick);
+			check(section.index == 0 && !section.done && level.getBlockState(floor).isAir()
+				&& level.getBlockState(face).is(Blocks.DIAMOND_ORE)
+				&& context.v().getInventory().getItem(1).is(Items.COBBLESTONE),
+				"protected planned cross-section pauses before repairing an unprotected floor or advancing the saved cursor");
+			zoneRef.setAttached(VillagerPlus.ZONES, List.of(protectedVein));
+			level.setBlock(beyondVein, Blocks.DIAMOND_ORE.defaultBlockState(), 3);
+			Mining.dig(protectedContext, ref, section, pick);
+			check(section.index == 1 && level.getBlockState(floor).is(Blocks.COBBLESTONE)
+				&& level.getBlockState(face).isAir() && level.getBlockState(vein).is(Blocks.DIAMOND_ORE)
+				&& level.getBlockState(beyondVein).is(Blocks.DIAMOND_ORE)
+				&& JobUtil.count(context.v().getInventory(), stack -> stack.is(Items.DIAMOND)) >= 1,
+				"the same section resumes; its actual ore is gathered but the protected adjoining ore and its hidden continuation remain");
+		} finally {
+			zoneRef.removeAttached(VillagerPlus.ZONES);
+			level.setBlock(floor, previousFloor, 3);
+			level.setBlock(floor.below(), previousSupport, 3);
+			level.setBlock(beyondVein, previousVeinNeighbor, 3);
+		}
 		for (Map.Entry<Block, Item> ore : vanillaOres.entrySet()) {
 			context.v().getInventory().clearContent();
 			ItemStack tool = new ItemStack(Items.DIAMOND_PICKAXE);
@@ -364,7 +555,7 @@ public final class MiningCycleChecks {
 			"normal excavation leaves ore beyond a gap in the vein for another route");
 		check(Mining.mineOutputForKitRoom(new ItemStack(Items.ANCIENT_DEBRIS)),
 			"conventional ore blocks dropped as items can be unloaded with other mine output");
-		return vanillaOres.size() + 4;
+		return vanillaOres.size() + 8;
 	}
 
 	private static void check(boolean ok, String message) {

@@ -2,6 +2,8 @@ package de.villagerplus.job;
 
 import de.villagerplus.VillagerPlus;
 import de.villagerplus.mixin.CompoundContainerAccessorMixin;
+import de.villagerplus.mixin.DecoratedPotRecipeAccessor;
+import de.villagerplus.mixin.FireworkRocketRecipeAccessor;
 import de.villagerplus.village.ChestAccess;
 import de.villagerplus.village.RecipeIndex;
 import java.util.ArrayList;
@@ -12,14 +14,22 @@ import java.util.Map;
 import java.util.function.Predicate;
 import java.util.function.Function;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.Container;
 import net.minecraft.world.CompoundContainer;
 import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.BannerItem;
+import net.minecraft.world.item.component.FireworkExplosion;
+import net.minecraft.world.item.component.Fireworks;
 import net.minecraft.world.item.crafting.CraftingInput;
 import net.minecraft.world.item.crafting.CraftingRecipe;
+import net.minecraft.world.item.crafting.BannerDuplicateRecipe;
+import net.minecraft.world.item.crafting.DecoratedPotRecipe;
+import net.minecraft.world.item.crafting.FireworkRocketRecipe;
 import net.minecraft.world.item.crafting.CampfireCookingRecipe;
 import net.minecraft.world.item.crafting.RecipeInput;
 import net.minecraft.world.item.crafting.RecipeHolder;
@@ -33,6 +43,7 @@ import net.minecraft.world.item.crafting.ShapelessRecipe;
 import net.minecraft.world.item.crafting.SingleRecipeInput;
 import net.minecraft.world.item.crafting.StonecutterRecipe;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.entity.BannerPatternLayers;
 
 /** Applies loaded server recipes to village inventory as single, component-aware transactions. */
 public final class RecipeCrafting {
@@ -171,7 +182,7 @@ public final class RecipeCrafting {
 			ItemStack preview = preview(recipe);
 			if (preview != null && (preview.isEmpty() || !outputFilter.test(preview)
 				|| !outputAllowed(c, chest, outputFilter, preview, outputCap, true))) continue;
-			CraftingInput input = inputFor(recipe, chest, c.level());
+			CraftingInput input = craftingInputForOutput(recipe, chest, c.level(), outputFilter);
 			if (input == null) continue;
 			ItemStack output = recipe.assemble(input);
 			if (output.isEmpty() || !outputFilter.test(output)
@@ -298,13 +309,23 @@ public final class RecipeCrafting {
 
 	private static boolean craftLoadedRecipe(Ctx c, Container inputs, Container stock, BlockPos workPos,
 		CraftingRecipe recipe, Predicate<ItemStack> outputFilter, int outputCap, boolean allowPlanBatch) {
-		CraftingInput input = inputFor(recipe, inputs, c.level());
+		CraftingInput input = craftingInputForOutput(recipe, inputs, c.level(), outputFilter);
 		if (input == null) return false;
 		ItemStack output = recipe.assemble(input);
 		if (output.isEmpty() || !outputFilter.test(output)
 			|| !outputAllowed(c, stock, outputFilter, output, outputCap, allowPlanBatch)) return false;
 		List<ItemStack> remainder = recipe.getRemainingItems(input);
-		if (workPos != null && !JobUtil.approachLong(c, workPos, 3.0)) return true;
+		if (workPos != null) {
+			// The paid warehouse barrel request uses the same validated two-face depot as plan planks.
+			boolean planDepotOutput = output.is(net.minecraft.tags.ItemTags.PLANKS)
+				|| (output.is(Items.BARREL) && c.village() != null
+					&& de.villagerplus.build.Blueprints.STORAGE.equals(c.village().data().planType));
+			List<BlockPos> depot = allowPlanBatch && inputs == stock && planDepotOutput
+				&& planDemand(c, output.getItem()) > 0 ? planPlankDepotFaces(c, workPos, stock) : List.of();
+			CraftApproach approach = depot.isEmpty() ? approachCraftStock(c, workPos)
+				: approachInteractionStations(c, depot, CRAFT_REACH, true, PLAN_PLANK_DEPOT_ROUTE_RETRY);
+			if (approach != CraftApproach.READY) return approach == CraftApproach.MOVING;
+		}
 		if (!commit(inputs, stock, consumedItems(input), craftResults(output, remainder))) return false;
 		int extra = 0;
 		if (output.is(net.minecraft.tags.ItemTags.PLANKS) || (allowPlanBatch && planDemand(c, output.getItem()) > 0)) {
@@ -326,6 +347,328 @@ public final class RecipeCrafting {
 		c.st().cooldownUntil = c.now() + 100 + PLANK_BATCH_PAUSE * extra;
 		c.mem().jobsDone++;
 		return true;
+	}
+
+	private static CraftingInput craftingInputForOutput(CraftingRecipe recipe, Container stock, Level level,
+			Predicate<ItemStack> outputFilter) {
+		if (recipe instanceof FireworkRocketRecipe rocket) return fireworkRocketInput(rocket, stock, level, outputFilter);
+		return inputFor(recipe, stock, level);
+	}
+
+	private record BannerCopy(CraftingInput input, ItemStack result, List<ItemStack> remainder) { }
+
+	/** Read-only stock preflight for an explicitly requested patterned banner, including the original's return. */
+	public static boolean canCraftPatternedBanner(Ctx c, Container publicStock, ItemStack requested, int outputCap) {
+		BannerCopy copy = prepareBannerCopy(c, publicStock, requested, outputCap);
+		return copy != null && simulateTransaction(publicStock, publicStock, consumedItems(copy.input()),
+			craftResults(copy.result(), copy.remainder())) != null;
+	}
+
+	/** Completes one exact cosmetic copy at a real, reachable crafting table using only the supplied public stock. */
+	public static boolean craftPatternedBanner(Ctx c, Container publicStock, BlockPos table, ItemStack requested, int outputCap) {
+		if (c == null || table == null || !de.villagerplus.world.LoadedColumns.ready(c.level(), table)
+			|| !c.level().getBlockState(table).is(net.minecraft.world.level.block.Blocks.CRAFTING_TABLE)) return false;
+		BannerCopy copy = prepareBannerCopy(c, publicStock, requested, outputCap);
+		if (copy == null) return false;
+		CraftApproach approach = approachCraftStock(c, table);
+		if (approach != CraftApproach.READY) return approach == CraftApproach.MOVING;
+		if (!commit(publicStock, copy.input(), copy.result(), copy.remainder())) return false;
+		c.setActivity("stellt her: " + copy.result().getHoverName().getString());
+		Anim.hold(c, copy.result().getItem());
+		c.st().cooldownUntil = c.now() + 100;
+		c.mem().jobsDone++;
+		return true;
+	}
+
+	/** Only explicit callers reach this matcher; generic item requests never scan stock for banner duplication. */
+	private static BannerCopy prepareBannerCopy(Ctx c, Container stock, ItemStack requested, int outputCap) {
+		if (c == null || stock == null || requested == null || requested.isEmpty() || outputCap < 2
+			|| !(requested.getItem() instanceof BannerItem)
+			|| !BuiltInRegistries.ITEM.getKey(requested.getItem()).getNamespace().equals("minecraft")) return null;
+		var layers = requested.getOrDefault(DataComponents.BANNER_PATTERNS, BannerPatternLayers.EMPTY);
+		if (layers.layers().isEmpty() || layers.layers().size() > 6) return null;
+		ItemStack plain = new ItemStack(requested.getItem());
+		ItemStack cosmetic = plain.copy();
+		cosmetic.set(DataComponents.BANNER_PATTERNS, layers);
+		var name = requested.get(DataComponents.CUSTOM_NAME);
+		if (name != null) cosmetic.set(DataComponents.CUSTOM_NAME, name);
+		// Vanilla copies the whole template, so refuse private/custom payloads, inventories, or any other extra component.
+		if (!ItemStack.isSameItemSameComponents(requested, cosmetic)) return null;
+
+		ItemStack original = ItemStack.EMPTY, blank = ItemStack.EMPTY;
+		int existing = 0;
+		for (int slot = 0; slot < stock.getContainerSize(); slot++) {
+			ItemStack stack = stock.getItem(slot);
+			if (stack.isEmpty() || !stack.is(requested.getItem())) continue;
+			if (ItemStack.isSameItemSameComponents(stack, cosmetic)) {
+				if ((long) existing + stack.getCount() >= outputCap) return null;
+				existing += stack.getCount();
+				if (original.isEmpty()) original = stack.copyWithCount(1);
+			} else if (blank.isEmpty() && ItemStack.isSameItemSameComponents(stack, plain)) {
+				blank = stack.copyWithCount(1);
+			}
+		}
+		if (original.isEmpty() || blank.isEmpty()) return null;
+		CraftingInput input = CraftingInput.of(2, 1, List.of(original, blank));
+		// Each loaded candidate sees the same two verified stacks; no more inventory scans per variant.
+		for (RecipeHolder<CraftingRecipe> holder : RecipeIndex.producing(requested.getItem())) {
+			CraftingRecipe recipe = holder.value();
+			if (recipe.getClass() != BannerDuplicateRecipe.class || !recipe.matches(input, c.level())) continue;
+			ItemStack result = recipe.assemble(input);
+			if (!ItemStack.matches(result, original)) continue;
+			var remainder = recipe.getRemainingItems(input).stream().filter(stack -> !stack.isEmpty()).toList();
+			if (remainder.size() == 1 && ItemStack.matches(remainder.getFirst(), original)) {
+				return new BannerCopy(input, result, remainder);
+			}
+		}
+		return null;
+	}
+
+	/** Bounded component requests only: ordinary rocket orders use the normal shapeless recipe. */
+	static CraftingInput fireworkRocketInput(FireworkRocketRecipe recipe, Container stock, Level level,
+			Predicate<ItemStack> outputFilter) {
+		if (outputFilter.test(new ItemStack(Items.FIREWORK_ROCKET))) return null;
+		var roles = (FireworkRocketRecipeAccessor) (Object) recipe;
+		Ingredient shellRole = roles.villagerplus$shell(), fuelRole = roles.villagerplus$fuel();
+		Ingredient starRole = roles.villagerplus$star();
+		ItemStack shell = ItemStack.EMPTY;
+		List<ItemStack> fuel = new ArrayList<>(3);
+		List<ItemStack> stars = new ArrayList<>();
+		for (int slot = 0; slot < stock.getContainerSize(); slot++) {
+			ItemStack stack = stock.getItem(slot);
+			if (stack.isEmpty()) continue;
+			if (shellRole.test(stack)) {
+				// Do not use ambiguous roles that could be interpreted as fuel or a star by assemble().
+				if (shell.isEmpty() && !fuelRole.test(stack) && !starRole.test(stack)) shell = stack.copyWithCount(1);
+			} else if (fuelRole.test(stack)) {
+				for (int unit = 0; unit < stack.getCount() && fuel.size() < 3; unit++) fuel.add(stack.copyWithCount(1));
+			} else if (starRole.test(stack) && stack.has(DataComponents.FIREWORK_EXPLOSION)) {
+				stars.add(stack.copyWithCount(1));
+			}
+		}
+		if (shell.isEmpty() || fuel.isEmpty()) return null;
+		for (int duration = 1; duration <= fuel.size(); duration++) {
+			CraftingInput plain = rocketTrial(recipe, level, shell, fuel.subList(0, duration), ItemStack.EMPTY, outputFilter);
+			if (plain != null) return plain;
+		}
+		// Only spend one decorated star if no available unadorned rocket fits the request.
+		for (int duration = 1; duration <= fuel.size(); duration++) {
+			for (ItemStack star : stars) {
+				CraftingInput decorated = rocketTrial(recipe, level, shell, fuel.subList(0, duration), star, outputFilter);
+				if (decorated != null) return decorated;
+			}
+		}
+		return null;
+	}
+
+	private static CraftingInput rocketTrial(FireworkRocketRecipe recipe, Level level, ItemStack shell,
+			List<ItemStack> fuel, ItemStack star, Predicate<ItemStack> outputFilter) {
+		List<ItemStack> slots = new ArrayList<>(6);
+		slots.add(shell);
+		slots.addAll(fuel);
+		FireworkExplosion explosion = star.get(DataComponents.FIREWORK_EXPLOSION);
+		if (explosion != null) slots.add(star);
+		while (slots.size() < 6) slots.add(ItemStack.EMPTY);
+		CraftingInput input = CraftingInput.of(3, 2, slots);
+		if (!recipe.matches(input, level)) return null;
+		ItemStack output = recipe.assemble(input);
+		var expected = new Fireworks(fuel.size(), explosion == null ? List.of() : List.of(explosion));
+		return output.is(Items.FIREWORK_ROCKET) && expected.equals(output.get(DataComponents.FIREWORKS))
+			&& outputFilter.test(output) ? input : null;
+	}
+
+	enum CraftApproach { READY, MOVING, BLOCKED }
+	private static final double CRAFT_REACH = 3.0;
+	private static final String CRAFT_ROUTE_RETRY = "vanilla-craft-route";
+	private static final String PLAN_GLASS_ROUTE_RETRY = "paid-plan-glass-route";
+	private static final String PLAN_PLANK_DEPOT_ROUTE_RETRY = "paid-plan-plank-depot-route";
+
+	/** Either half is a contact face of the same live public chest, not a second ingredient source. */
+	static List<BlockPos> planPlankDepotFaces(Ctx c, BlockPos stockPos, Container stock) {
+		if (c.village() == null || !(stock instanceof CompoundContainerAccessorMixin pair)
+			|| !stockPos.equals(c.village().data().chest.orElse(null))) return List.of();
+		var canonical = de.villagerplus.village.Lager.canonicalStoragePosition(c.level(), stockPos);
+		if (canonical == null) return List.of();
+		var faces = BuildHaul.pickupFaces(c.level(), canonical);
+		if (faces.size() != 2 || !de.villagerplus.village.Lager.publicStorageAt(c.level(), canonical)) return List.of();
+		var first = c.level().getBlockEntity(faces.get(0));
+		var second = c.level().getBlockEntity(faces.get(1));
+		return (first == pair.villagerplus$getContainer1() && second == pair.villagerplus$getContainer2())
+			|| (first == pair.villagerplus$getContainer2() && second == pair.villagerplus$getContainer1()) ? faces : List.of();
+	}
+
+	private static final double PAID_PICKUP_REACH = 3.5;
+	private static final String PAID_PICKUP_ROUTE_RETRY = "buildhaul-paid-pickup-route";
+
+	/** Route to a real interaction cell, not to the storage block's coordinates. */
+	static CraftApproach approachCraftStock(Ctx c, BlockPos stock) {
+		return approachCraftStations(c, List.of(stock));
+	}
+
+	/** Keep the final furnace interaction exact for marked plan glass. */
+	static CraftApproach approachPaidPlanGlass(Ctx c, BlockPos furnace) {
+		return approachInteractionStations(c, List.of(furnace), CRAFT_REACH, false, PLAN_GLASS_ROUTE_RETRY);
+	}
+
+	/** Scope potential-POI arbitration to a paid-recipe walk toward a different verified cooking pot. */
+	static CraftApproach approachCookingPots(Ctx c, List<BlockPos> pots) {
+		CookPotWalkPriority.clear(c.v());
+		CraftApproach approach = approachCraftStations(c, pots);
+		if (approach != CraftApproach.MOVING || pots.size() < 2 || c.st().target == null) return approach;
+		var potential = CookPotWalkPriority.potential(c.level(), c.v());
+		if (potential == null || !pots.contains(potential.pos()) || craftInteractionStand(c, potential.pos(), c.st().target)) {
+			return approach;
+		}
+		for (BlockPos pot : pots) {
+			if (!pot.equals(potential.pos()) && craftInteractionStand(c, pot, c.st().target)) {
+				CookPotWalkPriority.claim(c.level(), c.v(), potential);
+				break;
+			}
+		}
+		return approach;
+	}
+
+	/** One search across alternative appliances, and fresh sight to at least one before payment. */
+	static CraftApproach approachCraftStations(Ctx c, List<BlockPos> stations) {
+		return approachInteractionStations(c, stations, CRAFT_REACH, false, CRAFT_ROUTE_RETRY);
+	}
+
+	static CraftApproach approachPaidPickup(Ctx c, List<BlockPos> faces) {
+		return approachInteractionStations(c, faces, PAID_PICKUP_REACH, true, PAID_PICKUP_ROUTE_RETRY);
+	}
+
+	static boolean canTakePaidPickupHere(Ctx c, List<BlockPos> faces) {
+		return canUseInteractionHere(c, faces, PAID_PICKUP_REACH, true);
+	}
+
+	private static boolean canUseInteractionHere(Ctx c, List<BlockPos> faces, double reach, boolean exactHit) {
+		var villager = c.v();
+		if (faces.isEmpty() || !safeCraftStand(c, villager.blockPosition())) return false;
+		for (BlockPos face : faces) {
+			if (canReachInteractionFace(c, face, villager.position(), villager.getEyePosition(), reach, exactHit)) return true;
+		}
+		return false;
+	}
+
+	private static CraftApproach approachInteractionStations(Ctx c, List<BlockPos> stations, double reach, boolean exactHit, String retryKey) {
+		if (stations.isEmpty()) return CraftApproach.BLOCKED;
+		var villager = c.v();
+		BlockPos feet = villager.blockPosition();
+		if (canUseInteractionHere(c, stations, reach, exactHit)) return CraftApproach.READY;
+		JobState state = c.st();
+		int fingerprint = 31 * stations.hashCode() + java.util.Objects.hash(feet.getX() >> 1, feet.getY() >> 1, feet.getZ() >> 1);
+		if (state.knownNoWork(retryKey, fingerprint, c.now())) return CraftApproach.BLOCKED;
+
+		BlockPos stand = state.target;
+		boolean currentStand = false;
+		if (stand != null && !JobUtil.failedLongRoute(villager, stand, c.now())) {
+			for (BlockPos station : stations) {
+				if (interactionStand(c, station, stand, reach, exactHit)) {
+					currentStand = true;
+					break;
+				}
+			}
+		}
+		if (!currentStand) {
+			java.util.Set<BlockPos> candidates = new java.util.LinkedHashSet<>();
+			BlockPos nearest = stations.getFirst();
+			for (BlockPos station : stations) {
+				if (feet.distSqr(station) < feet.distSqr(nearest)) nearest = station;
+				// Search across verified stands, including terraces one or two blocks above/below.
+				for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++) for (int dz = -2; dz <= 2; dz++) {
+					BlockPos candidate = station.offset(dx, dy, dz);
+					if (candidates.contains(candidate)) continue;
+					if (!candidate.equals(station) && interactionStand(c, station, candidate, reach, exactHit)) candidates.add(candidate);
+				}
+			}
+			// Verified public double chests only: first try the already approved
+			// cardinal contacts on either chest half's own floor. No new contact is granted.
+			var levelContacts = new java.util.LinkedHashSet<BlockPos>();
+			if ((PAID_PICKUP_ROUTE_RETRY.equals(retryKey) || PLAN_PLANK_DEPOT_ROUTE_RETRY.equals(retryKey)) && stations.size() == 2
+				&& stations.get(0).getY() == stations.get(1).getY()
+				&& stations.get(0).distManhattan(stations.get(1)) == 1) {
+				for (BlockPos face : stations) for (var side : net.minecraft.core.Direction.Plane.HORIZONTAL) {
+					BlockPos contact = face.relative(side);
+					if (candidates.contains(contact) && interactionStand(c, face, contact, reach, exactHit))
+						levelContacts.add(contact);
+				}
+			}
+			var groundPath = levelContacts.isEmpty() ? null
+				: de.villagerplus.build.Builder.workPathToStands(c, nearest, levelContacts);
+			boolean groundReached = groundPath != null && groundPath.canReach()
+				&& levelContacts.contains(groundPath.getTarget()) && groundPath.getEndNode() != null
+				&& groundPath.getTarget().equals(groundPath.getEndNode().asBlockPos());
+			var path = groundReached ? groundPath : de.villagerplus.build.Builder.workPathToStands(c, nearest, candidates);
+			if (path == null || !path.canReach() || !candidates.contains(path.getTarget())) {
+				state.rememberNoWork(retryKey, fingerprint, c.now());
+				return CraftApproach.BLOCKED;
+			}
+			stand = path.getTarget();
+			JobUtil.cacheReachableRoute(c, stand, path);
+		}
+		long primary = state.idleUntil[0], secondary = state.idleUntil[1];
+		// Walking is not permission to craft; actual reach and sight are checked next tick.
+		boolean walking = !JobUtil.approachShared(c, stand, 0.35)
+			&& !JobUtil.failedLongRoute(villager, stand, c.now()) && state.target != null;
+		if (walking && (PAID_PICKUP_ROUTE_RETRY.equals(retryKey) || PLAN_GLASS_ROUTE_RETRY.equals(retryKey)
+			|| PLAN_PLANK_DEPOT_ROUTE_RETRY.equals(retryKey))) {
+			exactPaidPickupFinalWalk(c, stand);
+		}
+		if (walking) return CraftApproach.MOVING;
+		state.idleUntil[0] = primary;
+		state.idleUntil[1] = secondary;
+		state.rememberNoWork(retryKey, fingerprint, c.now());
+		return CraftApproach.BLOCKED;
+	}
+
+	/** Keep existing intermediate waypoints; only this funded pickup's selected contact cell is exact. */
+	private static void exactPaidPickupFinalWalk(Ctx c, BlockPos stand) {
+		var brain = c.v().getBrain();
+		var walk = brain.getMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.WALK_TARGET).orElse(null);
+		if (walk != null && walk.getCloseEnoughDist() != 0 && stand.equals(walk.getTarget().currentBlockPosition())) {
+			brain.setMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.WALK_TARGET,
+				new net.minecraft.world.entity.ai.memory.WalkTarget(stand, walk.getSpeedModifier(), 0));
+		}
+	}
+
+	private static boolean craftInteractionStand(Ctx c, BlockPos stock, BlockPos feet) {
+		return interactionStand(c, stock, feet, CRAFT_REACH, false);
+	}
+
+	private static boolean interactionStand(Ctx c, BlockPos stock, BlockPos feet, double reach, boolean exactHit) {
+		var center = net.minecraft.world.phys.Vec3.atBottomCenterOf(feet);
+		return center.distanceToSqr(net.minecraft.world.phys.Vec3.atBottomCenterOf(stock)) <= reach * reach
+			&& safeCraftStand(c, feet) && canReachInteractionFace(c, stock, center, center.add(0, c.v().getEyeHeight(), 0), reach, exactHit);
+	}
+
+	private static boolean safeCraftStand(Ctx c, BlockPos feet) {
+		var level = c.level();
+		BlockPos head = feet.above(), floorPos = feet.below();
+		var body = de.villagerplus.world.LoadedColumns.state(level, feet);
+		var upper = de.villagerplus.world.LoadedColumns.state(level, head);
+		var floor = de.villagerplus.world.LoadedColumns.state(level, floorPos);
+		return body != null && upper != null && floor != null && body.getFluidState().isEmpty()
+			&& upper.getFluidState().isEmpty() && floor.getFluidState().isEmpty()
+			&& body.getCollisionShape(level, feet).isEmpty() && upper.getCollisionShape(level, head).isEmpty()
+			&& (floor.isFaceSturdy(level, floorPos, net.minecraft.core.Direction.UP)
+				|| floor.is(net.minecraft.world.level.block.Blocks.DIRT_PATH));
+	}
+
+	private static boolean canReachInteractionFace(Ctx c, BlockPos stock, net.minecraft.world.phys.Vec3 feet,
+		net.minecraft.world.phys.Vec3 eyes, double reach, boolean exactHit) {
+		var point = net.minecraft.world.phys.Vec3.atBottomCenterOf(stock);
+		if (feet.distanceToSqr(point) > reach * reach) return false;
+		BlockPos eye = BlockPos.containing(eyes);
+		for (int x = Math.floorDiv(Math.min(eye.getX(), stock.getX()), 16);
+			x <= Math.floorDiv(Math.max(eye.getX(), stock.getX()), 16); x++) {
+			for (int z = Math.floorDiv(Math.min(eye.getZ(), stock.getZ()), 16);
+				z <= Math.floorDiv(Math.max(eye.getZ(), stock.getZ()), 16); z++) {
+				if (!de.villagerplus.world.LoadedColumns.readyChunk(c.level(), x, z)) return false;
+			}
+		}
+		var hit = c.level().clip(new net.minecraft.world.level.ClipContext(eyes, net.minecraft.world.phys.Vec3.atCenterOf(stock),
+			net.minecraft.world.level.ClipContext.Block.COLLIDER, net.minecraft.world.level.ClipContext.Fluid.NONE, c.v()));
+		return hit.getType() == net.minecraft.world.phys.HitResult.Type.MISS ? !exactHit : hit.getBlockPos().equals(stock);
 	}
 
 	/**
@@ -463,6 +806,9 @@ public final class RecipeCrafting {
 	/** A plan needs at least its requested count; one loaded recipe batch may exceed that minimum. */
 	private static boolean outputAllowed(Ctx c, Container chest, Predicate<ItemStack> outputFilter,
 		ItemStack output, int outputCap, boolean allowPlanBatch) {
+		if (output.is(Items.GLASS_PANE) && c.village() != null
+			&& (SmithSmelting.directHouseGlassDemand(c.level(), c.village()) > 0
+				|| de.villagerplus.village.StockPolicy.deliveryRoom(c.level(), c.village(), Items.GLASS_PANE) < output.getCount())) return false;
 		int existing = count(chest, outputFilter);
 		if (!allowPlanBatch || outputCap < 0) return outputWithinCap(existing, output, outputCap);
 		int requested = planDemand(c, output.getItem());
@@ -625,6 +971,7 @@ public final class RecipeCrafting {
 	 * rectangle whose area matches the slot map and let the recipe itself select its accepted geometry.
 	 */
 	static CraftingInput inputFor(CraftingRecipe recipe, Container chest, Level level) {
+		if (recipe instanceof DecoratedPotRecipe pot) return decoratedPotInput(pot, chest, level);
 		PlacementInfo placement = recipe.placementInfo();
 		List<Ingredient> required = placement.ingredients();
 		var slotMap = placement.slotsToIngredientIndex();
@@ -667,11 +1014,23 @@ public final class RecipeCrafting {
 		return null;
 	}
 
-	private static List<ItemStack> assign(Container chest, List<Ingredient> ingredients) {
-		return assign(ContainerIndex.snapshot(chest), ingredients);
+	/** One bounded four-input match using the loaded recipe's side ingredients, not hardcoded item tags. */
+	private static CraftingInput decoratedPotInput(DecoratedPotRecipe recipe, Container chest, Level level) {
+		var sides = (DecoratedPotRecipeAccessor) (Object) recipe;
+		List<ItemStack> chosen = assign(chest, List.of(sides.villagerplus$back(), sides.villagerplus$left(),
+			sides.villagerplus$right(), sides.villagerplus$front()));
+		if (chosen == null) return null;
+		ItemStack empty = ItemStack.EMPTY;
+		var grid = CraftingInput.of(3, 3, List.of(empty, chosen.get(0), empty, chosen.get(1), empty,
+			chosen.get(2), empty, chosen.get(3), empty));
+		return recipe.matches(grid, level) ? grid : null;
 	}
 
-	private static List<ItemStack> assign(final ContainerIndex index, final List<Ingredient> ingredients) {
+	private static List<ItemStack> assign(Container chest, List<Ingredient> ingredients) {
+		return assign(ContainerIndex.snapshot(chest, ingredients.size() > 1), ingredients);
+	}
+
+	static List<ItemStack> assign(final ContainerIndex index, final List<Ingredient> ingredients) {
 		List<Integer> order = new ArrayList<>();
 		for (int i = 0; i < ingredients.size(); i++) order.add(i);
 		order.sort(java.util.Comparator.comparingInt(i -> index.matchingStacks(ingredients.get(i))));
@@ -685,7 +1044,8 @@ public final class RecipeCrafting {
 		if (depth == order.size()) return true;
 		int indexPos = order.get(depth);
 		Ingredient ingredient = ingredients.get(indexPos);
-		for (int slot = 0; slot < index.size(); slot++) {
+		for (int pos = 0, end = index.scanSize(); pos < end; pos++) {
+			int slot = index.scanSlot(pos);
 			ItemStack stack = index.getItem(slot);
 			if (stack.isEmpty() || !ingredient.test(stack) || stack.getCount() <= reserved[slot]) continue;
 			reserved[slot]++;
@@ -697,24 +1057,85 @@ public final class RecipeCrafting {
 	}
 
 	/**
-	 * One slot walk per {@link #assign} / {@link #inputFor} call; ingredient match counts are cached for that snapshot.
+	 * One container walk per match; ingredient match counts are cached for that snapshot.
 	 */
 	static final class ContainerIndex {
 		private final ItemStack[] slots;
+		private final int[] sparseSlots;
 		private final Map<Ingredient, Integer> matchCounts = new HashMap<>();
 
-		private ContainerIndex(final ItemStack[] slots) {
+		private ContainerIndex(final ItemStack[] slots, final int occupied, final boolean sparseScan) {
 			this.slots = slots;
+			if (sparseScan && occupied <= slots.length / 2) {
+				// Build only the exact-size index, after occupancy is known. Every
+				// skipped slot was normalized to EMPTY; leaf aliases remain distinct.
+				sparseSlots = new int[occupied];
+				for (int slot = 0, next = 0; next < occupied; slot++) {
+					if (slots[slot] != ItemStack.EMPTY) sparseSlots[next++] = slot;
+				}
+			} else {
+				sparseSlots = null;
+			}
 		}
 
 		static ContainerIndex snapshot(final Container chest) {
-			int size = chest.getContainerSize();
-			ItemStack[] slots = new ItemStack[size];
-			for (int slot = 0; slot < size; slot++) {
-				ItemStack stack = chest.getItem(slot);
-				slots[slot] = stack.isEmpty() ? ItemStack.EMPTY : stack;
+			return snapshot(chest, false);
+		}
+
+		static ContainerIndex snapshot(final Container chest, final boolean sparseScan) {
+			if (!vanillaPair(chest)) {
+				ItemStack[] slots = new ItemStack[chest.getContainerSize()];
+				int occupied = copySlots(chest, slots.length, slots, 0);
+				return new ContainerIndex(slots, occupied, sparseScan);
 			}
-			return new ContainerIndex(slots);
+			// A warehouse can be a left-deep tree of vanilla pairs. Calling the
+			// outer getItem for every slot recursively walks it and recomputes sizes.
+			// Keep every logical leaf occurrence (including aliases) and vanilla slot order.
+			var pending = new java.util.ArrayDeque<Container>();
+			var leaves = new ArrayList<StockLeaf>();
+			pending.push(chest);
+			int total = 0;
+			while (!pending.isEmpty()) {
+				Container leaf = pending.pop();
+				if (vanillaPair(leaf)) {
+					var pair = (CompoundContainerAccessorMixin) leaf;
+					pending.push(pair.villagerplus$getContainer2());
+					pending.push(pair.villagerplus$getContainer1());
+				} else {
+					int size = leaf.getContainerSize();
+					leaves.add(new StockLeaf(leaf, size));
+					total += size;
+				}
+			}
+			ItemStack[] slots = new ItemStack[total];
+			int offset = 0;
+			int occupied = 0;
+			for (StockLeaf leaf : leaves) {
+				occupied += copySlots(leaf.container(), leaf.size(), slots, offset);
+				offset += leaf.size();
+			}
+			return new ContainerIndex(slots, occupied, sparseScan);
+		}
+
+		private record StockLeaf(Container container, int size) { }
+
+		private static boolean vanillaPair(Container chest) {
+			// Respect custom subclasses that intentionally override slot layout or reads.
+			return chest.getClass() == CompoundContainer.class && chest instanceof CompoundContainerAccessorMixin;
+		}
+
+		private static int copySlots(Container container, int size, ItemStack[] slots, int offset) {
+			int occupied = 0;
+			for (int slot = 0; slot < size; slot++) {
+				ItemStack stack = container.getItem(slot);
+				if (stack.isEmpty()) {
+					slots[offset + slot] = ItemStack.EMPTY;
+				} else {
+					slots[offset + slot] = stack;
+					occupied++;
+				}
+			}
+			return occupied;
 		}
 
 		int size() {
@@ -725,10 +1146,21 @@ public final class RecipeCrafting {
 			return slots[slot];
 		}
 
+		int scanSize() {
+			return sparseSlots != null ? sparseSlots.length : slots.length;
+		}
+
+		int scanSlot(final int pos) {
+			return sparseSlots != null ? sparseSlots[pos] : pos;
+		}
+
 		int matchingStacks(final Ingredient ingredient) {
 			return matchCounts.computeIfAbsent(ingredient, ing -> {
 				int count = 0;
-				for (ItemStack stack : slots) if (!stack.isEmpty() && ing.test(stack)) count++;
+				for (int pos = 0, end = scanSize(); pos < end; pos++) {
+					ItemStack stack = slots[scanSlot(pos)];
+					if (!stack.isEmpty() && ing.test(stack)) count++;
+				}
 				return count;
 			});
 		}
@@ -745,6 +1177,10 @@ public final class RecipeCrafting {
 
 	static boolean commit(Container chest, RecipeInput input, ItemStack output, List<ItemStack> remainders) {
 		return commit(chest, chest, consumedItems(input), craftResults(output, remainders));
+	}
+
+	static boolean canCommit(Container chest, RecipeInput input, ItemStack output, List<ItemStack> remainders) {
+		return simulateTransaction(chest, chest, consumedItems(input), craftResults(output, remainders)) != null;
 	}
 
 	private static List<ItemStack> consumedItems(RecipeInput input) {

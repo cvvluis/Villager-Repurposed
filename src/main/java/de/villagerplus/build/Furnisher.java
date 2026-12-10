@@ -233,8 +233,22 @@ public final class Furnisher {
 		return false;
 	}
 
-	private static boolean schoolLoaded(ServerLevel level, BoundingBox bb) {
-		for (BlockPos pos : cells(bb)) if (!de.villagerplus.world.LoadedColumns.ready(level, pos)) return false;
+	static boolean schoolLoaded(ServerLevel level, BoundingBox bb) {
+		return schoolChunksReady(bb, (x, z) -> de.villagerplus.world.LoadedColumns.readyChunk(level, x, z));
+	}
+
+	@FunctionalInterface
+	interface ChunkReadiness {
+		boolean ready(int x, int z);
+	}
+
+	/** Readiness is per horizontal chunk, independent of a classroom cell's exact position or height. */
+	static boolean schoolChunksReady(BoundingBox bb, ChunkReadiness chunks) {
+		for (int x = bb.minX() >> 4; x <= bb.maxX() >> 4; x++) {
+			for (int z = bb.minZ() >> 4; z <= bb.maxZ() >> 4; z++) {
+				if (!chunks.ready(x, z)) return false;
+			}
+		}
 		return true;
 	}
 
@@ -519,6 +533,11 @@ public final class Furnisher {
 		return level.getEntitiesOfClass(Villager.class, search,
 			villager -> villager.isAlive() && findSchoolCargo(villager, school, level) != null)
 			.stream().min(Comparator.comparing(Villager::getUUID)).orElse(null);
+	}
+
+	/** Whether the worker already carries the registered school's physically paid furnishing load. */
+	public static boolean carriesSchoolCargo(Villager worker, BlockPos school, ServerLevel level) {
+		return findSchoolCargo(worker, school, level) != null;
 	}
 
 	private static ItemStack findSchoolCargo(Villager villager, BlockPos school, ServerLevel level) {

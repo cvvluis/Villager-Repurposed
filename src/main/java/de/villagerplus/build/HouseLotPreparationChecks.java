@@ -26,6 +26,69 @@ import de.villagerplus.village.VillageData;
 public final class HouseLotPreparationChecks {
 	private HouseLotPreparationChecks() { }
 
+	private static int canopyReadinessChecks(ServerLevel level, BlockPos origin) {
+		BlockPos center = new BlockPos((origin.getX() & ~15) + 8, origin.getY(), (origin.getZ() & ~15) + 8);
+		BlockPos corner = center.offset(7, 0, 7);
+		for (int x : new int[]{corner.getX() - 3, corner.getX() + 3}) {
+			for (int z : new int[]{corner.getZ() - 3, corner.getZ() + 3}) level.getChunkAt(new BlockPos(x, origin.getY(), z));
+		}
+		for (int height = 0; height <= 48; height++) {
+			require(legacyCanopyReady(level, center, height) && HouseLotPreparation.canopyColumnsReady(level, center)
+				&& legacyCanopyReady(level, corner, height) && HouseLotPreparation.canopyColumnsReady(level, corner),
+				"single-chunk and four-chunk canopy envelopes keep legacy admission for every supported tree height: " + height);
+		}
+		BlockPos distant = corner.offset(1536, 0, 1536);
+		require(!de.villagerplus.world.LoadedColumns.ready(level, distant.offset(-3, 0, -3))
+			&& !legacyCanopyReady(level, distant, 6) && !HouseLotPreparation.canopyColumnsReady(level, distant)
+			&& !de.villagerplus.world.LoadedColumns.ready(level, distant.offset(-3, 0, -3)),
+			"a real unloaded envelope remains unavailable and the check does not load it");
+
+		// Fixture microbenchmark: compare isolated readiness work on identical already-loaded vanilla chunks.
+		final int repeats = 256;
+		long[] before = new long[9], after = new long[9];
+		for (int i = 0; i < 2; i++) {
+			canopyBatch(level, corner, repeats, false);
+			canopyBatch(level, corner, repeats, true);
+		}
+		for (int i = 0; i < before.length; i++) {
+			if ((i & 1) == 0) {
+				before[i] = canopyBatch(level, corner, repeats, false);
+				after[i] = canopyBatch(level, corner, repeats, true);
+			} else {
+				after[i] = canopyBatch(level, corner, repeats, true);
+				before[i] = canopyBatch(level, corner, repeats, false);
+			}
+		}
+		java.util.Arrays.sort(before);
+		java.util.Arrays.sort(after);
+		System.out.printf(java.util.Locale.ROOT,
+			"VP_HOUSE_CANOPY_PERF samples=%d iterations=%d fourChunkProbeCount=644->4 singleChunkProbeCount=644->1 baselineNs=%.1f optimizedNs=%.1f%n",
+			before.length, repeats, before[before.length / 2] / (double) repeats, after[after.length / 2] / (double) repeats);
+		return 3;
+	}
+
+	private static long canopyBatch(ServerLevel level, BlockPos root, int repetitions, boolean optimized) {
+		int ready = 0;
+		long start = System.nanoTime();
+		for (int i = 0; i < repetitions; i++) {
+			if (optimized ? HouseLotPreparation.canopyColumnsReady(level, root) : legacyCanopyReady(level, root, 6)) ready++;
+		}
+		long elapsed = System.nanoTime() - start;
+		require(ready == repetitions, "the world-backed readiness microbenchmark keeps both paths exact");
+		return elapsed;
+	}
+
+	private static boolean legacyCanopyReady(ServerLevel level, BlockPos root, int height) {
+		for (BlockPos pos : BlockPos.betweenClosed(root.offset(-3, Math.max(1, height - 1), -3),
+			root.offset(3, Math.min(48, height + 4), 3))) {
+			if (!de.villagerplus.world.LoadedColumns.ready(level, pos)) return false;
+		}
+		for (BlockPos pos : BlockPos.betweenClosed(root.offset(-2, -1, -2), root.offset(2, 12, 2))) {
+			if (!de.villagerplus.world.LoadedColumns.ready(level, pos)) return false;
+		}
+		return true;
+	}
+
 	public static int run(ServerLevel level, BlockPos origin, Villager worker) {
 		BlockPos root = origin.offset(8, 0, 8);
 		BlockPos upper = root.above();
@@ -56,6 +119,7 @@ public final class HouseLotPreparationChecks {
 				require(level.hasChunkAt(pos), "fixture stays in already-loaded chunks");
 				snapshot(level, before, pos);
 			}
+			checks += canopyReadinessChecks(level, origin);
 			int expandedHalf = HouseLotPreparation.minimumExpandedLotHalf(7);
 			VillageData.PlanBounds expandedBounds = Builder.houseLotReservationBounds(origin, expandedHalf);
 			require(expandedHalf == 8 && expandedBounds != null

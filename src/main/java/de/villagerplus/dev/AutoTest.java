@@ -79,6 +79,9 @@ public final class AutoTest {
 	private static final String[] WAVE34_FEATUREBATCH = {"demolition", "lightspacing", "stockpolicy", "constructionsite", "wallconstruction", "roads", "builderchecks"};
 	private static final String[] WAVE35_FIXES = {"demolition", "lightspacing", "wallconstruction"};
 	private static final String[] WAVE36_RETRY = {"demolition", "wallconstruction"};
+	private static final String[] HANDOFF_REGRESSION = {"langkeys", "stockpolicy", "itempickup", "tafelgross",
+		"buildhaul", "templatebuild", "miningcycle", "villagerinventory", "foodchain", "farmexpand",
+		"surfacestone", "gravelcycle", "woodcuttinggroup"};
 	private static final String[] FOODVERIFY = {"foodchain", "farmexpand", "seasonfarm", "firstbuilding", "cookdelight", "mealcycle",
 		"butchercooking", "roles", "a01behavior", "stockpolicy", "builderchecks", "builderpaths"};
 	private static final String[] RESUME_FIX_BATCH = {"cookdelight", "marketlifecycle", "milestones"};
@@ -175,10 +178,6 @@ public final class AutoTest {
 		"caravanr02", "railtransport", "railtransportdispatch", "railmetro", "roads", "roadwork", "roadroute", "equipment",
 		"workblocks", "chestscan", "demolition", "wallconstruction", "houses", "palettefallback", "farmexpand", "itempickup",
 		"mealcycle", "privatechest", "networkdiscovery"};
-	/** Integrated release gate for the current player-facing inventory, storage, mining, board and yield changes. */
-	private static final String[] FEATURE_BUNDLE_64 = {"langkeys", "stockpolicy", "itempickup", "tafelgross", "buildhaul", "templatebuild",
-		"miningcycle", "villagerinventory", "surfacestone", "gravelcycle", "woodcuttinggroup", "woodcutting", "farmexpand",
-		"farmlandrestore", "mealcycle", "foodchain", "privatechest", "housesign"};
 	/** House-site search, 12-block reservation and builder path regressions. */
 	private static final String[] HOUSE_SEARCH = {"builderpaths", "houseplot", "builderchecks", "supply", "planstonesupply"};
 	private static final String[] EQUIPMENT_BUNDLE = {"smithanvil", "equipment"};
@@ -318,7 +317,7 @@ public final class AutoTest {
 					: mode.equals("featurebundle61retry") ? FEATURE_BUNDLE_61_RETRY
 					: mode.equals("featurebundle62") ? FEATURE_BUNDLE_62
 					: mode.equals("featurebundle63") ? FEATURE_BUNDLE_63
-					: mode.equals("featurebundle64") ? FEATURE_BUNDLE_64
+                    : mode.equals("housesourceparity") ? new String[] {"houses","housesitesearch","builderpaths"}
 					: mode.equals("housesearch") ? HOUSE_SEARCH
 					: mode.equals("equipmentbundle") ? EQUIPMENT_BUNDLE
 					: mode.equals("nextvisible") ? NEXT_VISIBLE
@@ -326,6 +325,62 @@ public final class AutoTest {
 					: mode.equals("nextgameplay") ? NEXT_GAMEPLAY
 					: mode.equals("nextgameplayfix") ? NEXT_GAMEPLAY_FIX
 					: mode.equals("performance") ? PERFORMANCE
+					: mode.equals("warehousedesign") ? new String[] {"templatebuild", "builderpaths", "naturalprep", "buildhaul", "planstonesupply"}
+                    : mode.equals("schooloptout") ? new String[] {"school", "roles", "stockpolicy", "a01behavior"}
+                    : mode.equals("minezoneplay") ? new String[] {"mining", "miningcycle", "minelifecycle", "minewalk", "minekit", "planstonesupply", "minephysicalexit"}
+                    : mode.equals("minezone") ? new String[] {"mining", "miningcycle", "minelifecycle", "minewalk", "minekit", "planstonesupply"}
+                    : mode.equals("houseadmission") ? new String[] {"houseworkstand", "housesitesearch", "houseplot", "houseconnection", "builderpaths", "naturalprep", "depotfinalstep", "foodchain", "stockpolicy"}
+					: mode.equals("fishingwide") ? new String[] {"fishingdelivery", "fishingready", "foodchain", "stockpolicy", "a01behavior"}
+					: mode.equals("fishingaccess") ? new String[] {"fishingbank", "fishingready", "foodchain", "stockpolicy", "roles", "a01behavior"}
+					: mode.equals("fishingreadiness") ? new String[] {"fishingready", "foodchain", "stockpolicy", "roles", "a01behavior"}
+					: mode.equals("readyoven") ? new String[] {"cookdelight", "kitchenfurnisher", "tavernmeals", "stockpolicy", "craftrecipes"}
+					: mode.equals("siteownership") ? new String[] {"temporaryidentity", "scaffoldqueue", "scaffoldlivecleanup", "constructionsite", "buildhaul", "wallconstruction", "builderchecks"}
+					: mode.equals("cleanupqueue") ? new String[] {"scaffoldqueue", "constructionsite", "buildhaul", "wallconstruction", "builderchecks"}
+					: mode.equals("scaffoldoccupancy") ? new String[] {"scaffoldlivecleanup", "constructionsite", "buildhaul", "wallconstruction", "builderchecks"}
+					: mode.equals("privatefoodstand") ? new String[] {"privatechest", "chestscan", "foodchain", "stockpolicy", "tavernmeals", "mealcycle", "farmexpand"}
+					: mode.equals("privatehome") ? new String[] {"privatechest", "mealcycle", "langkeys"}
+					: mode.equals("playtestpace") ? new String[] {"builderchecks", "stand", "buildhaul", "planstonesupply", "builderpaths", "naturalprep", "farmexpand", "privatechest", "langkeys"}
+					: mode.equals("cargostand") ? new String[] {"buildhaul","builderpaths","stand"}
+                    : mode.equals("workdayperf") ? new String[] {"g02fairness", "builderpaths", "buildhaul", "privatechest", "recipecrafting", "minewalk", "naturalprep", "stand"}
+					: mode.equals("handoffregression") ? HANDOFF_REGRESSION
+					: mode.equals("planmaterials") ? new String[] {"smithsmelting", "smithanvil", "planstonesupply", "stockpolicy", "buildhaul", "miningcycle"}
+					: mode.equals("anvilmining") ? new String[] {"planstonesupply", "miningcycle", "minewalk", "smithsmelting", "smithanvil", "stockpolicy"}
+					: mode.equals("physicalaccess") ? new String[] {"stoneeconomy", "mining", "miningcycle", "minewalk", "planstonesupply", "smithanvil", "stockpolicy", "tavernservice", "tavernmeals"}
+					: mode.equals("tavernarrival") ? new String[] {"tavernservice", "tavernmeals"}
+					: mode.equals("ctovtavernpatrol") ? new String[] {"tavernservice", "tavernmeals", "roles"}
+					: mode.equals("workshopzones") ? new String[] {"smithanvil", "demolition", "smithsmelting", "stockpolicy"}
+					: mode.equals("givendepot") ? new String[] {"foodchain", "stockpolicy", "farmexpand", "tavernmeals"}
+					: mode.equals("villagesafeguards") ? new String[] {"demolition", "marketplan", "marketlifecycle", "marketprep", "foodchain", "stockpolicy", "farmexpand", "tavernmeals"}
+					: mode.equals("farmworkstations") ? new String[] {"workblocks", "foodchain", "farmexpand", "stockpolicy", "smithanvil", "smithsmelting", "tavernmeals"}
+					: mode.equals("schoolperformance") ? new String[] {"schoolchunks", "school", "a01behavior", "stockpolicy"}
+                    : mode.equals("marketstandfallback") ? new String[] {"marketlifecycle","marketplan","stockpolicy","railtransportdispatch"}
+                    : mode.equals("publicdemolitionstock") ? new String[] {"demolition","builderprojects","stockpolicy"}
+                    : mode.equals("wallfundingcore") ? new String[] {"wallfunding","wallconstruction","stockpolicy","craftrecipes","smithsmelting","planstonesupply","wallfundinglive"}
+                    : mode.equals("recipeindexperformance") ? new String[] {"craftrecipes","recipecrafting","stockpolicy","planstonesupply"}
+                    : mode.equals("canopyperformance") ? new String[] {"houseplot","naturalprep","marketprep","builderchecks"}
+                    : mode.equals("schoolstock") ? new String[] {"stockpolicy","caravanr02","smithsmelting"}
+                    : mode.equals("barterstock") ? new String[] {"neighbors","caravandelivery","networkdiscovery"}
+                    : mode.equals("caravanauthority") ? new String[] {"caravandeparture","caravanroad","caravandelivery","networkdiscovery"}
+                    : mode.equals("farlinkedroads") ? new String[] {"farlinked", "caravanroad", "caravandeparture"}
+                    : mode.equals("kitchenmarketcumulative") ? new String[] {"cookdelight","tavernmeals","recipecrafting","workblocks","stockpolicy","marketplan","marketlifecycle","marketprep"}
+                    : mode.equals("kitchenaccess") ? new String[] {"cookdelight","tavernmeals","recipecrafting","workblocks","stockpolicy"}
+                    : mode.equals("wallwalkcore") ? new String[] {"wallconstruction","demolition","builderprojects","stockpolicy","wallcolumnlive"}
+                    : mode.equals("surfaceauthoritylive") ? new String[] {"surfacestone","miningcycle","gravelcycle","stonehands","stockpolicy","wallfunding","smithsmelting","surfacestonelive"}
+                    : mode.equals("surfaceauthority") ? new String[] {"surfacestone","miningcycle","gravelcycle","stonehands","stockpolicy","wallfunding","smithsmelting"}
+                    : mode.equals("utilityprotection") ? new String[] {"prepzone","schoolemergencyzone","planmaterialwait","builderprojects","buildhaul","constructionsite","wallconstruction"}
+                    : mode.equals("scaffoldandguest") ? new String[] {"scaffoldzonecleanup","temporaryidentity","scaffoldqueue","scaffoldlivecleanup","constructionsite","networkdiscovery","guestwalk"}
+                    : mode.equals("wardedconstruction") ? new String[] {"wallconstruction","demolition","builderprojects","stockpolicy"}
+                    : mode.equals("warehouseauthoritycore") ? new String[] {"buildhaul","watchdeckbuild","stockpolicy","roles"}
+					: mode.equals("watchdeckpaid") ? new String[] {"watchdeckbuild", "wallconstruction", "a01behavior", "stockpolicy", "roles"}
+					: mode.equals("watchbanner") ? new String[] {"roles", "craftrecipes", "recipecrafting", "a01behavior", "stockpolicy"}
+					: mode.equals("watchpost") ? new String[] {"roles", "a01behavior", "wallconstruction"}
+					: mode.equals("guardstock") ? new String[] {"roles", "stockpolicy", "tavernservice", "villagerinfo", "a01behavior"}
+					: mode.equals("specialrecipe") ? new String[] {"craftrecipes", "recipecrafting", "cookdelight"}
+					: mode.equals("decoratedtower") ? new String[] {"craftrecipes", "recipecrafting", "roles", "stockpolicy", "tavernservice"}
+					: mode.equals("roadservice") ? new String[] {"caravansites", "caravanroad", "caravandelivery", "caravanr02"}
+					: mode.equals("roadplanperf") ? new String[] {"roadroute", "roadterrain", "roadgrading", "roadwidth", "roadclear", "roadwork", "caravanroad"}
+					: mode.equals("railmarketpoi") ? new String[] {"marketlifecycle", "marketplan", "marketprep", "railtransport", "railtransportdispatch", "houseplot"}
+					: mode.equals("reusablecontainers") ? new String[] {"craftrecipes", "recipecrafting", "stockpolicy", "cookdelight", "healer"}
 					: mode.equals("foodverify") ? FOODVERIFY
 					: mode.equals("resumefixbatch") ? RESUME_FIX_BATCH : mode.equals("constructioncontinuation") ? CONSTRUCTION_CONTINUATION : new String[] {mode};
 				System.out.println("VP_AUTOTEST MODES " + String.join(",", modes));
@@ -385,6 +440,7 @@ public final class AutoTest {
 		int passed, int exitCode, java.util.List<String> failedModes) {
 		var pending = new java.util.LinkedHashMap<String, Integer>();
 		for (String mode : pendingModes) pending.putIfAbsent(mode, 0);
+
 		var totalPassed = new java.util.concurrent.atomic.AtomicInteger(passed);
 		var finalExitCode = new java.util.concurrent.atomic.AtomicInteger(exitCode);
 		var failures = new java.util.ArrayList<>(failedModes);
@@ -399,9 +455,12 @@ public final class AutoTest {
 				entry.setValue(age);
 				// Cold remote mining fixtures may still be generating when the normal ten-second window ends.
 				// Keep the entity-ticking gate; allow the same bounded preparation window as rail dispatch.
-				int timeoutTicks = mode.startsWith("railjourney") || mode.startsWith("caravanjourney") ? 14000
+				int timeoutTicks = mode.equals("farlinked") ? 1250
+							: mode.startsWith("wallrestart") ? 3500
+						: mode.startsWith("railjourney") || mode.startsWith("caravanjourney") ? 14000
 					: mode.equals("railtransportdispatch") || mode.equals("featurebundle55")
-					|| mode.equals("mining") ? 1200 : 200;
+					|| mode.equals("mining") ? 1200 : mode.equals("fishingdelivery") ? 2200
+					: mode.equals("surfacestonelive") ? 1000 : mode.equals("delightpotwalk") ? 950 : mode.equals("guestpersistprep") ? 2600 : mode.equals("guestpersistverify") ? 1200 : mode.equals("guestwalk") ? 1100 : mode.equals("wallcolumnlive") ? 950 : mode.equals("wallfundinglive") ? 1000 : mode.equals("warehousereturnlive") ? 850 : mode.equals("marketstandlive") ? 750 : mode.equals("minephysicalexit") ? 750 : mode.equals("fishingbank") ? 500 : 200;
 				if (age > timeoutTicks) {
 					failPendingGroup(server, mode, failures, finalExitCode,
 						"fixture did not become ready within " + timeoutTicks + " ticks", null);
@@ -425,7 +484,8 @@ public final class AutoTest {
 			if (!pending.isEmpty() || !finished.compareAndSet(false, true)) return;
 			if (failures.isEmpty()) System.out.println("VP_AUTOTEST PASS " + totalPassed.get());
 			else System.out.println("VP_AUTOTEST PARTIAL " + totalPassed.get() + " FAILED " + String.join(",", failures));
-			haltAfterChecks(finalExitCode.get());
+			// A restart fixture must flush and stop through its private loopback runner, not Runtime.halt.
+			if (pendingModes.stream().noneMatch(mode -> mode.startsWith("wallrestart"))) haltAfterChecks(finalExitCode.get());
 		});
 	}
 

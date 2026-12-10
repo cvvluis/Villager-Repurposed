@@ -420,11 +420,7 @@ public final class HouseLotPreparation {
 			if (!de.villagerplus.world.LoadedColumns.ready(level, above)) return TreeStatus.WAITING_FOR_CHUNK;
 			if (verticalNaturalLog(level.getBlockState(above))) return TreeStatus.BLOCKED;
 		}
-		int canopyMinY = root.getY() + Math.max(1, height - 1);
-		int canopyMaxY = root.getY() + Math.min(48, height + 4);
-		if (!loadedBox(level, root.offset(-3, canopyMinY - root.getY(), -3),
-			new BlockPos(root.getX() + 3, canopyMaxY, root.getZ() + 3))) return TreeStatus.WAITING_FOR_CHUNK;
-		if (!loadedBox(level, root.offset(-2, -1, -2), root.offset(2, 12, 2))) return TreeStatus.WAITING_FOR_CHUNK;
+		if (!canopyColumnsReady(level, root)) return TreeStatus.WAITING_FOR_CHUNK;
 		TreeStatus result = Woodcutting.isHarvestableTree(level, root) ? TreeStatus.READY : TreeStatus.BLOCKED;
 		knownTrees.add(new TreeSpan(root.getX(), root.getZ(), root.getY(), topY, result));
 		return result;
@@ -443,9 +439,11 @@ public final class HouseLotPreparation {
 			&& !state.is(Blocks.BEDROCK) && !state.is(Blocks.ICE) && !state.is(Blocks.PACKED_ICE) && !state.is(Blocks.BLUE_ICE);
 	}
 
-	private static boolean loadedBox(ServerLevel level, BlockPos min, BlockPos max) {
-		for (BlockPos pos : BlockPos.betweenClosed(min, max)) if (!de.villagerplus.world.LoadedColumns.ready(level, pos)) return false;
-		return true;
+	static boolean canopyColumnsReady(ServerLevel level, BlockPos root) {
+		// The supporting 5x5 and crown 7x7 boxes share a center. Chunk readiness
+		// is independent of Y, and the larger rectangle contains both footprints.
+		return de.villagerplus.world.LoadedColumns.readyRectangle(level,
+			root.getX() - 3, root.getZ() - 3, root.getX() + 3, root.getZ() + 3);
 	}
 
 	private static boolean hasPoiAt(ServerLevel level, BlockPos pos) {

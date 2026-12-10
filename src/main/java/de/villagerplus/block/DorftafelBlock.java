@@ -256,7 +256,7 @@ public class DorftafelBlock extends BaseEntityBlock {
 			return InteractionResult.SUCCESS;
 		}
 		if (level instanceof ServerLevel sl && player instanceof ServerPlayer sp) {
-			open(sl, sp, pos);
+			open(sl, sp, pos, true);
 		}
 		return InteractionResult.SUCCESS_SERVER;
 	}
@@ -270,6 +270,10 @@ public class DorftafelBlock extends BaseEntityBlock {
 	}
 
 	public static void open(ServerLevel level, ServerPlayer player, BlockPos pos) {
+		open(level, player, pos, false);
+	}
+
+	private static void open(ServerLevel level, ServerPlayer player, BlockPos pos, boolean physicalUse) {
 		VillageRef ref = Villages.villageNear(level, pos, 96);
 		if (ref == null) {
 			VillageMessages.system(player, Component.translatable("message.villagerplus.board_no_village"));
@@ -277,5 +281,6 @@ public class DorftafelBlock extends BaseEntityBlock {
 		}
 		ServerPlayNetworking.send(player, BoardData.build(level, ref, pos));
 		ServerPlayNetworking.send(player, new de.villagerplus.net.QuotaData(quotaAndMap(level, ref)));
+		if (physicalUse) de.villagerplus.net.CityTeleportService.openFromUse(level, player, pos, ref);
 	}
 }

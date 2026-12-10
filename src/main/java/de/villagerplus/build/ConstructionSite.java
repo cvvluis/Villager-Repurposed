@@ -5,11 +5,15 @@ import com.mojang.serialization.codecs.RecordCodecBuilder;
 import de.villagerplus.job.Anim;
 import de.villagerplus.job.Ctx;
 import de.villagerplus.job.JobUtil;
+import de.villagerplus.village.VillageRef;
+import de.villagerplus.village.ZonePolicy;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.HashSet;
+import java.util.Set;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.tags.ItemTags;
@@ -31,7 +35,8 @@ public record ConstructionSite(BlockPos origin, List<TemporaryBlock> temporary, 
 		List<String> paletteIds, boolean scaffoldingWaived) {
 	public static final Codec<TemporaryBlock> TEMP_CODEC = RecordCodecBuilder.create(i -> i.group(
 		BlockPos.CODEC.fieldOf("pos").forGetter(TemporaryBlock::pos),
-		Codec.BOOL.fieldOf("workbench").forGetter(TemporaryBlock::workbench)
+		Codec.BOOL.fieldOf("workbench").forGetter(TemporaryBlock::workbench),
+		net.minecraft.core.UUIDUtil.CODEC.optionalFieldOf("ownership_token").forGetter(TemporaryBlock::ownershipToken)
 	).apply(i, TemporaryBlock::new));
 	public static final Codec<ConstructionSite> CODEC = RecordCodecBuilder.create(i -> i.group(
 		BlockPos.CODEC.fieldOf("origin").forGetter(ConstructionSite::origin),
@@ -42,7 +47,15 @@ public record ConstructionSite(BlockPos origin, List<TemporaryBlock> temporary, 
 		Codec.BOOL.optionalFieldOf("scaffolding_waived", false).forGetter(ConstructionSite::scaffoldingWaived)
 	).apply(i, ConstructionSite::new));
 
-	public record TemporaryBlock(BlockPos pos, boolean workbench) {}
+	public record TemporaryBlock(BlockPos pos, boolean workbench, java.util.Optional<java.util.UUID> ownershipToken) {
+		public TemporaryBlock {
+			pos = pos.immutable();
+		}
+		public TemporaryBlock(BlockPos pos, boolean workbench) { this(pos, workbench, java.util.Optional.empty()); }
+	}
+
+	/** Register the actual completed player-break hook after the mod is initialized. */
+	public static void registerTemporaryOwnership() { TemporarySiteOwnership.register(); }
 
 	public ConstructionSite {
 		temporary = List.copyOf(temporary);
@@ -136,7 +149,8 @@ public record ConstructionSite(BlockPos origin, List<TemporaryBlock> temporary, 
 		for (TemporaryBlock previous : site.temporary()) {
 			if (!de.villagerplus.world.LoadedColumns.ready(level, previous.pos()) || ownsTemporary(level, previous)) placed.add(previous);
 		}
-		List<TemporaryBlock> targets = setupTargets(level, site, steps, origin, facing, placed);
+		VillageRef ref = worker == null ? null : worker.village();
+		List<TemporaryBlock> targets = setupTargets(level, site, steps, origin, facing, placed, ref);
 		for (TemporaryBlock target : targets) {
 			if (containsTemporary(placed, target)) continue;
 			if (site.prepared() && target.workbench() && worker != null
@@ -147,15 +161,21 @@ public record ConstructionSite(BlockPos origin, List<TemporaryBlock> temporary, 
 		// With no safe bench position, finish any scaffold work and retry the table
 		// opportunistically. Retrofitting never pauses an already active site.
 		boolean benchReady = targets.stream().noneMatch(TemporaryBlock::workbench) || staged.hasWorkbench();
-		boolean ready = site.prepared() || (benchReady && missingSetupMaterials(level, staged, steps, origin, facing, materials).isEmpty());
+		boolean ready = site.prepared() || (benchReady && missingSetupMaterials(level, staged, steps, origin, facing, materials, ref).isEmpty());
 		return staged.withSetup(staged.temporary(), ready);
 	}
 
 	/** Remaining real inventory request needed to finish an interrupted scaffold/workbench preparation. */
 	public static Map<Item, Integer> missingSetupMaterials(ServerLevel level, ConstructionSite site, List<Step> steps,
 			BlockPos origin, Direction facing, Container materials) {
+		return missingSetupMaterials(level, site, steps, origin, facing, materials, null);
+	}
+
+	/** Keep demand aligned with the same live protection rules as authoritative setup. */
+	public static Map<Item, Integer> missingSetupMaterials(ServerLevel level, ConstructionSite site, List<Step> steps,
+			BlockPos origin, Direction facing, Container materials, VillageRef ref) {
 		if (site == null || !site.needsSetup()) return Map.of();
-		List<TemporaryBlock> targets = setupTargets(level, site, steps, origin, facing, site.temporary());
+		List<TemporaryBlock> targets = setupTargets(level, site, steps, origin, facing, site.temporary(), ref);
 
 		int scaffoldNeed = 0;
 		int workbenchNeed = 0;
@@ -170,7 +190,7 @@ public record ConstructionSite(BlockPos origin, List<TemporaryBlock> temporary, 
 	}
 
 	private static List<TemporaryBlock> setupTargets(ServerLevel level, ConstructionSite site, List<Step> steps,
-			BlockPos origin, Direction facing, List<TemporaryBlock> existing) {
+			BlockPos origin, Direction facing, List<TemporaryBlock> existing, VillageRef ref) {
 		List<Step> footprint = steps.stream().filter(s -> !s.free() && s.pos().getY() >= origin.getY() - 1 && s.pos().getY() <= origin.getY() + 8).toList();
 		if (footprint.isEmpty()) return List.of();
 		int frontExtent = footprint.stream().mapToInt(s -> (s.pos().getX() - origin.getX()) * facing.getStepX()
@@ -183,10 +203,12 @@ public record ConstructionSite(BlockPos origin, List<TemporaryBlock> temporary, 
 			int minZ = footprint.stream().mapToInt(s -> s.pos().getZ()).min().orElse(origin.getZ()) - 1;
 			int maxZ = footprint.stream().mapToInt(s -> s.pos().getZ()).max().orElse(origin.getZ()) + 1;
 			for (int[] corner : new int[][] {{minX,minZ},{minX,maxZ},{maxX,minZ},{maxX,maxZ}}) {
-				for (int dy = 0; dy < 2; dy++) targets.add(new TemporaryBlock(new BlockPos(corner[0], origin.getY() + dy, corner[1]), false));
+				BlockPos base = new BlockPos(corner[0], origin.getY(), corner[1]);
+				if (ZonePolicy.blocksWork(ref, base)) continue; // Zones cover the whole vertical column.
+				for (int dy = 0; dy < 2; dy++) targets.add(new TemporaryBlock(base.above(dy), false));
 			}
 		}
-		BlockPos bench = findWorkbenchPosition(level, preferredBench, facing, steps, existing, targets);
+		BlockPos bench = findWorkbenchPosition(level, preferredBench, facing, steps, existing, targets, ref);
 		if (bench != null) targets.add(new TemporaryBlock(bench, true));
 
 		return targets;
@@ -194,7 +216,7 @@ public record ConstructionSite(BlockPos origin, List<TemporaryBlock> temporary, 
 
 	/** Move the workbench a few blocks around an obstruction without replacing terrain or a planned building block. */
 	private static BlockPos findWorkbenchPosition(ServerLevel level, BlockPos preferred, Direction facing,
-			List<Step> steps, List<TemporaryBlock> existing, List<TemporaryBlock> scaffoldTargets) {
+			List<Step> steps, List<TemporaryBlock> existing, List<TemporaryBlock> scaffoldTargets, VillageRef ref) {
 		for (TemporaryBlock temp : existing) {
 			if (temp.workbench() && (!de.villagerplus.world.LoadedColumns.ready(level, temp.pos()) || ownsTemporary(level, temp))) return temp.pos();
 		}
@@ -212,6 +234,7 @@ public record ConstructionSite(BlockPos origin, List<TemporaryBlock> temporary, 
 			}
 		}
 		for (BlockPos column : candidates) {
+			if (ZonePolicy.blocksWork(ref, column)) continue;
 			for (int dy : new int[] {0, -1, 1}) {
 				BlockPos candidate = column.above(dy);
 				if (overlapsPlannedBlock(candidate, steps) || reservedForScaffold(candidate, scaffoldTargets)
@@ -255,12 +278,22 @@ public record ConstructionSite(BlockPos origin, List<TemporaryBlock> temporary, 
 		return blocks.stream().anyMatch(existing -> existing.pos().equals(target.pos()) && existing.workbench() == target.workbench());
 	}
 
-	private static boolean ownsTemporary(ServerLevel level, TemporaryBlock temp) {
+	private static boolean matchesTemporaryType(ServerLevel level, TemporaryBlock temp) {
 		return level.getBlockState(temp.pos()).is(temp.workbench() ? Blocks.CRAFTING_TABLE : Blocks.SCAFFOLDING);
 	}
 
+	private static boolean ownsTemporary(ServerLevel level, TemporaryBlock temp) {
+		if (!matchesTemporaryType(level, temp)) return false;
+		java.util.UUID live = TemporarySiteOwnership.token(level, temp.pos());
+		// Old saved rows have no token. Preserve their legacy behavior only until a
+		// newer paid generation is present; never adopt that newer placement.
+		return temp.ownershipToken().map(t -> t.equals(live)).orElse(live == null);
+	}
+
 	private static boolean place(ServerLevel level, Container materials, BlockPos pos, boolean workbench, List<TemporaryBlock> placed, Ctx worker) {
-		if (!canPlace(level, pos, workbench)) return false;
+		if (worker != null && ZonePolicy.blocksWork(worker.village(), pos)) return false;
+		var chunk = level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+		if (chunk == null || !canPlace(level, pos, workbench)) return false;
 		BlockState state = workbench ? Blocks.CRAFTING_TABLE.defaultBlockState() : Blocks.SCAFFOLDING.defaultBlockState()
 			.setValue(ScaffoldingBlock.DISTANCE, 0);
 		Item item = workbench ? Items.CRAFTING_TABLE : Items.SCAFFOLDING;
@@ -270,13 +303,14 @@ public record ConstructionSite(BlockPos origin, List<TemporaryBlock> temporary, 
 			refund(level, materials, pos, item);
 			return false;
 		}
+		var token = TemporarySiteOwnership.claim(chunk, pos);
+		placed.add(new TemporaryBlock(pos, workbench, java.util.Optional.of(token)));
 		Anim.blockPlace(level, pos, state, 0.8F, 1.0F);
 		if (worker != null) {
 			Anim.hold(worker, item);
 			Anim.apply(worker.v(), worker.st(), worker.now());
 			JobUtil.swing(worker.v());
 		}
-		placed.add(new TemporaryBlock(pos, workbench));
 		return true;
 	}
 
@@ -335,26 +369,84 @@ public record ConstructionSite(BlockPos origin, List<TemporaryBlock> temporary, 
 	public static ConstructionSite cleanup(ServerLevel level, ConstructionSite site, Container materials, de.villagerplus.village.VillageRef ref) {
 		List<TemporaryBlock> remaining = new ArrayList<>();
 		List<TemporaryBlock> removalOrder = new ArrayList<>(site.temporary());
-		// Dismantle scaffold from the top down so upper pieces cannot collapse and drop as an unrelated block update.
+		// One entity query per loaded owned column catches a resident both within a ladder cell
+		// and standing on its top face. Unloaded columns are not probed.
+		Map<BlockPos, int[]> columns = new LinkedHashMap<>();
+		Map<BlockPos, Integer> ownedScaffolds = new LinkedHashMap<>();
+		for (TemporaryBlock temp : removalOrder) {
+			if (temp.workbench() || !de.villagerplus.world.LoadedColumns.ready(level, temp.pos())
+					|| !ownsTemporary(level, temp)) continue;
+			ownedScaffolds.put(temp.pos(), level.getBlockState(temp.pos()).getValue(ScaffoldingBlock.DISTANCE));
+			int y = temp.pos().getY();
+			int[] extent = columns.computeIfAbsent(temp.pos().atY(0), ignored -> new int[] {y, y});
+			extent[0] = Math.min(extent[0], y);
+			extent[1] = Math.max(extent[1], y);
+		}
+		// Dependents precede their supports: upper scaffolds inherit distance and horizontal
+		// overhangs increase it. Any dependent still present when we reach its support defers it.
 		removalOrder.sort((a, b) -> {
 			if (a.workbench() != b.workbench()) return Boolean.compare(a.workbench(), b.workbench());
-			return Integer.compare(b.pos().getY(), a.pos().getY());
+			int higher = Integer.compare(b.pos().getY(), a.pos().getY());
+			return higher != 0 ? higher : Integer.compare(ownedScaffolds.getOrDefault(b.pos(), -1), ownedScaffolds.getOrDefault(a.pos(), -1));
 		});
+		Set<BlockPos> keepSupports = new HashSet<>();
+		for (var column : columns.entrySet()) {
+			BlockPos pos = column.getKey();
+			int[] heights = column.getValue();
+			if (livingOnEquipment(level, new AABB(pos.getX(), heights[0], pos.getZ(),
+					pos.getX() + 1, heights[1] + 2.0, pos.getZ() + 1))) {
+				keepSupports.add(pos);
+			}
+		}
 		for (TemporaryBlock temp : removalOrder) {
 			if (!de.villagerplus.world.LoadedColumns.ready(level, temp.pos())) { remaining.add(temp); continue; }
-			BlockState current = level.getBlockState(temp.pos());
-			if (current.is(temp.workbench() ? Blocks.CRAFTING_TABLE : Blocks.SCAFFOLDING)) {
-				level.setBlock(temp.pos(), Blocks.AIR.defaultBlockState(), 3);
-				if (!level.getBlockState(temp.pos()).is(temp.workbench() ? Blocks.CRAFTING_TABLE : Blocks.SCAFFOLDING)) {
-					if (ref == null) refund(level, materials, temp.pos(), temp.workbench() ? Items.CRAFTING_TABLE : Items.SCAFFOLDING);
-					else refund(level, ref, temp.pos(), temp.workbench() ? Items.CRAFTING_TABLE : Items.SCAFFOLDING);
-				} else {
-					// Keep ownership metadata if a protection hook or another block update rejected removal.
-					remaining.add(temp);
-				}
+			BlockPos column = temp.pos().atY(0);
+			if (!ownsTemporary(level, temp)) {
+				// Forget only our stale chunk mark; never discard a newer generation.
+				temp.ownershipToken().ifPresent(token -> TemporarySiteOwnership.clear(level, temp.pos(), token));
+				continue;
+			}
+			if (ZonePolicy.blocksWork(ref, temp.pos()) || (temp.workbench()
+					? livingOnEquipment(level, new AABB(temp.pos()).expandTowards(0, 1, 0))
+					: keepSupports.contains(column) || supportsSurvivingScaffold(level, temp.pos(), ownedScaffolds))) {
+				remaining.add(temp);
+				if (!temp.workbench()) keepSupports.add(column);
+				continue;
+			}
+			boolean removed = level.setBlock(temp.pos(), Blocks.AIR.defaultBlockState(), 3);
+			if (removed && !matchesTemporaryType(level, temp)) {
+				temp.ownershipToken().ifPresent(token -> TemporarySiteOwnership.clear(level, temp.pos(), token));
+				if (ref == null) refund(level, materials, temp.pos(), temp.workbench() ? Items.CRAFTING_TABLE : Items.SCAFFOLDING);
+				else refund(level, ref, temp.pos(), temp.workbench() ? Items.CRAFTING_TABLE : Items.SCAFFOLDING);
+			} else {
+				// Protection-rejected upper cells also retain their lower support.
+				remaining.add(temp);
+				if (!temp.workbench()) keepSupports.add(column);
 			}
 		}
 		return site.withSetup(remaining, site.prepared());
+	}
+
+	private static boolean supportsSurvivingScaffold(ServerLevel level, BlockPos pos, Map<BlockPos, Integer> ownedScaffolds) {
+		int distance = level.getBlockState(pos).getValue(ScaffoldingBlock.DISTANCE);
+		BlockPos above = pos.above();
+		if (!de.villagerplus.world.LoadedColumns.ready(level, above)) return true;
+		BlockState upper = level.getBlockState(above);
+		// Preserve the existing foreign replacement safeguard even if its distance is stale.
+		if (upper.is(Blocks.SCAFFOLDING) && (!ownedScaffolds.containsKey(above) || upper.getValue(ScaffoldingBlock.DISTANCE) >= distance)) return true;
+		if (distance >= ScaffoldingBlock.STABILITY_MAX_DISTANCE) return false;
+		for (Direction direction : Direction.Plane.HORIZONTAL) {
+			BlockPos neighbor = pos.relative(direction);
+			if (!de.villagerplus.world.LoadedColumns.ready(level, neighbor)) return true;
+			BlockState state = level.getBlockState(neighbor);
+			// A distance larger than distance+1 is unresolved (a neighbor update may be queued).
+			if (state.is(Blocks.SCAFFOLDING) && state.getValue(ScaffoldingBlock.DISTANCE) > distance) return true;
+		}
+		return false;
+	}
+
+	private static boolean livingOnEquipment(ServerLevel level, AABB area) {
+		return !level.getEntitiesOfClass(LivingEntity.class, area, LivingEntity::isAlive).isEmpty();
 	}
 
 	private static boolean occupied(ServerLevel level, BlockPos pos) {

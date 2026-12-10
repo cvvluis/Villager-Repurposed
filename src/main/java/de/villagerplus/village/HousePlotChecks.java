@@ -9,15 +9,22 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
+import java.util.stream.Stream;
 import de.villagerplus.VillagerPlus;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.RandomSource;
+import net.minecraft.world.entity.ai.village.poi.PoiManager;
+import net.minecraft.world.entity.ai.village.poi.PoiRecord;
+import net.minecraft.world.entity.ai.village.poi.PoiTypes;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.StructureManager;
 import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.block.Blocks;
@@ -68,7 +75,7 @@ public final class HousePlotChecks {
 			Villages.noteChunk(level.getChunkAt(bellPos));
 
 			int yardChecks = de.villagerplus.build.HouseYardChecks.run(level, origin);
-			int checks = 7;
+			int checks = 7 + checkHomePoiScan(level, bellPos);
 			require(Sites.HOUSE_MARGIN == 12, "new houses keep the documented twelve-block separation belt from generated village homes");
 			checks++;
 			BoundingBox terracottaPieceBounds = new BoundingBox(
@@ -354,6 +361,61 @@ public final class HousePlotChecks {
 	private static void setRemembering(ServerLevel level, Map<BlockPos, BlockState> before, BlockPos pos, BlockState state) {
 		before.putIfAbsent(pos.immutable(), level.getBlockState(pos));
 		level.setBlock(pos, state, 3);
+	}
+
+	private static int checkHomePoiScan(ServerLevel level, BlockPos bell) {
+		BlockPos occupied = bell.west(2).above(5), available = bell.west(3).above(5);
+		var pois = level.getPoiManager();
+		require(pois.getType(occupied).isEmpty() && pois.getType(available).isEmpty(),
+			"HOME count fixture needs two free POI positions");
+		var home = BuiltInRegistries.POINT_OF_INTEREST_TYPE.getOrThrow(PoiTypes.HOME);
+		pois.add(occupied, home);
+		pois.add(available, home);
+		try {
+			require(pois.take(type -> type.is(PoiTypes.HOME), (type, pos) -> pos.equals(occupied), occupied, 1)
+				.filter(occupied::equals).isPresent(), "one fixture HOME POI is actually occupied");
+			int[] scans = {0};
+			Function<PoiManager.Occupancy, Stream<PoiRecord>> scan = occupancy -> {
+				scans[0]++;
+				return VillagePoiCache.scanHomes(level, bell, occupancy);
+			};
+			long expectedHomes, expectedFree;
+			try (var homes = scan.apply(PoiManager.Occupancy.ANY); var free = scan.apply(PoiManager.Occupancy.HAS_SPACE)) {
+				expectedHomes = homes.count();
+				expectedFree = free.count();
+			}
+			require(scans[0] == 2 && expectedHomes >= 2 && expectedFree >= 1 && expectedFree < expectedHomes,
+				"the old two queries distinguish the occupied and free HOME POIs");
+			scans[0] = 0;
+			VillagePoiCache.forgetForChecks(level, bell);
+			var counted = VillagePoiCache.counts(level, bell, scan);
+			require(scans[0] == 1 && counted.homes() == expectedHomes && counted.freeHomes() == expectedFree,
+				"a cache miss matches vanilla total and free HOME counts in one loaded range traversal instead of two");
+			require(VillagePoiCache.counts(level, bell, scan) == counted && scans[0] == 1,
+				"reusing the same village counts performs no additional loaded range traversal");
+			ServerLevel other = level.getServer().getLevel(Level.NETHER);
+			if (other == null || other == level) other = level.getServer().getLevel(Level.END);
+			require(other != null && other != level, "dimension cache fixture needs a second server level");
+			VillagePoiCache.forgetForChecks(other, bell);
+			try {
+				int[] otherScans = {0};
+				var otherCounts = VillagePoiCache.counts(other, bell, occupancy -> {
+					otherScans[0]++;
+					return Stream.empty();
+				});
+				require(otherScans[0] == 1 && otherCounts.homes() == 0 && otherCounts.freeHomes() == 0,
+					"identical bell coordinates in another dimension use their own loaded scan, not the last HOME count");
+				require(VillagePoiCache.counts(level, bell, scan) == counted && scans[0] == 1,
+					"returning to the first dimension reuses only its own cached HOME count");
+			} finally {
+				VillagePoiCache.forgetForChecks(other, bell);
+			}
+			return 6;
+		} finally {
+			pois.remove(occupied);
+			pois.remove(available);
+			VillagePoiCache.forgetForChecks(level, bell);
+		}
 	}
 
 	private static BlockPos unloadedCandidate(ServerLevel level, BlockPos origin) {

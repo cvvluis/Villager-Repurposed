@@ -28,6 +28,7 @@ import java.util.UUID;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 
 import net.minecraft.core.registries.BuiltInRegistries;
 
@@ -619,6 +620,8 @@ public final class Caravan {
 			// The same server may reload the trader while its runtime state remains active.
 			// Reattach loaded pack animals whose vanilla leash holder was lost across the unload.
 			attachTaggedMembers(level, active);
+			if (mustHoldLinkedRoadWithoutAuthority(level, active)) holdLinkedRoad(level, trader);
+			else if (farLinked(active) && active.roadCursor != ROAD_EXIT_REACHED) stopFarLinkedTrader(trader);
 			return;
 		}
 		CaravanTraderEntity.TravelData travel = data.travel();
@@ -650,10 +653,17 @@ public final class Caravan {
 		attachTaggedMembers(level, state);
 		VillageRef ref = resolve(level, state.bell);
 		BlockPos depot = ref == null ? null : ref.chestPos(level);
-		BlockPos nextTarget = state.traded && state.leaveAt != Long.MAX_VALUE ? state.spawn
-			: depot == null ? safePackWaitSpot(level, trader) : safeDepotArrivalStand(level, trader, depot);
-		if (nextTarget == null) nextTarget = safePackWaitSpot(level, trader);
-		trader.setRouteTarget(nextTarget);
+		if (mustHoldLinkedRoadWithoutAuthority(level, state)) {
+			// Old or new credited visits keep their proven local standby, never the distant destination.
+			holdLinkedRoad(level, trader);
+		} else if (farLinked(state) && state.roadCursor != ROAD_EXIT_REACHED) {
+			stopFarLinkedTrader(trader); // No unvalidated direct depot/spawn target after restore.
+		} else {
+			BlockPos nextTarget = state.traded && state.leaveAt != Long.MAX_VALUE ? state.spawn
+				: depot == null ? safePackWaitSpot(level, trader) : safeDepotArrivalStand(level, trader, depot);
+			if (nextTarget == null) nextTarget = safePackWaitSpot(level, trader);
+			trader.setRouteTarget(nextTarget);
+		}
 		persistVisitState(level, state);
 	}
 
@@ -946,17 +956,45 @@ public final class Caravan {
 
 	}
 
+	private static final long LOCAL_LINK_RANGE_SQR = 96L * 96L;
+
+	private static boolean farLinked(State state) {
+		return state.routeBell != null && state.bell.distSqr(state.routeBell) > LOCAL_LINK_RANGE_SQR;
+	}
+
+	private static void stopFarLinkedTrader(AbstractVillager trader) {
+		if (trader.getTradingPlayer() != null) return;
+		trader.getNavigation().stop();
+		if (trader instanceof CaravanTraderEntity custom) custom.setRouteTarget(null);
+		else if (trader instanceof WanderingTrader wandering) wandering.setWanderTarget(trader.blockPosition());
+	}
+
 	private static TradeNetwork.Link chooseLoadedCaravanRoute(ServerLevel level, VillageRef ref) {
 		List<TradeNetwork.Link> routes = new ArrayList<>(Network.loadedReciprocalCaravanRoutes(level, ref));
-		TradeNetwork source = Network.of(ref.bellEntity());
-		routes.removeIf(link -> {
-			if (!link.dimension().equals(Network.dim(level)) || ref.bell().distSqr(link.bell()) > 96L * 96L) return true;
-			VillageRef target = Network.resolve(level, link);
-			return target == null || !reciprocalRouteEnabledBothWays(source, Network.of(target.bellEntity()),
-				link.dimension(), ref.bell(), link.bell());
-		});
+		routes.removeIf(link -> !eligibleLinkedCaravanRoute(level, ref, link));
 		if (routes.isEmpty()) return null;
 		return routes.get(level.getRandom().nextInt(routes.size()));
+	}
+
+	/** Eligibility only; no tickets, route construction, random arrival or fallback changes. */
+	static boolean eligibleLinkedCaravanRoute(ServerLevel level, VillageRef ref, TradeNetwork.Link link) {
+		if (!link.dimension().equals(Network.dim(level))) return false;
+		VillageRef peer = Network.resolve(level, link);
+		if (peer == null || !reciprocalRouteEnabledBothWays(Network.of(ref.bellEntity()), Network.of(peer.bellEntity()),
+			link.dimension(), ref.bell(), link.bell())) return false;
+		if (ref.bell().distSqr(peer.bell()) <= LOCAL_LINK_RANGE_SQR) return true;
+		if (ref.chestPos(level) == null || peer.chestPos(level) == null) return false;
+		RoadRoute.PointSequence route = modernFarRoad(ref, peer, link.dimension());
+		return RoadRoute.loadedPavedCaravanCorridor(level, route, ref.bell(), peer.bell());
+	}
+
+	private static RoadRoute.PointSequence modernFarRoad(VillageRef ref, VillageRef peer, String dimension) {
+		BlockPos home = ref.bell(), other = peer.bell();
+		var local = ref.bellEntity().getAttachedOrElse(VillagerPlus.ROADS, Map.of());
+		var points = RoadRoute.decodeModernCaravanPoints(local, dimension + other.asLong(), home, other);
+		if (points != null) return points;
+		var remote = peer.bellEntity().getAttachedOrElse(VillagerPlus.ROADS, Map.of());
+		return RoadRoute.decodeModernCaravanPoints(remote, dimension + home.asLong(), home, other);
 	}
 
 	static boolean reciprocalRouteEnabledBothWays(TradeNetwork source, TradeNetwork target, String dimension,
@@ -1180,11 +1218,19 @@ public final class Caravan {
 		Network.recordCaravanLinkVisit(ref, state.routeDimension, state.routeBell, day, relationDelta);
 	}
 
-	private static boolean recordReturnedLinkedRouteVisit(ServerLevel level, VillageRef source, State state) {
+	static boolean recordReturnedLinkedRouteVisit(ServerLevel level, VillageRef source, State state) {
 		if (state.routeBell == null || state.routeDimension == null || state.routeRelationDelta <= 0 || state.routeVisitDay < 0) return true;
-		if (!state.routeDimension.equals(Network.dim(level)) || !de.villagerplus.world.LoadedColumns.ready(level, state.routeBell)) return false;
+		if (!state.routeDimension.equals(Network.dim(level))) return false;
+		var originBellState = de.villagerplus.world.LoadedColumns.state(level, state.routeBell);
+		if (originBellState == null) return false; // Merely unloaded: retain the earned credit.
 		VillageRef origin = resolve(level, state.routeBell);
-		if (origin == null) return false;
+		if (origin == null) {
+			if (originBellState.getBlock() instanceof net.minecraft.world.level.block.BellBlock) return false;
+			// The loaded position is no longer a bell. Never invent a replacement
+			// recipient or strand the physically returned pack on impossible credit.
+			state.routeRelationDelta = 0;
+			return true;
+		}
 		TradeNetwork sourceNetwork = Network.of(source.bellEntity());
 		TradeNetwork originNetwork = Network.of(origin.bellEntity());
 		if (!Network.reciprocalLink(sourceNetwork, originNetwork, state.routeDimension, source.bell(), state.routeBell)) {
@@ -1437,6 +1483,12 @@ public final class Caravan {
 		if (display.getVehicle() != donkey && !display.startRiding(donkey, true, true)) {
 			display.setPos(donkey.getX(), donkey.getY() + 1.2, donkey.getZ());
 			display.setYRot(donkey.getYRot());
+		}
+		// A chunk-persisted visual can be adopted by this sync without passing through the creation branch.
+		if (!display.getUUID().equals(id) && display.getVehicle() == donkey && level.getEntity(display.getUUID()) == display
+			&& display.isNoGravity() && display.isInvulnerable() && display.isSilent()
+			&& display.entityTags().contains("vp_caravan_cargo_visual") && display.entityTags().contains(ownerTag)) {
+			CARGO_VISUALS.put(donkey.getUUID(), display.getUUID());
 		}
 	}
 
@@ -1769,6 +1821,12 @@ public final class Caravan {
 			if(reach>36.0) { releasePorter(c.level(),carry.porter); c.st().cooldownUntil=c.now()+200; return true; }
 			if(!grace&&reach>4.0&&c.st().target!=null&&reach>12.25) return true;
 		}
+		BlockPos porterFeet = c.v().blockPosition(), donkeyFeet = donkey.blockPosition();
+		// The grace period can relax walking distance, never the physical pickup line.
+		// Keep the cargo in its source while a wall or an unloaded column intervenes.
+		if (!de.villagerplus.world.LoadedColumns.readyRectangle(c.level(),
+				porterFeet.getX(), porterFeet.getZ(), donkeyFeet.getX(), donkeyFeet.getZ())
+			|| !c.v().hasLineOfSight(donkey)) return true;
 		boolean planDelivery = !"treasury".equals(target.depot()) && (isPlanFreightSlot(donkey, carry.slot, source.get().getItem())
 			|| planStockNeeded(c.level(), ref, source.get().getItem()));
 		ItemStack taken=source.get().copyWithCount(allowed); ItemStack after=source.get().copy(); after.shrink(allowed);
@@ -2583,8 +2641,12 @@ public final class Caravan {
 			boolean leaving = departureStarted(s, level.getGameTime());
 			if (leaving && trader.getTradingPlayer() == null) clearCampForDeparture(level, s);
 			if (!de.villagerplus.world.LoadedColumns.ready(level, s.bell)) {
-				// A due caravan must keep travelling even after its departure village unloads.
-				// The saved spawn and donkey UUIDs are enough to continue safely; never load the bell chunk.
+				if (farLinked(s) && s.roadCursor != ROAD_EXIT_REACHED && !mustHoldLinkedRoadWithoutAuthority(level, s)) {
+					stopFarLinkedTrader(trader); // Preserve persisted cursor and freight, with no unloaded fallback.
+					continue;
+				}
+				// A known linked road leg keeps its cursor while the service bell is unloaded.
+				// Other departures retain their existing safe fallback; never load the bell chunk.
 				if (departureCanAdvanceWithoutVillage(level, s)
 					&& continueDepartureWithoutVillage(level, s, trader)) it.remove();
 				continue;
@@ -2685,9 +2747,11 @@ public final class Caravan {
 				: leaving ? s.spawn : depotStand == null ? safePackWaitSpot(level, trader) : depotStand;
 			if (target == null) target = trader.blockPosition();
 
-			if (s.guard != null && level.getGameTime() % 20 == 0
+			boolean farEscort = farLinked(s) && (!s.campBuilt || leaving);
+			if (!farEscort && s.guard != null && level.getGameTime() % 20 == 0
 				&& level.getEntity(s.guard) instanceof net.minecraft.world.entity.animal.golem.IronGolem g) {
-				BlockPos guardTarget = guardTarget(s.camp, s.campBuilt, leaving, target);
+				BlockPos guardTarget = guardTarget(s.camp, s.campBuilt, leaving,
+					farLinked(s) ? trader.blockPosition() : target);
 				CaravanCampSecurity.returnTo(level, g, guardTarget);
 			}
 
@@ -2702,6 +2766,12 @@ public final class Caravan {
 						trader.getNavigation().stop();
 					}
 				}
+				if (farEscort && s.guard != null
+					&& level.getEntity(s.guard) instanceof net.minecraft.world.entity.animal.golem.IronGolem g) {
+					// When waiting, keep the escort off the same catch-up lane, not on the trader's current feet.
+					BlockPos heading = target.equals(trader.blockPosition()) ? (leaving ? s.spawn : chest) : target;
+					guideFarEscort(level, s, g, trader, heading);
+				}
 				if (trader instanceof CaravanTraderEntity caravanTrader) {
 					caravanTrader.setRouteTarget(target);
 				} else if (trader instanceof WanderingTrader wanderingTrader) {
@@ -2710,10 +2780,7 @@ public final class Caravan {
 				}
 
 			}
-			boolean atChest = depotStand != null
-				&& trader.position().distanceToSqr(net.minecraft.world.phys.Vec3.atBottomCenterOf(depotStand)) <= 1.0
-				&& trader.position().distanceToSqr(net.minecraft.world.phys.Vec3.atBottomCenterOf(chest)) <= 16
-				&& !trader.getBoundingBox().intersects(new net.minecraft.world.phys.AABB(chest));
+			boolean atChest = reachedDepotServiceStand(trader, chest, depotStand);
 			if (s.traded && atChest && trader instanceof CaravanTraderEntity custom && !custom.backedTradeOffersInitialized()) {
 				prepareBackedMerchantOffers(level, s, custom);
 			}
@@ -2785,11 +2852,45 @@ public final class Caravan {
 		return now > state.born + 12000L && !hasCargo && !departureStarted(state, now);
 	}
 
-	/** Keep a due departure alive if its village block entity disappeared; use normal navigation to finish safely. */
+	/** A merely unloaded service bell cannot yet authorize the linked route or its deferred reciprocal credit. */
+	static boolean waitingForLinkedReturnAuthority(ServerLevel level, State state) {
+		return state.routeBell != null && !state.routeBell.equals(state.bell)
+			&& state.routeRelationDelta > 0 && state.routeVisitDay >= 0
+			&& Network.dim(level).equals(state.routeDimension)
+			&& !de.villagerplus.world.LoadedColumns.ready(level, state.bell);
+	}
+
+	private static boolean mustHoldLinkedRoadWithoutAuthority(ServerLevel level, State state) {
+		return state.traded && state.leaveAt != Long.MAX_VALUE && state.roadCursor >= 0
+			&& state.roadCursor != ROAD_EXIT_REACHED && waitingForLinkedReturnAuthority(level, state)
+			&& (state.routeDimension + state.routeBell.asLong()).equals(state.roadKey);
+	}
+
+	private static void holdLinkedRoad(ServerLevel level, AbstractVillager trader) {
+		if (trader.getTradingPlayer() != null) return;
+		BlockPos wait = holdForPackAnimals(level, trader, false);
+		var navigation = trader.getNavigation();
+		if (navigation.isInProgress() && !wait.equals(navigation.getTargetPos())) navigation.stop();
+	}
+
+	/** Keep a due departure alive without force-loading its village or inventing a route or credit. */
 	static boolean continueDepartureWithoutVillage(ServerLevel level, State state, AbstractVillager trader) {
 		long now = level.getGameTime();
+		boolean creditedStandby = mustHoldLinkedRoadWithoutAuthority(level, state);
+		if (farLinked(state) && state.roadCursor != ROAD_EXIT_REACHED && !creditedStandby) {
+			// A far return cannot substitute a direct trip even when no sale earned reciprocal credit.
+			stopFarLinkedTrader(trader);
+			persistVisitState(level, state);
+			return false;
+		}
 		if (trader.getTradingPlayer() == null) clearCampForDeparture(level, state);
 		guideDepartingDonkeys(level, state, trader, now);
+		if (creditedStandby) {
+			// A persisted paved-route leg cannot be replaced with a direct route to the saved spawn.
+			holdLinkedRoad(level, trader);
+			persistVisitState(level, state);
+			return false;
+		}
 		boolean wasWaiting = state.waitingForDonkeys;
 		boolean waitForDonkeys = wasWaiting
 			? !packAnimalsCanResume(level, state, trader)
@@ -2807,7 +2908,9 @@ public final class Caravan {
 		}
 		boolean arrived = trader.getTradingPlayer() == null && trader.blockPosition().distSqr(state.spawn) <= 16L
 			&& packAnimalsAtSpawn(level, state);
-		if (arrived && cleanup(level, state)) return true;
+		// Once on the local exit, movement remains normal. Keep an actually returned group intact
+		// until the service bell loads and can validate/credit the recorded reciprocal visit.
+		if (arrived && !(state.roadCursor == ROAD_EXIT_REACHED && waitingForLinkedReturnAuthority(level, state)) && cleanup(level, state)) return true;
 		persistVisitState(level, state);
 		return false;
 	}
@@ -2873,6 +2976,28 @@ public final class Caravan {
 		}
 	}
 
+	/** The linked-road caravan already supplies the validated navigation for its own leashed pack donkeys. */
+	public static boolean managesRoadDonkeyLeash(Entity animal, Entity holder) {
+		if (!(animal instanceof net.minecraft.world.entity.animal.equine.Donkey donkey)
+			|| !(holder instanceof CaravanTraderEntity trader)
+			|| !(donkey.level() instanceof ServerLevel) || donkey.level() != trader.level()
+			|| donkey.getLeashHolder() != trader) return false;
+		State visit = ACTIVE.get(trader.getUUID());
+		return visit != null && visit.routeBell != null && visit.roadKey != null
+			&& visit.llamas.contains(donkey.getUUID());
+	}
+
+	/** An exact live cargo display is not a rider attempting to tame its managed caravan donkey. */
+	public static boolean hasOnlyManagedCargoRider(Entity mount) {
+		if (!(mount instanceof net.minecraft.world.entity.animal.equine.Donkey donkey) || donkey.isTamed()
+			|| !(donkey.level() instanceof ServerLevel level)) return false;
+		var passengers = donkey.getPassengers();
+		if (passengers.size() != 1 || !(passengers.getFirst() instanceof ItemDisplay display) || display.isRemoved()) return false;
+		UUID tracked = CARGO_VISUALS.get(donkey.getUUID());
+		return tracked != null && tracked.equals(display.getUUID()) && level.getEntity(tracked) == display
+			&& display.getVehicle() == donkey && managesRoadDonkeyLeash(donkey, donkey.getLeashHolder());
+	}
+
 	/** Keep the pack close during arrival and trade so their lead cannot trail across the village. */
 	static void guideVisitingDonkeys(ServerLevel level, State state, AbstractVillager trader, long now) {
 		if (now < state.nextDonkeyFollowAt) return;
@@ -2898,6 +3023,82 @@ public final class Caravan {
 		return donkeyPathFailureReason(level, donkey, path, target, reserved) == null;
 	}
 
+	/** Far escorts use a real loaded shoulder stand, never the trader's or pack's exact walking cell. */
+	private static void guideFarEscort(ServerLevel level, State state,
+		net.minecraft.world.entity.animal.golem.IronGolem guard, AbstractVillager trader, BlockPos heading) {
+		if (!guard.isAlive() || guard.getTarget() != null
+			|| !de.villagerplus.world.LoadedColumns.ready(level, guard.blockPosition())) return;
+		var nav = guard.getNavigation();
+		BlockPos center = trader.blockPosition();
+		List<BlockPos> stands = farEscortStands(level, state, guard, trader, heading);
+		BlockPos existing = nav.getTargetPos();
+		if (existing != null && nav.isInProgress() && stands.contains(existing)
+			&& safeFarEscortPath(level, guard, nav.getPath(), existing, center)) return;
+		int tried = 0;
+		for (BlockPos stand : stands) {
+			if (guard.position().distanceToSqr(net.minecraft.world.phys.Vec3.atBottomCenterOf(stand)) <= 0.75 * 0.75) {
+				nav.stop();
+				return;
+			}
+			if (++tried > 2) break;
+			// Native PathNavigationRegion reads chunks with getChunkNow; then verify the exact short path.
+			var path = nav.createPath(stand, 0);
+			if (safeFarEscortPath(level, guard, path, stand, center) && nav.moveTo(path, 1.1)) return;
+		}
+		nav.stop();
+	}
+
+	static List<BlockPos> farEscortStands(ServerLevel level, State state,
+		net.minecraft.world.entity.animal.golem.IronGolem guard, AbstractVillager trader, BlockPos heading) {
+		List<BlockPos> stands = new ArrayList<>();
+		BlockPos center = trader.blockPosition();
+		if (heading == null || guard.blockPosition().distSqr(center) > 12L * 12L) return stands;
+		int dx = heading.getX() - center.getX(), dz = heading.getZ() - center.getZ();
+		if (dx == 0 && dz == 0) return stands;
+		Direction along = Math.abs(dx) >= Math.abs(dz) ? (dx > 0 ? Direction.EAST : Direction.WEST)
+			: (dz > 0 ? Direction.SOUTH : Direction.NORTH);
+		Direction side = along.getClockWise();
+		List<AABB> occupied = new ArrayList<>();
+		occupied.add(trader.getBoundingBox().inflate(0.35));
+		for (UUID id : state.llamas) {
+			if (!(level.getEntity(id) instanceof net.minecraft.world.entity.animal.equine.Donkey animal) || !animal.isAlive()) continue;
+			occupied.add(animal.getBoundingBox().inflate(0.15));
+			var nav = animal.getNavigation();
+			var path = nav.isInProgress() ? nav.getPath() : null;
+			if (path == null || path.getNodeCount() == 0) continue;
+			// Reserve the moving donkey's near-term lane and final catch-up stand, not its old trail.
+			int start = Math.max(0, path.getNextNodeIndex());
+			for (int i = start; i < path.getNodeCount() && i < start + 3; i++)
+				occupied.add(CaravanSites.bounds(animal, path.getNodePos(i)).inflate(0.15));
+			occupied.add(CaravanSites.bounds(animal, path.getNodePos(path.getNodeCount() - 1)).inflate(0.15));
+		}
+		for (int lateral : new int[]{3, -3, 4, -4}) for (int step : new int[]{0, -1, 1}) {
+			BlockPos column = center.relative(side, lateral).relative(along, step);
+			BlockPos feet = de.villagerplus.world.LoadedColumns.heightmapPos(level,
+				net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, column);
+			if (feet != null && Math.abs(feet.getY() - center.getY()) <= 1
+				&& CaravanSites.canStand(level, guard, feet, occupied)) stands.add(feet);
+		}
+		stands.sort(java.util.Comparator.comparingDouble(p -> guard.position()
+			.distanceToSqr(net.minecraft.world.phys.Vec3.atBottomCenterOf(p))));
+		return stands;
+	}
+
+	private static boolean safeFarEscortPath(ServerLevel level, net.minecraft.world.entity.animal.golem.IronGolem guard,
+		net.minecraft.world.level.pathfinder.Path path, BlockPos stand, BlockPos center) {
+		if (path == null || !path.canReach() || path.getNodeCount() == 0 || path.getNodeCount() > 16
+			|| !stand.equals(path.getNodePos(path.getNodeCount() - 1))) return false;
+		BlockPos previous = null;
+		for (int i = 0; i < path.getNodeCount(); i++) {
+			BlockPos feet = path.getNodePos(i);
+			if (feet.distSqr(center) > 12L * 12L || !CaravanSites.canStand(level, guard, feet, List.of())
+				|| (previous != null && (Math.abs(feet.getX() - previous.getX()) > 1
+					|| Math.abs(feet.getY() - previous.getY()) > 1 || Math.abs(feet.getZ() - previous.getZ()) > 1))) return false;
+			previous = feet;
+		}
+		return true;
+	}
+
 	private static final int MAX_DONKEY_APPROACH_CANDIDATES = 20;
 
 	/** Tries nearby safe goals in order and starts only a physically validated normal navigation path. */
@@ -2920,22 +3121,46 @@ public final class Caravan {
 		List<AABB> activeRouteOccupied = returningHome
 			? packDonkeyReservedBounds(level, state, donkey, trader, returningHome, false) : occupied;
 		BlockPos activeTarget = navigation.getTargetPos();
+		boolean linkedRoadFollow = !returningHome && usesManagedRoadFollow(state, trader);
+		var activePath = navigation.getPath();
 		if (navigation.isInProgress() && activeTarget != null
 			&& activeTarget.distSqr(approachCenter) <= (returningHome ? PACK_HOME_APPROACH_DISTANCE_SQR : 25L)
 			&& (!returningHome || safeHomeApproachGoal(donkey, activeTarget, approachCenter, trader))
 			&& CaravanSites.canStand(level, donkey, activeTarget, activeRouteOccupied)
-			&& usableDonkeyPath(level, donkey, navigation.getPath(), activeTarget, activeRouteOccupied)) {
+			&& (!linkedRoadFollow || pathEndInsideRoadFollow(activePath, trader))
+			&& (returningHome || state == null || !farLinked(state) || (clearFarEscortStand(level, state, donkey, activeTarget)
+				&& activePath != null && activePath.getNodeCount() > 0
+				&& clearFarEscortStand(level, state, donkey, activePath.getNodePos(activePath.getNodeCount()-1))))
+			&& usableDonkeyPath(level, donkey, activePath, activeTarget, activeRouteOccupied)) {
 			// Keep a still-safe approach while the merchant moves; replacing this route every
 			// guidance tick makes pack animals jitter and can keep them permanently behind.
 			return true;
 		}
 		for (BlockPos goal : safePackDonkeyApproaches(level, state, donkey, trader, approachCenter, returningHome)) {
-			var path = donkey.getNavigation().createPath(goal, 1);
+			var path = navigation.createPath(goal, linkedRoadFollow ? 0 : 1);
+			if (linkedRoadFollow && !pathEndInsideRoadFollow(path, trader)) continue;
+			if (linkedRoadFollow && farLinked(state)
+				&& !clearFarEscortStand(level, state, donkey, path.getNodePos(path.getNodeCount()-1))) continue;
 			if (returningHome && path != null && path.getNodeCount() > 0
 				&& !safeHomeApproachGoal(donkey, path.getNodePos(path.getNodeCount() - 1), approachCenter, trader)) continue;
 			if (usableDonkeyPath(level, donkey, path, goal, occupied) && donkey.getNavigation().moveTo(path, 1.0)) return true;
 		}
 		return false;
+	}
+
+	private static boolean usesManagedRoadFollow(State state, AbstractVillager trader) {
+		return state != null && trader instanceof CaravanTraderEntity && state.routeBell != null && state.roadKey != null;
+	}
+
+	/** A validated path that finishes outside the resume radius cannot release a waiting caravan. */
+	private static boolean pathEndInsideRoadFollow(net.minecraft.world.level.pathfinder.Path path, Entity trader) {
+		return path != null && path.getNodeCount() > 0
+			&& roadFollowGoal(path.getNodePos(path.getNodeCount() - 1), trader);
+	}
+
+	private static boolean roadFollowGoal(BlockPos pos, Entity trader) {
+		// A half-block margin allows for vanilla's near-waypoint stopping tolerance.
+		return trader.position().distanceToSqr(net.minecraft.world.phys.Vec3.atBottomCenterOf(pos)) <= 2.5 * 2.5;
 	}
 
 	static String donkeyPathFailureReason(ServerLevel level, net.minecraft.world.entity.animal.equine.Donkey donkey,
@@ -3083,6 +3308,19 @@ public final class Caravan {
 		return reserved;
 	}
 
+	/** Reject the escort's body and its actual destination, not every passing intermediate cell. */
+	private static boolean clearFarEscortStand(ServerLevel level, State state,
+		net.minecraft.world.entity.animal.equine.Donkey donkey, BlockPos feet) {
+		if (state.guard == null || !(level.getEntity(state.guard) instanceof net.minecraft.world.entity.animal.golem.IronGolem guard)
+			|| !guard.isAlive()) return true;
+		AABB stand = CaravanSites.bounds(donkey, feet);
+		if (stand.intersects(guard.getBoundingBox().inflate(0.15))) return false;
+		var nav = guard.getNavigation();
+		var path = nav.isInProgress() ? nav.getPath() : null;
+		return path == null || path.getNodeCount() == 0
+			|| !stand.intersects(CaravanSites.bounds(guard, path.getNodePos(path.getNodeCount()-1)).inflate(0.15));
+	}
+
 	private static List<BlockPos> safePackDonkeyApproaches(ServerLevel level, State state,
 		net.minecraft.world.entity.animal.equine.Donkey donkey, AbstractVillager trader) {
 		return safePackDonkeyApproaches(level, state, donkey, trader, trader.blockPosition(), false);
@@ -3100,10 +3338,9 @@ public final class Caravan {
 				BlockPos column = origin.offset(dx, 0, dz);
 				if (!de.villagerplus.world.LoadedColumns.ready(level, column)) continue;
 				BlockPos feet = de.villagerplus.world.LoadedColumns.heightmapPos(level, net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, column);
-				int horizontalDx = feet.getX() - origin.getX();
-				int horizontalDz = feet.getZ() - origin.getZ();
-				long horizontalDistanceSqr = (long)horizontalDx * horizontalDx + (long)horizontalDz * horizontalDz;
 				if (Math.abs(feet.getY() - origin.getY()) <= 2
+					&& (returningHome || !usesManagedRoadFollow(state, trader) || roadFollowGoal(feet, trader))
+					&& (returningHome || state == null || !farLinked(state) || clearFarEscortStand(level, state, donkey, feet))
 					&& (!returningHome || safeHomeApproachGoal(donkey, feet, origin, trader))
 					&& CaravanSites.canStand(level, donkey, feet, occupied)) {
 					if (!seen.add(feet)) continue;
@@ -3207,6 +3444,13 @@ public final class Caravan {
 	}
 
 	/** Find a nearby loaded, supported place for the merchant to wait without requesting chunks. */
+	/** The selected service stand deliberately sits five to seven blocks from the depot, not next to its lid. */
+	static boolean reachedDepotServiceStand(AbstractVillager trader, BlockPos chest, BlockPos stand) {
+		return chest != null && stand != null
+			&& trader.position().distanceToSqr(net.minecraft.world.phys.Vec3.atBottomCenterOf(stand)) <= 1.0
+			&& !trader.getBoundingBox().intersects(new net.minecraft.world.phys.AABB(chest));
+	}
+
 	static BlockPos safeDepotArrivalStand(ServerLevel level, AbstractVillager trader, BlockPos chest) {
 		if (chest == null || !de.villagerplus.world.LoadedColumns.ready(level, chest)) return null;
 		var chestBox = new net.minecraft.world.phys.AABB(chest);
@@ -3336,7 +3580,11 @@ public final class Caravan {
 	 * navigator remains the fallback for legacy links, incomplete roads, distant
 	 * starts, and unloaded route sections.
 	 */
-	private static boolean routeEndpointNearby(AbstractVillager trader, BlockPos destination, State caravan, boolean returning) {
+	/** Persisted outside the ordinary index range: the return road was traversed and the local exit leg has started. */
+	static final int ROAD_EXIT_REACHED = Integer.MAX_VALUE;
+
+	static boolean routeEndpointNearby(AbstractVillager trader, BlockPos destination, State caravan, boolean returning) {
+		if (returning && caravan.roadCursor == ROAD_EXIT_REACHED) return true;
 		if (trader.blockPosition().distSqr(destination) <= 12L * 12L) return true;
 		return returning && caravan.routeBell != null && trader.blockPosition().distSqr(caravan.routeBell) <= 12L * 12L;
 	}
@@ -3345,7 +3593,10 @@ public final class Caravan {
 		return roadWaypoint(level, ref, current, destination, caravan, false);
 	}
 
-	private static BlockPos roadWaypoint(ServerLevel level, VillageRef ref, BlockPos current, BlockPos destination, State caravan, boolean returning) {
+	static BlockPos roadWaypoint(ServerLevel level, VillageRef ref, BlockPos current, BlockPos destination, State caravan, boolean returning) {
+		// Once the actual paved endpoint has been reached, leave it by normal navigation to the saved spawn.
+		// Re-projecting a traveler on this local leg back onto the road made off-road spawns impossible to reach.
+		if (returning && caravan.roadCursor == ROAD_EXIT_REACHED) return null;
 		Map<String, Long> roads = new HashMap<>(ref.bellEntity().getAttachedOrElse(VillagerPlus.ROADS, Map.of()));
 		TradeNetwork network = Network.of(ref.bellEntity());
 		String dimension = Network.dim(level);
@@ -3355,24 +3606,37 @@ public final class Caravan {
 		BlockPos selectedWaypoint = null;
 		double best = Double.POSITIVE_INFINITY;
 
+		boolean farLinked = farLinked(caravan);
 		for (TradeNetwork.Link link : network.links()) {
 			if (!link.route() || !link.dimension().equals(dimension)) continue;
 			BlockPos other = link.bell();
+			if (farLinked && !other.equals(caravan.routeBell)) continue;
 			String key = link.dimension() + other.asLong();
 			VillageRef peer = Network.resolve(level, link);
-			Map<String, Long> peerRoads = peer == null ? null
-				: peer.bellEntity().getAttachedOrElse(VillagerPlus.ROADS, Map.of());
-			String peerKey = dimension + ref.bell().asLong();
-			if (!RoadRoute.ensureWithRetry(level, ref.bell(), other, roads, key, peerRoads, peerKey,
-				level.getGameTime(), false)) continue;
-			int length = RoadRoute.length(roads, key, ref.bell(), other);
+			RoadRoute.PointSequence route;
+			if (farLinked) {
+				if (peer == null || !reciprocalRouteEnabledBothWays(network, Network.of(peer.bellEntity()),
+					dimension, ref.bell(), other)) continue;
+				// An admitted far departure/arrival follows only its exact saved reciprocal road.
+				// Existing movement code holds it when paving or loaded coverage is lost.
+				route = modernFarRoad(ref, peer, dimension);
+				if (route == null) continue;
+			} else {
+				Map<String, Long> peerRoads = peer == null ? null
+					: peer.bellEntity().getAttachedOrElse(VillagerPlus.ROADS, Map.of());
+				String peerKey = dimension + ref.bell().asLong();
+				if (!RoadRoute.ensureWithRetry(level, ref.bell(), other, roads, key, peerRoads, peerKey,
+					level.getGameTime(), false)) continue;
+				route = RoadRoute.decodePoints(roads, key, ref.bell(), other);
+			}
+			int length = route.length();
 			if (length <= 0) continue;
 
 			int hereCursor = -1, destinationCursor = -1;
 			double hereDistance = Double.POSITIVE_INFINITY, destinationDistance = Double.POSITIVE_INFINITY;
 			BlockPos[] walkablePoints = new BlockPos[length + 1];
 			for (int i = 0; i <= length; i++) {
-				BlockPos routePoint = RoadRoute.point(roads, key, ref.bell(), other, i);
+				BlockPos routePoint = route.point(i);
 				BlockPos feet = RoadRoute.walkablePavedFeet(level, routePoint);
 				if (feet == null) continue;
 				walkablePoints[i] = feet;
@@ -3391,13 +3655,19 @@ public final class Caravan {
 			BlockPos previousFeet = null;
 			for (int i = Math.min(hereCursor, destinationCursor); i <= Math.max(hereCursor, destinationCursor); i++) {
 				BlockPos feet = walkablePoints[i];
-				if (feet == null || (previousFeet != null && Math.abs(feet.getY() - previousFeet.getY()) > 1)) {
+				if (feet == null || (previousFeet != null && (Math.abs(feet.getY() - previousFeet.getY()) > 1
+						|| farLinked && Math.abs(feet.getX() - previousFeet.getX()) + Math.abs(feet.getZ() - previousFeet.getZ()) != 1))) {
 					connected = false;
 					break;
 				}
 				previousFeet = feet;
 			}
 			if (!connected) continue;
+			if (returning && other.equals(caravan.routeBell) && key.equals(caravan.roadKey)
+				&& current.distSqr(walkablePoints[destinationCursor]) <= 4L) {
+				caravan.roadCursor = ROAD_EXIT_REACHED;
+				return null;
+			}
 			int direction = Integer.compare(destinationCursor, hereCursor);
 			if (direction == 0) continue;
 			int cursor = hereCursor;
@@ -3534,7 +3804,7 @@ public final class Caravan {
 
 		stores.add(box);
 
-		stores.addAll(Lager.containers(level, ref.data()));
+		stores.addAll(Lager.warehouseSources(level, ref));
 
 		Map<Item, Integer> totals = new HashMap<>();
 

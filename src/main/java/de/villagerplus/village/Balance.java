@@ -29,11 +29,11 @@ public final class Balance {
 		Map<BlockPos, Container> byPosition = new LinkedHashMap<>();
 		for (BlockPos pos : Lager.materialChests(level, ref)) addStorage(level, byPosition, pos);
 		// Kornspeicher, Werkzeugkammer und Bahnhof gehoeren zum Dorfvorrat (Nahrung liegt dort, nicht in der Dorfkiste).
-		for (String type : new String[] {de.villagerplus.build.Blueprints.GRANARY, de.villagerplus.build.Blueprints.TOOLSHED, de.villagerplus.build.Blueprints.STATION}) {
-			BlockPos origin = Specials.get(ref, type);
-			if (origin == null || !de.villagerplus.world.LoadedColumns.ready(level, origin)) continue;
-			for (BlockPos pos : BlockPos.betweenClosed(origin.offset(-9, -2, -9), origin.offset(9, 8, 9))) {
-				if (Lager.publicStorageAt(level, pos)) addStorage(level, byPosition, pos);
+		for (String type : List.of(de.villagerplus.build.Blueprints.GRANARY, de.villagerplus.build.Blueprints.TOOLSHED,
+			de.villagerplus.build.Blueprints.STATION)) {
+			for (Specials.LocatedContainer depot : Specials.locatedContainers(level, ref, type)) {
+				// The milestone lookup already returns only canonical, public container positions.
+				byPosition.putIfAbsent(depot.pos(), depot.container());
 			}
 		}
 		return new ArrayList<>(byPosition.values());

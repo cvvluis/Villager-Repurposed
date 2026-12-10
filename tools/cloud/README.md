@@ -26,8 +26,10 @@ Diese Skripte starten den Mod-Dev-Server (`./gradlew runServer`) ohne Windows-We
 bash tools/cloud/setup-env.sh
 echo "eula=true" > run/eula.txt          # nur nach Lesen und Akzeptieren der EULA
 bash tools/cloud/autotest.sh housesearch
-bash tools/cloud/natural-run.sh vp-natural111-test1 10 2400
+VP_PLAN_STALL_TICKS=2400 bash tools/cloud/natural-run.sh vp-natural111-test1 4 1200
 ```
+
+Mit dem gezeigten Wartebudget speichert der Lauf nach etwa zwei Spielminuten im beobachteten Arbeitsfenster ohne Planfortschritt und legt den letzten read-only Bericht in `<log>.stall` ab. Für gezielte längere Nachweise kann das Budget auf `0` gesetzt werden; Physisch belegte Platzräumung zählt auch bei noch unverändertem Bauzeiger als Fortschritt; erkannte reguläre Pausen verbrauchen das Wartebudget nicht. Fortsetzungen behalten die Tageszeit.
 
 Parallele Läufe (mehrere Git-Worktrees) brauchen unterschiedliche Ports: `VP_SERVER_PORT=25566 VP_RCON_PORT=25576 …`.
 `tools/rcon.py` liest den Port aus `VP_RCON_PORT` (Standard 25575).

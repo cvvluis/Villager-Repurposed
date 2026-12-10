@@ -1,15 +1,20 @@
 package de.villagerplus.village;
 
+import de.villagerplus.mixin.CompoundContainerAccessorMixin;
 import de.villagerplus.job.JobUtil;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Predicate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.Container;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.BarrelBlock;
 import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.state.properties.ChestType;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
 
 /**
@@ -94,12 +99,23 @@ public final class Lager {
 
 	/** Alle Lagerkisten als Behaelter (eine Doppelkiste = ein Behaelter). */
 	public static List<Container> containers(ServerLevel level, VillageData d) {
+		return registeredContainers(level, d, null);
+	}
+
+	/** Physical warehouse sources, excluding either half of the same central destination. */
+	public static List<Container> warehouseSources(ServerLevel level, VillageRef ref) {
+		BlockPos central = canonicalStoragePosition(level, ref.data().chest.orElse(null));
+		return registeredContainers(level, ref.data(), central);
+	}
+
+	private static List<Container> registeredContainers(ServerLevel level, VillageData data, BlockPos excluded) {
 		List<Container> out = new ArrayList<>();
-		for (BlockPos p : chests(level, d)) {
-			Container box = publicContainerAt(level, p);
-			if (box != null) {
-				out.add(box);
-			}
+		Set<BlockPos> seen = new LinkedHashSet<>();
+		for (BlockPos raw : chests(level, data)) {
+			BlockPos canonical = canonicalStoragePosition(level, raw);
+			if (canonical == null || canonical.equals(excluded) || !seen.add(canonical)) continue;
+			Container box = publicStorageContainerAt(level, canonical);
+			if (box != null) out.add(box);
 		}
 		return out;
 	}
@@ -124,12 +140,17 @@ public final class Lager {
 
 	/** Public storage accepted by village carriers; private chests and either privately owned double-chest half fail closed. */
 	public static boolean publicStorageAt(ServerLevel level, BlockPos pos) {
-		if (!de.villagerplus.world.LoadedColumns.ready(level, pos)) return false;
-		var state = level.getBlockState(pos);
+		return publicStorageContainerAt(level, pos) != null;
+	}
+
+	/** Resolve the canonical block and public container once, skipping the second half of a double chest. */
+	public static Container publicStorageContainerAt(ServerLevel level, BlockPos pos) {
+		var state = de.villagerplus.world.LoadedColumns.state(level, pos);
+		if (state == null) return null;
 		boolean chest = state.getBlock() instanceof ChestBlock
 			&& state.getValue(ChestBlock.TYPE) != net.minecraft.world.level.block.state.properties.ChestType.RIGHT;
 		boolean storage = chest || state.getBlock() instanceof net.minecraft.world.level.block.BarrelBlock;
-		return storage && publicContainerAt(level, pos) != null;
+		return storage ? publicContainerAt(level, pos) : null;
 	}
 
 	/** Belegte Plaetze / alle Plaetze in den Lagerkisten (fuer die Dorftafel). */
@@ -153,10 +174,52 @@ public final class Lager {
 		if (result == null) {
 			return null;
 		}
-		for (Container lager : containers(level, ref.data())) {
+		for (Container lager : warehouseSources(level, ref)) {
 			result = new net.minecraft.world.CompoundContainer(result, lager);
 		}
 		return result;
+	}
+
+	/**
+	 * Live public materials for construction. A loaded, registered warehouse remains usable when the
+	 * central chest is absent or invalid; it does not become the village chest or replace the wage chest.
+	 */
+	public static Container constructionStock(ServerLevel level, VillageRef ref) {
+		Set<BlockPos> sources = new LinkedHashSet<>();
+		BlockPos primary = ref.data().chest.orElse(null);
+		var primaryState = de.villagerplus.world.LoadedColumns.state(level, primary);
+		if (primaryState != null && primaryState.getBlock() instanceof ChestBlock) {
+			BlockPos canonical = canonicalStoragePosition(level, primary);
+			if (canonical != null) sources.add(canonical);
+		}
+		for (BlockPos registered : chests(level, ref.data())) {
+			BlockPos canonical = canonicalStoragePosition(level, registered);
+			if (canonical != null) sources.add(canonical);
+		}
+		Container stock = null;
+		for (BlockPos source : sources) {
+			Container box = publicStorageContainerAt(level, source);
+			if (box != null) stock = stock == null ? box : new net.minecraft.world.CompoundContainer(stock, box);
+		}
+		return stock;
+	}
+
+	/** Canonicalize aliases before resolving live containers; malformed pairs fail closed. */
+	public static BlockPos canonicalStoragePosition(ServerLevel level, BlockPos pos) {
+		var state = de.villagerplus.world.LoadedColumns.state(level, pos);
+		if (state == null) return null;
+		if (state.getBlock() instanceof BarrelBlock) return pos.immutable();
+		if (!(state.getBlock() instanceof ChestBlock)) return null;
+		ChestType type = state.getValue(ChestBlock.TYPE);
+		if (type == ChestType.SINGLE) return pos.immutable();
+		var connected = ChestBlock.getConnectedDirection(state);
+		BlockPos neighbor = pos.relative(connected);
+		var other = de.villagerplus.world.LoadedColumns.state(level, neighbor);
+		if (other == null || other.getBlock() != state.getBlock()
+			|| other.getValue(ChestBlock.FACING) != state.getValue(ChestBlock.FACING)
+			|| other.getValue(ChestBlock.TYPE) != (type == ChestType.LEFT ? ChestType.RIGHT : ChestType.LEFT)
+			|| ChestBlock.getConnectedDirection(other) != connected.getOpposite()) return null;
+		return type == ChestType.LEFT ? pos.immutable() : neighbor;
 	}
 
 	/** Anzahl passender Gegenstaende in allen Lagerkisten. */
@@ -173,6 +236,10 @@ public final class Lager {
 	 * wandert. true = es ist jetzt ein Platz frei.
 	 */
 	public static boolean freeSlot(ServerLevel level, VillageData d, Container box, Predicate<ItemStack> needed) {
+		return freeSlot(box, containers(level, d), needed);
+	}
+
+	public static boolean freeSlot(Container box, List<Container> warehouses, Predicate<ItemStack> needed) {
 		if (JobUtil.hasEmptySlot(box)) {
 			return true;
 		}
@@ -187,15 +254,30 @@ public final class Lager {
 			return false;
 		}
 		ItemStack stack = box.getItem(best);
-		for (Container lager : containers(level, d)) {
+		for (Container lager : warehouses) {
+			// Different double-chest wrappers may share an original half. If the
+			// offered copy merges back into the source slot, clearing it loses stock.
+			if (sharesSlots(box, lager)) continue;
 			ItemStack rest = HopperBlockEntity.addItem(null, lager, stack.copy(), null);
 			if (rest.isEmpty()) {
 				box.setItem(best, ItemStack.EMPTY);
 				box.setChanged();
 				return true;
 			}
-			stack.setCount(rest.getCount());
+			if (rest.getCount() < stack.getCount()) {
+				stack.setCount(rest.getCount());
+				box.setChanged();
+			}
 		}
+		return false;
+	}
+
+	static boolean sharesSlots(Container a, Container b) {
+		if (a == b) return true;
+		if (a instanceof CompoundContainerAccessorMixin pair) return sharesSlots(pair.villagerplus$getContainer1(), b)
+			|| sharesSlots(pair.villagerplus$getContainer2(), b);
+		if (b instanceof CompoundContainerAccessorMixin pair) return sharesSlots(a, pair.villagerplus$getContainer1())
+			|| sharesSlots(a, pair.villagerplus$getContainer2());
 		return false;
 	}
 

@@ -18,6 +18,7 @@ import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.item.crafting.AbstractCookingRecipe;
 import net.minecraft.world.item.crafting.RecipeHolder;
 import net.minecraft.world.item.crafting.RecipeType;
@@ -89,6 +90,7 @@ public final class DelightKitchenCraftingChecks {
 				&& currentClaim != null && ItemStack.isSameItemSameComponents(currentClaim, afterClaim.get(2))
 				&& currentClaim.getCount() == afterClaim.get(2).getCount(),
 				"an active oven claim cannot consume the next pantry portion a second time"); checks++;
+			checks += readyOvenBeatsIdle(level, before, ref, cook, memory, pantry, oven, furnace, recipe);
 			CookingPotRecipe potRecipe = firstLoadedFoodPotRecipe(level);
 			check(potRecipe != null, "the runtime recipe manager exposes a real Farmer's Delight cooking-pot recipe"); checks++;
 			if (potRecipe != null) {
@@ -114,6 +116,49 @@ public final class DelightKitchenCraftingChecks {
 			if (cook != null) cook.discard();
 			restore(level, before);
 		}
+	}
+
+	private static int readyOvenBeatsIdle(ServerLevel level, Map<BlockPos, Cell> before,
+			de.villagerplus.village.VillageRef ref, Villager cook, de.villagerplus.VillagerMemory memory, Container pantry,
+			BlockPos oven, AbstractFurnaceBlockEntity finished, LoadedRecipe recipe) {
+		BlockPos idlePos = oven.north(3);
+		BlockPos unmarkedPos = oven.north(4);
+		BlockPos wrongPos = oven.north(5);
+		for (BlockPos pos : List.of(idlePos, unmarkedPos, wrongPos)) {
+			snapshot(level, before, pos);
+			level.setBlock(pos, Blocks.FURNACE.defaultBlockState(), 3);
+		}
+		var idle = (AbstractFurnaceBlockEntity) level.getBlockEntity(idlePos);
+		var unmarked = (AbstractFurnaceBlockEntity) level.getBlockEntity(unmarkedPos);
+		var wrong = (AbstractFurnaceBlockEntity) level.getBlockEntity(wrongPos);
+		idle.setAttached(VillagerPlus.COMMUNAL_FURNACE, 0);
+		idle.setAttached(VillagerPlus.SMITH_FURNACE, ItemStack.EMPTY);
+		unmarked.setAttached(VillagerPlus.SMITH_FURNACE, recipe.output().copy());
+		unmarked.setItem(2, recipe.output().copy());
+		wrong.setAttached(VillagerPlus.COMMUNAL_FURNACE, 0);
+		wrong.setAttached(VillagerPlus.SMITH_FURNACE, recipe.output().copy());
+		wrong.setItem(2, new ItemStack(Items.STONE));
+
+		// Complete the earlier actual paid recipe batch as vanilla would. Do not seed
+		// a fresh raw pantry input to accidentally make the idle oven productive.
+		finished.setItem(0, ItemStack.EMPTY);
+		finished.setItem(2, recipe.output().copy());
+		pantry.clearContent();
+		long now = level.getGameTime() + 2350;
+		Ctx c = new Ctx(level, cook, new JobState(), memory, ref, now);
+		check(DelightKitchenCrafting.cookInOven(c) && finished.getItem(2).isEmpty()
+			&& finished.getAttachedOrElse(VillagerPlus.SMITH_FURNACE, ItemStack.EMPTY).isEmpty()
+			&& JobUtil.count(pantry, item -> ItemStack.isSameItemSameComponents(item, recipe.output())) == recipe.output().getCount(),
+			"the real finished later oven delivers its exact claimed meal even when earlier idle station cannot start another batch");
+		check(idle.getItem(0).isEmpty() && idle.getItem(2).isEmpty() && unmarked.getItem(2).getCount() == recipe.output().getCount()
+			&& wrong.getItem(2).is(Items.STONE) && ItemStack.isSameItemSameComponents(
+				wrong.getAttached(VillagerPlus.SMITH_FURNACE), recipe.output()),
+			"selection leaves the idle, unmarked and mismatched earlier ovens unchanged");
+		DelightKitchenCrafting.cookInOven(new Ctx(level, cook, new JobState(), memory, ref, now + 20));
+		check(JobUtil.count(pantry, item -> ItemStack.isSameItemSameComponents(item, recipe.output())) == recipe.output().getCount()
+			&& finished.getItem(2).isEmpty() && idle.getItem(0).isEmpty(), "retry cannot duplicate the completed meal or charge another ingredient");
+		System.out.println("VP_G07_READY_OVEN delivered=" + recipe.output().getCount() + " loadedInputSources=0 competitorsUntouched=3");
+		return 3;
 	}
 
 	private static void snapshot(ServerLevel level, Map<BlockPos, Cell> before, BlockPos pos) {

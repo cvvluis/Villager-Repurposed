@@ -255,13 +255,18 @@ public final class FarmerSeedGrassChecks {
 				&& state.cooldownUntil > routeAbortAt && level.getBlockState(grass).is(Blocks.SHORT_GRASS),
 				"after a bounded unreachable-route abort, the farmer releases that patch and can choose another without altering it");
 
-			// A ripe generated crop far away is harvested before grass foraging, even while the first field lacks its seeds.
+			// A ripe crop far away takes priority over starter-seed grass, including before the first field.
 			BlockPos farCrop = grass.offset(-30, 0, 0);
-			for (int dx = 1; dx <= 50; dx++) {
-				BlockPos stand = farCrop.offset(dx, 0, 0);
-				set(level, before, stand.below(), Blocks.STONE.defaultBlockState());
-				if (!stand.equals(grass)) set(level, before, stand, Blocks.AIR.defaultBlockState());
+			// The production route finder needs dry stand candidates and clearance around both ends.
+			// Keep native terrain outside this fixture from deciding the crop-priority assertion.
+			for (int dx = -1; dx <= 51; dx++) for (int dz = -1; dz <= 1; dz++) {
+				BlockPos stand = farCrop.offset(dx, 0, dz);
+				if (!stand.equals(grass)) {
+					set(level, before, stand.below(), Blocks.STONE.defaultBlockState());
+					set(level, before, stand, Blocks.AIR.defaultBlockState());
+				}
 				set(level, before, stand.above(), Blocks.AIR.defaultBlockState());
+				set(level, before, stand.above(2), Blocks.AIR.defaultBlockState());
 			}
 			worker.setOnGround(true);
 			set(level, before, farCrop.below(), Blocks.FARMLAND.defaultBlockState().setValue(net.minecraft.world.level.block.FarmlandBlock.MOISTURE, 7));

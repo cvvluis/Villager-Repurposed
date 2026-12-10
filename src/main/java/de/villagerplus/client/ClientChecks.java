@@ -138,11 +138,13 @@ final class ClientChecks {
 		List<String> originalQuota = BoardScreen.quota;
 		int tab = field("tab").getInt(screen), mapCell = field("mapCell").getInt(screen);
 		int panX = field("mapPanX").getInt(screen), panY = field("mapPanY").getInt(screen);
-		int pickedBuilding = field("pickedBuilding").getInt(screen), pickedMapMarker = field("pickedMapMarker").getInt(screen);
+		Object pickedBuilding = field("pickedBuilding").get(screen);
+		int pickedMapMarker = field("pickedMapMarker").getInt(screen);
 		int pickedMapMarkerCode = field("pickedMapMarkerCode").getInt(screen), neighbor = field("neighbor").getInt(screen);
 		long pickedNeighborBell = field("pickedNeighborMapBell").getLong(screen);
 		String pickedNeighborDimension = (String)field("pickedNeighborMapDimension").get(screen);
 		String neighborNotice = (String)field("neighborNotice").get(screen);
+		boolean neighborResultNotice = field("neighborResultNotice").getBoolean(screen);
 		boolean movePending = field("movePending").getBoolean(screen), zoneTool = field("zoneTool").getBoolean(screen);
 		boolean drawingZone = field("drawingZone").getBoolean(screen);
 		int zoneKind = field("zoneKind").getInt(screen), drawingZoneKind = field("drawingZoneKind").getInt(screen);
@@ -170,7 +172,7 @@ final class ClientChecks {
 				"@b|school|Überlappende Schule|" + bellX + "|64|" + bellZ + "|0");
 			field("tab").setInt(screen, 0); field("mapCell").setInt(screen, 3);
 			field("mapPanX").setInt(screen, 0); field("mapPanY").setInt(screen, 0);
-			field("pickedBuilding").setInt(screen, -1); field("pickedMapMarker").setInt(screen, -1);
+			field("pickedBuilding").set(screen, null); field("pickedMapMarker").setInt(screen, -1);
 			field("pickedMapMarkerCode").setInt(screen, 0); field("pickedNeighborMapDimension").set(screen, null);
 			field("pickedNeighborMapBell").setLong(screen, 0); field("movePending").setBoolean(screen, false);
 			field("zoneTool").setBoolean(screen, false); field("drawingZone").setBoolean(screen, false);
@@ -178,7 +180,7 @@ final class ClientChecks {
 			var visibility = BoardScreen.class.getDeclaredMethod("networkVisibility"); visibility.setAccessible(true); visibility.invoke(screen);
 			BoardScreen.quota = List.of("@o|" + originX + "|" + originZ);
 			check(clickMapWorld(screen, bellX, bellZ, originX, originZ)
-				&& field("pickedBuilding").getInt(screen) == -1
+				&& screen.pickedBuildingIndex() == -1
 				&& dimension.equals(field("pickedNeighborMapDimension").get(screen))
 				&& field("neighbor").getInt(screen) == 0,
 				"a plain click on a valid discovered pin selects its exact linked relationship directly");
@@ -188,11 +190,11 @@ final class ClientChecks {
 				"@b|school|Überlappende Schule|" + bellX + "|64|" + bellZ + "|0");
 
 			check(clickMapWorld(screen, bellX, bellZ, originX, originZ)
-				&& field("pickedBuilding").getInt(screen) == 0
+				&& screen.pickedBuildingIndex() == 0
 				&& ((Button)field("demolishButton").get(screen)).active && ((Button)field("moveButton").get(screen)).active,
 				"a first click on an overlapping neighbor pin keeps the existing building selection and actions");
 		check(clickMapWorld(screen, bellX, bellZ, originX, originZ)
-			&& field("pickedBuilding").getInt(screen) == -1
+			&& screen.pickedBuildingIndex() == -1
 			&& dimension.equals(field("pickedNeighborMapDimension").get(screen))
 			&& field("pickedNeighborMapBell").getLong(screen) == bell.asLong()
 			&& field("neighbor").getInt(screen) == 0
@@ -209,7 +211,7 @@ final class ClientChecks {
 			&& dimension.equals(field("pickedNeighborMapDimension").get(screen)),
 			"a click beyond the map viewport cannot change the selected neighbor pin");
 		check(clickMapWorld(screen, bellX, bellZ, originX, originZ)
-			&& field("pickedBuilding").getInt(screen) == 0
+			&& screen.pickedBuildingIndex() == 0
 			&& ((Button)field("demolishButton").get(screen)).active && ((Button)field("moveButton").get(screen)).active,
 			"building selection and its actions remain available after selecting an overlapping neighbor pin");
 
@@ -226,7 +228,7 @@ final class ClientChecks {
 		dataField.set(screen, fixture);
 		BoardScreen.quota = List.of("@o|" + originX + "|" + originZ);
 		field("pickedNeighborMapDimension").set(screen, null); field("pickedNeighborMapBell").setLong(screen, 0);
-		field("pickedBuilding").setInt(screen, -1); field("zoneTool").setBoolean(screen, true);
+		field("pickedBuilding").set(screen, null); field("zoneTool").setBoolean(screen, true);
 		field("zoneKind").setInt(screen, 0); field("drawingZone").setBoolean(screen, false);
 		check(clickMapWorld(screen, bellX, bellZ, originX, originZ) && !field("drawingZone").getBoolean(screen)
 			&& field("zoneTool").getBoolean(screen) && dimension.equals(field("pickedNeighborMapDimension").get(screen))
@@ -237,11 +239,12 @@ final class ClientChecks {
 			BoardScreen.quota = originalQuota;
 			field("tab").setInt(screen, tab); field("mapCell").setInt(screen, mapCell);
 			field("mapPanX").setInt(screen, panX); field("mapPanY").setInt(screen, panY);
-			field("pickedBuilding").setInt(screen, pickedBuilding); field("pickedMapMarker").setInt(screen, pickedMapMarker);
+			field("pickedBuilding").set(screen, pickedBuilding); field("pickedMapMarker").setInt(screen, pickedMapMarker);
 			field("pickedMapMarkerCode").setInt(screen, pickedMapMarkerCode);
 			field("pickedNeighborMapBell").setLong(screen, pickedNeighborBell);
 			field("pickedNeighborMapDimension").set(screen, pickedNeighborDimension);
 			field("neighbor").setInt(screen, neighbor); field("neighborNotice").set(screen, neighborNotice);
+			field("neighborResultNotice").setBoolean(screen, neighborResultNotice);
 			field("movePending").setBoolean(screen, movePending); field("zoneTool").setBoolean(screen, zoneTool);
 			field("drawingZone").setBoolean(screen, drawingZone); field("zoneKind").setInt(screen, zoneKind);
 			field("drawingZoneKind").setInt(screen, drawingZoneKind);
@@ -514,6 +517,13 @@ final class ClientChecks {
 			&& BoardScreen.neighborActionFailure("greet", pendingActions).contains("bereits vorgemerkt")
 			&& BoardScreen.neighborActionFailure("route", pendingActions) == null,
 			"persistent route/greeting requests remain visible after refresh and do not enqueue duplicate greetings");
+		String[] cooldown = java.util.Arrays.copyOf(linked, 17);
+		cooldown[13] = ""; cooldown[14] = ""; cooldown[15] = "an"; cooldown[16] = "Tausch 1:00, Gruß 0:01";
+		check(BoardScreen.relationshipAvailabilityNotice(cooldown).contains("Abklingzeit: Tausch 1:00, Gruß 0:01")
+			&& BoardScreen.neighborActionFailure("swap", cooldown) == null
+			&& !BoardScreen.relationshipAvailabilityNotice(linked).contains("Aktionen bereit")
+			&& BoardScreen.neighborActionFailure("greet", pendingActions).contains("Abklingzeit"),
+			"board shows the fresh optional timers without disabling valid action requests or claiming all actions are ready");
 		check(de.villagerplus.net.Networking.networkActionAdmissionFailure(false, true, true, true, true) == null
 			&& de.villagerplus.net.Networking.networkActionAdmissionFailure(true, true, true, true, true) != null
 			&& de.villagerplus.net.Networking.networkActionAdmissionFailure(false, false, false, false, false).contains("nicht geladen")
@@ -538,6 +548,7 @@ final class ClientChecks {
 		int pendingTicks = field("pendingNetworkActionTicks").getInt(screen);
 		String pendingAction = (String)field("pendingNetworkAction").get(screen);
 		String notice = (String)field("neighborNotice").get(screen);
+		boolean resultNotice = field("neighborResultNotice").getBoolean(screen);
 		try {
 			net.minecraft.core.BlockPos activeBoard = ((BoardData)field("data").get(screen)).board();
 			field("pendingNetworkActionRequestId").setInt(screen, 42);
@@ -557,6 +568,7 @@ final class ClientChecks {
 			field("pendingNetworkActionTicks").setInt(screen, pendingTicks);
 			field("pendingNetworkAction").set(screen, pendingAction);
 			field("neighborNotice").set(screen, notice);
+			field("neighborResultNotice").setBoolean(screen, resultNotice);
 			var visibility = BoardScreen.class.getDeclaredMethod("networkVisibility"); visibility.setAccessible(true); visibility.invoke(screen);
 		}
 	}
@@ -571,6 +583,7 @@ final class ClientChecks {
 		int originalPendingTicks = field("pendingNetworkActionTicks").getInt(screen);
 		String originalPendingAction = (String)field("pendingNetworkAction").get(screen);
 		String originalNotice = (String)field("neighborNotice").get(screen);
+		boolean originalResultNotice = field("neighborResultNotice").getBoolean(screen);
 		float originalScale = field("uiScale").getFloat(screen);
 		var senderField = field("networkActionSender");
 		Object originalSender = senderField.get(screen);
@@ -661,6 +674,7 @@ final class ClientChecks {
 			field("pendingNetworkActionTicks").setInt(screen, originalPendingTicks);
 			field("pendingNetworkAction").set(screen, originalPendingAction);
 			field("neighborNotice").set(screen, originalNotice);
+			field("neighborResultNotice").setBoolean(screen, originalResultNotice);
 			field("uiScale").setFloat(screen, originalScale);
 			senderField.set(screen, originalSender);
 			var visibility = BoardScreen.class.getDeclaredMethod("networkVisibility"); visibility.setAccessible(true); visibility.invoke(screen);
@@ -677,6 +691,7 @@ final class ClientChecks {
 		int originalPendingTicks = field("pendingNetworkActionTicks").getInt(screen);
 		String originalPendingAction = (String)field("pendingNetworkAction").get(screen);
 		String originalNotice = (String)field("neighborNotice").get(screen);
+		boolean originalResultNotice = field("neighborResultNotice").getBoolean(screen);
 		float originalScale = field("uiScale").getFloat(screen);
 		var senderField = field("networkActionSender");
 		Object originalSender = senderField.get(screen);
@@ -771,6 +786,36 @@ final class ClientChecks {
 					approvalPayload.requestId(), true, approvalReply))
 				&& field("neighborNotice").get(screen).equals("✓ " + approvalReply),
 				"the project approval button targets the selected bell and displays the server's persisted-vote confirmation");
+
+			// NetworkActionResult arrives first, followed by BoardData with both the vote and an older queued greet.
+			BoardData beforeApprovalRefresh = (BoardData)field("data").get(screen);
+			String[] updatedVote = java.util.Arrays.copyOf(linked, 15);
+			updatedVote[8] = "dein Ja / Nachbar Nein";
+			updatedVote[13] = "";
+			updatedVote[14] = "greet";
+			BoardData afterApprovalRefresh = new BoardData(board, originalData.village(), originalData.size(), originalData.cellSize(),
+				originalData.cells(), originalData.marks(), originalData.bars(), originalData.residents(), originalData.details(),
+				originalData.expeditions(), List.of(String.join("|", updatedVote)), originalData.partners(), originalData.journal());
+			screen.update(afterApprovalRefresh);
+			check(field("neighbor").getInt(screen) == 0 && field("neighborNotice").get(screen).equals("✓ " + approvalReply)
+				&& approval.getMessage().equals(Component.translatable("gui.villagerplus.board_approve_withdraw")),
+				"queued greet does not overwrite approval feedback, but the refreshed vote enables withdrawal");
+			screen.update(afterApprovalRefresh);
+			check(field("neighborNotice").get(screen).equals("✓ " + approvalReply),
+				"routine refreshes still preserve the approval receipt");
+			float selectedScale = field("uiScale").getFloat(screen);
+			check(screen.mouseClicked(new MouseButtonEvent((field("left").getInt(screen) + 24) * selectedScale,
+				(field("top").getInt(screen) + 120) * selectedScale, new MouseButtonInfo(0, 0)), false)
+				&& field("neighborNotice").get(screen).toString().contains("Gruß vorgemerkt"),
+				"explicitly selecting the neighbor again shows queued actions instead of the old receipt");
+			screen.update(new BoardData(board, originalData.village(), originalData.size(), originalData.cellSize(),
+				originalData.cells(), originalData.marks(), originalData.bars(), originalData.residents(), originalData.details(),
+				originalData.expeditions(), List.of(), originalData.partners(), originalData.journal()));
+			check(field("neighbor").getInt(screen) == -1 && field("neighborNotice").get(screen) == null && !approval.active,
+				"removing the selected neighbor clears its notice and restores the choose-neighbor prompt");
+			screen.update(beforeApprovalRefresh);
+			check(field("neighbor").getInt(screen) == -1 && field("neighborNotice").get(screen) == null,
+				"a returning neighbor does not revive its removed selection or notice");
 
 			field("neighbor").setInt(screen, -1);
 			visibility.invoke(screen);
@@ -908,6 +953,7 @@ final class ClientChecks {
 			field("pendingNetworkActionTicks").setInt(screen, originalPendingTicks);
 			field("pendingNetworkAction").set(screen, originalPendingAction);
 			field("neighborNotice").set(screen, originalNotice);
+			field("neighborResultNotice").setBoolean(screen, originalResultNotice);
 			field("uiScale").setFloat(screen, originalScale);
 			senderField.set(screen, originalSender);
 			var visibility = BoardScreen.class.getDeclaredMethod("networkVisibility");
@@ -1521,7 +1567,7 @@ final class ClientChecks {
 		List<String> originalQuota = BoardScreen.quota;
 		int tab = field("tab").getInt(screen), mapCell = field("mapCell").getInt(screen);
 		int panX = field("mapPanX").getInt(screen), panY = field("mapPanY").getInt(screen);
-		int pickedBuilding = field("pickedBuilding").getInt(screen);
+		Object pickedBuilding = field("pickedBuilding").get(screen);
 		int pickedMapMarker = field("pickedMapMarker").getInt(screen);
 		int pickedMapMarkerCode = field("pickedMapMarkerCode").getInt(screen);
 		boolean movePending = field("movePending").getBoolean(screen);
@@ -1541,7 +1587,7 @@ final class ClientChecks {
 			BoardScreen.quota = List.of("@o|1200|2400");
 			field("tab").setInt(screen, 0); field("mapCell").setInt(screen, 3);
 			field("mapPanX").setInt(screen, 0); field("mapPanY").setInt(screen, 0);
-			field("pickedBuilding").setInt(screen, -1); field("pickedMapMarker").setInt(screen, -1);
+			field("pickedBuilding").set(screen, null); field("pickedMapMarker").setInt(screen, -1);
 			field("pickedMapMarkerCode").setInt(screen, 0); field("movePending").setBoolean(screen, false);
 			field("zoneTool").setBoolean(screen, false); field("drawingZone").setBoolean(screen, false);
 			var visibility = BoardScreen.class.getDeclaredMethod("networkVisibility"); visibility.setAccessible(true); visibility.invoke(screen);
@@ -1580,12 +1626,12 @@ final class ClientChecks {
 				int col = locations[i][0], row = locations[i][1];
 				int buildingIndex = i;
 				check(clickMapCell(screen, col, row)
-					&& field("pickedBuilding").getInt(screen) == buildingIndex && screen.selectedMapMarkerName() == null,
+					&& screen.pickedBuildingIndex() == buildingIndex && screen.selectedMapMarkerName() == null,
 					"first click keeps the " + names[i] + " building selected");
 				check(((Button)field("demolishButton").get(screen)).active && ((Button)field("moveButton").get(screen)).active,
 					"building-first selection retains demolition and relocation actions for " + names[i]);
 				check(clickMapCell(screen, col, row, true)
-					&& field("pickedBuilding").getInt(screen) == -1 && names[i].equals(screen.selectedMapMarkerName()),
+					&& screen.pickedBuildingIndex() == -1 && names[i].equals(screen.selectedMapMarkerName()),
 					"repeat click selects the overlapping " + names[i] + " marker instead of resetting zoom");
 				String expectedLocation = "Kartenfeld etwa X " + (1200 + col * cellSize + cellSize / 2)
 					+ " · Z " + (2400 + row * cellSize + cellSize / 2);
@@ -1594,7 +1640,7 @@ final class ClientChecks {
 				check(!((Button)field("demolishButton").get(screen)).active && !((Button)field("moveButton").get(screen)).active,
 					"location selection does not expose building demolition or relocation actions");
 				check(clickMapCell(screen, col, row)
-					&& field("pickedBuilding").getInt(screen) == buildingIndex && screen.selectedMapMarkerName() == null
+					&& screen.pickedBuildingIndex() == buildingIndex && screen.selectedMapMarkerName() == null
 					&& ((Button)field("demolishButton").get(screen)).active && ((Button)field("moveButton").get(screen)).active,
 					"another click switches back to the " + names[i] + " building actions");
 			}
@@ -1603,31 +1649,95 @@ final class ClientChecks {
 			int buildingX = 1200 + buildingCol * cellSize + cellSize / 2;
 			int buildingZ = 2400 + buildingRow * cellSize + cellSize / 2;
 			BoardScreen.quota = List.of("@o|1200|2400", "@b|school|Dorfschule|" + buildingX + "|64|" + buildingZ + "|0");
-			field("pickedBuilding").setInt(screen, -1); field("pickedMapMarker").setInt(screen, -1); field("pickedMapMarkerCode").setInt(screen, 0);
+			field("pickedBuilding").set(screen, null); field("pickedMapMarker").setInt(screen, -1); field("pickedMapMarkerCode").setInt(screen, 0);
 			field("mapCell").setInt(screen, 6);
 			check(clickMapCell(screen, buildingCol, buildingRow, true) && field("mapCell").getInt(screen) == 3
-				&& field("pickedBuilding").getInt(screen) == -1,
+				&& screen.pickedBuildingIndex() == -1,
 				"double click on an unmarked building area still resets map zoom without changing selection");
-			check(clickMapCell(screen, buildingCol, buildingRow) && field("pickedBuilding").getInt(screen) == 0
+			check(clickMapCell(screen, buildingCol, buildingRow) && screen.pickedBuildingIndex() == 0
 				&& ((Button)field("demolishButton").get(screen)).active && ((Button)field("moveButton").get(screen)).active,
 				"an unmarked building remains selectable after the zoom-reset gesture");
 			field("zoneTool").setBoolean(screen, true);
 			check(clickMapCell(screen, buildingCol, buildingRow) && !field("drawingZone").getBoolean(screen)
-				&& field("zoneTool").getBoolean(screen) && field("pickedBuilding").getInt(screen) == 0
+				&& field("zoneTool").getBoolean(screen) && screen.pickedBuildingIndex() == 0
 				&& ((Button)field("demolishButton").get(screen)).active && ((Button)field("moveButton").get(screen)).active,
 				"an armed zone tool yields a building click to its existing selection and actions");
+
+			// Arm the second of three actual map rows, then replace the map payload without changing board data.
+			field("zoneTool").setBoolean(screen, false);
+			int ax=buildingX-4*cellSize, bx=buildingX, cx=buildingX+4*cellSize;
+			String mapOrigin="@o|1200|2400";
+			String rowA="@b|school|A|"+ax+"|64|"+buildingZ+"|0";
+			String rowB="@b|school|B|"+bx+"|64|"+buildingZ+"|0";
+			String rowC="@b|school|C|"+cx+"|64|"+buildingZ+"|0";
+			String replacedB="@b|granary|Replacement|"+bx+"|64|"+buildingZ+"|0";
+			var senderField=field("buildingActionSender");
+			Object oldSender=senderField.get(screen);
+			List<de.villagerplus.net.BuildingAction> sent=new java.util.ArrayList<>();
+			try {
+				senderField.set(screen,(java.util.function.Consumer<de.villagerplus.net.BuildingAction>)sent::add);
+				screen.acceptQuotaRows(List.of(mapOrigin,rowA,rowB,rowC));
+				check(clickMapCell(screen,buildingCol,buildingRow) && screen.pickedBuildingIndex()==1,
+					"select the middle building through its actual map cell");
+				check(clickBoardButton(screen,(Button)field("moveButton").get(screen)) && field("movePending").getBoolean(screen),
+					"Move button arms the selected middle building");
+				screen.update((BoardData)dataField.get(screen));
+				check(screen.pickedBuildingIndex()==1 && field("movePending").getBoolean(screen),
+					"BoardData arriving before its map rows does not cancel the original move");
+				screen.acceptQuotaRows(List.of(mapOrigin,rowB,rowC));
+				check(screen.pickedBuildingIndex()==0 && field("movePending").getBoolean(screen),
+					"removal of the preceding map row preserves the armed identity");
+				check(clickMapCell(screen,buildingCol,buildingRow+3) && sent.size()==1
+					&& sent.getFirst().action().equals(de.villagerplus.net.BuildingAction.MOVE)
+					&& sent.getFirst().target().equals(new net.minecraft.core.BlockPos(bx,64,buildingZ))
+					&& !field("movePending").getBoolean(screen),
+					"destination click sends B exactly once and exits move mode");
+
+				check(clickBoardButton(screen,(Button)field("moveButton").get(screen)) && field("movePending").getBoolean(screen),
+					"Move can be armed again after a normal action");
+				screen.update((BoardData)dataField.get(screen));
+				screen.acceptQuotaRows(List.of(mapOrigin,rowC));
+				check(screen.pickedBuildingIndex()==-1 && !field("movePending").getBoolean(screen)
+					&& !((Button)field("demolishButton").get(screen)).active && !((Button)field("moveButton").get(screen)).active,
+					"removal clears both actions before any subsequent click");
+				screen.acceptQuotaRows(List.of(mapOrigin,rowB,rowC));
+				check(screen.pickedBuildingIndex()==-1 && !field("movePending").getBoolean(screen)
+					&& clickMapCell(screen,buildingCol,buildingRow+3) && sent.size()==1,
+					"a returning row does not silently reselect or send another move");
+				check(clickMapCell(screen,buildingCol,buildingRow) && screen.pickedBuildingIndex()==0
+					&& clickBoardButton(screen,(Button)field("moveButton").get(screen)) && field("movePending").getBoolean(screen),
+					"B is armed only by a fresh map selection");
+				screen.acceptQuotaRows(List.of(mapOrigin,replacedB,rowC));
+				check(screen.pickedBuildingIndex()==-1 && !field("movePending").getBoolean(screen),
+					"a different building type at the same origin cannot inherit B's selection");
+				screen.acceptQuotaRows(List.of(mapOrigin,rowB,rowC));
+				check(clickMapCell(screen,buildingCol,buildingRow) && screen.pickedBuildingIndex()==0,
+					"B can be selected again explicitly");
+				screen.acceptQuotaRows(List.of(mapOrigin,rowB,replacedB,rowC));
+				check(screen.pickedBuildingIndex()==-1 && !((Button)field("moveButton").get(screen)).active && sent.size()==1,
+					"ambiguous origins cannot target either record");
+			} finally {
+				senderField.set(screen,oldSender);
+			}
+
 		} finally {
 			dataField.set(screen, originalData);
 			BoardScreen.quota = originalQuota;
 			field("tab").setInt(screen, tab); field("mapCell").setInt(screen, mapCell);
 			field("mapPanX").setInt(screen, panX); field("mapPanY").setInt(screen, panY);
-			field("pickedBuilding").setInt(screen, pickedBuilding);
+			field("pickedBuilding").set(screen, pickedBuilding);
 			field("pickedMapMarker").setInt(screen, pickedMapMarker);
 			field("pickedMapMarkerCode").setInt(screen, pickedMapMarkerCode);
 			field("movePending").setBoolean(screen, movePending);
 			field("zoneTool").setBoolean(screen, zoneTool); field("drawingZone").setBoolean(screen, drawingZone);
 			var visibility = BoardScreen.class.getDeclaredMethod("networkVisibility"); visibility.setAccessible(true); visibility.invoke(screen);
 		}
+	}
+
+	private static boolean clickBoardButton(BoardScreen screen,Button button) throws ReflectiveOperationException {
+		float scale=field("uiScale").getFloat(screen);
+		return screen.mouseClicked(new MouseButtonEvent((button.getX()+button.getWidth()/2.0)*scale,
+			(button.getY()+button.getHeight()/2.0)*scale,new MouseButtonInfo(0,0)),false);
 	}
 
 	private static boolean clickMapCell(BoardScreen screen, int col, int row) throws ReflectiveOperationException {

@@ -4,9 +4,11 @@ import de.villagerplus.VillagerPlus;
 import de.villagerplus.VillagerMemory;
 import de.villagerplus.job.Ctx;
 import de.villagerplus.job.JobState;
+import de.villagerplus.net.SetZone;
 import de.villagerplus.village.VillageData;
 import de.villagerplus.village.VillageRef;
 import de.villagerplus.village.VillageStats;
+import de.villagerplus.village.ZonePolicy;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -154,6 +156,8 @@ public final class ConstructionSiteChecks {
 				&& itemCount(prepStock, Items.CRAFTING_TABLE) == 1,
 				"top-down scaffold cleanup returns every temporary material exactly once"); passed++;
 
+			passed += checkProtectedSetup(level, ref, builderContext, ends, palette, oldBlocks);
+
 			BlockPos blockedOrigin = origin.offset(20, 0, 20);
 		for (BlockPos pos : prepTargets(blockedOrigin)) setFixture(level, pos, Blocks.AIR.defaultBlockState(), oldBlocks);
 		for (BlockPos pos : prepSupports(blockedOrigin)) setFixture(level, pos, Blocks.STONE.defaultBlockState(), oldBlocks);
@@ -235,7 +239,9 @@ public final class ConstructionSiteChecks {
 				"a waived site with a safe position waits for its paid table"); passed++;
 			benchStock.setItem(0, new ItemStack(Items.CRAFTING_TABLE));
 			ConstructionSite paid = ConstructionSite.prepare(level, unpaid, blockedFootprint, blockedOrigin, Direction.EAST, benchStock);
-			check(paid.prepared() && paid.scaffoldingWaived() && paid.temporary().equals(List.of(new ConstructionSite.TemporaryBlock(movedBench, true)))
+			check(paid.prepared() && paid.scaffoldingWaived() && paid.temporary().size() == 1
+				&& paid.temporary().getFirst().pos().equals(movedBench) && paid.temporary().getFirst().workbench()
+				&& paid.temporary().getFirst().ownershipToken().filter(token -> token.equals(TemporarySiteOwnership.token(level, movedBench))).isPresent()
 				&& itemCount(benchStock, Items.CRAFTING_TABLE) == 0 && level.getBlockState(movedBench).is(Blocks.CRAFTING_TABLE)
 				&& level.getBlockState(preferredBench).is(Blocks.DIAMOND_BLOCK) && level.getBlockState(benchStand).isAir(),
 				"the waived site pays one supported table beside a clear stand and preserves the obstruction"); passed++;
@@ -321,6 +327,46 @@ public final class ConstructionSiteChecks {
 			else ref.bellEntity().setAttached(VillagerPlus.CONSTRUCTION, oldSite);
 			if (oldPolicies == null) ref.bellEntity().removeAttached(VillagerPlus.STOCK_POLICIES);
 			else ref.bellEntity().setAttached(VillagerPlus.STOCK_POLICIES, oldPolicies);
+			ref.dirty();
+		}
+	}
+
+	private static int checkProtectedSetup(ServerLevel level, VillageRef ref, Ctx worker, List<Integer> ends, Palette palette,
+			Map<BlockPos, BlockState> oldBlocks) {
+		BlockPos origin = ref.bell().offset(24, 20, 24);
+		for (BlockPos target : prepTargets(origin)) setFixture(level, target, Blocks.AIR.defaultBlockState(), oldBlocks);
+		for (BlockPos support : prepSupports(origin)) setFixture(level, support, Blocks.STONE.defaultBlockState(), oldBlocks);
+		BlockPos corner = origin.offset(-1, 0, -1), preferred = origin.east(2), alternate = origin.east(3);
+		List<Step> footprint = List.of(Step.block(origin.above(), Blocks.OAK_PLANKS));
+		ConstructionSite pending = new ConstructionSite(origin, List.of(), ends, false, palette.ids());
+		SimpleContainer stock = new SimpleContainer(new ItemStack(Items.SCAFFOLDING, 8), new ItemStack(Items.CRAFTING_TABLE));
+		var oldZones = ref.bellEntity().getAttached(VillagerPlus.ZONES);
+		ConstructionSite staged = null;
+		try {
+			for (BlockPos pos : List.of(corner, preferred)) {
+				SetZone add = new SetZone(ref.bell(), pos.getX(), pos.getZ(), pos.getX(), pos.getZ(), "protected", false);
+				check(ZonePolicy.actionFailure(ref, add) == null && ZonePolicy.apply(ref, add),
+					"the server accepts late worksite protection outside the paid plan footprint");
+			}
+			var missing = ConstructionSite.missingSetupMaterials(level, pending, footprint, origin, Direction.EAST, new SimpleContainer(1), ref);
+			check(missing.equals(Map.of(Items.SCAFFOLDING, 6, Items.CRAFTING_TABLE, 1)),
+				"worksite demand never requests scaffold items for the protected column");
+			staged = ConstructionSite.prepare(level, pending, footprint, origin, Direction.EAST, stock, worker);
+			check(staged.prepared() && staged.scaffoldCount() == 6 && staged.temporary().stream()
+				.anyMatch(temp -> temp.workbench() && temp.pos().equals(alternate))
+				&& level.getBlockState(corner).isAir() && level.getBlockState(corner.above()).isAir()
+				&& level.getBlockState(preferred).isAir() && level.getBlockState(alternate).is(Blocks.CRAFTING_TABLE)
+				&& itemCount(stock, Items.SCAFFOLDING) == 2 && itemCount(stock, Items.CRAFTING_TABLE) == 0,
+				"late protection skips both scaffold heights and moves the table, paying only for legal installations");
+			staged = ConstructionSite.cleanup(level, staged, stock);
+			check(staged.temporary().isEmpty() && itemCount(stock, Items.SCAFFOLDING) == 8
+				&& itemCount(stock, Items.CRAFTING_TABLE) == 1 && level.getBlockState(alternate).isAir(),
+				"cleanup refunds exactly the temporary equipment actually placed");
+			return 5;
+		} finally {
+			if (staged != null && !staged.temporary().isEmpty()) ConstructionSite.cleanup(level, staged, stock);
+			if (oldZones == null) ref.bellEntity().removeAttached(VillagerPlus.ZONES);
+			else ref.bellEntity().setAttached(VillagerPlus.ZONES, oldZones);
 			ref.dirty();
 		}
 	}

@@ -47,6 +47,63 @@ public final class Checks090 {
  private static void redeem(ServerLevel l,ServerPlayer p,BlockPos board,ItemStack card)throws Exception{call(Network.class,"redeem",new Class[]{ServerLevel.class,ServerPlayer.class,BlockPos.class,ItemStack.class},l,p,board,card);}
  private static int total(Container c,Item item){return JobUtil.count(c,s->s.is(item));}
 
+ /** An opened shop may hand on its old stock, but cannot claim a chest someone put in its place. */
+ private static int marketSuccessionChecks(ServerLevel level,VillageRef ref) throws Exception {
+  BlockPos origin=ref.bell().above(20);
+  UUID deceasedOwner=UUID.fromString("dfcb837e-23f9-4225-ac93-cef42c6a9bc3");
+  UUID foreignOwner=UUID.fromString("561643de-549e-4ab5-a42b-9cdf9982d8ec");
+  long now=level.getGameTime();
+  var deceased=new MarketData.Shop(deceasedOwner,origin,Direction.NORTH.get2DDataValue(),0,1,
+   Math.max(1L,now),now,List.of(),true,0);
+  BlockPos stock=(BlockPos)call(Market.class,"stockPos",new Class[]{MarketData.Shop.class},deceased);
+  level.getChunkAt(stock);
+  var priorState=level.getBlockState(stock);
+  if(level.getBlockEntity(stock)!=null) throw new IllegalStateException("Market succession fixture overlaps a block entity");
+  var priorMarket=Market.of(ref);
+  Villager heir=EntityTypes.VILLAGER.spawn(level,ref.bell().offset(1,1,1),EntitySpawnReason.COMMAND);
+  if(heir==null) throw new IllegalStateException("Could not spawn market heir fixture");
+  heir.addTag("vp090_fixture");heir.setNoAi(true);heir.setInvulnerable(true);
+  heir.setVillagerData(heir.getVillagerData().withProfession(level.registryAccess(),
+   net.minecraft.world.entity.npc.villager.VillagerProfession.NONE));
+  heir.getBrain().setMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.MEETING_POINT,GlobalPos.of(level.dimension(),ref.bell()));
+  try {
+   // Single chest, with known contents and no drops when the fixture is restored.
+   level.setBlock(stock,Blocks.CHEST.defaultBlockState(),2);
+   var chest=(ChestBlockEntity)java.util.Objects.requireNonNull(level.getBlockEntity(stock));
+   ItemStack bread=new ItemStack(Items.BREAD,4), named=new ItemStack(Items.EMERALD,2);
+   named.set(DataComponents.CUSTOM_NAME,Component.literal("private replacement stock"));
+   chest.setItem(0,bread.copy());chest.setItem(17,named.copy());
+   var contents=java.util.stream.IntStream.range(0,chest.getContainerSize()).mapToObj(i->chest.getItem(i).copy()).toList();
+   java.util.function.BooleanSupplier preservesContents=()->java.util.stream.IntStream.range(0,chest.getContainerSize())
+    .allMatch(i->ItemStack.matches(chest.getItem(i),contents.get(i)));
+   Market.save(ref,new MarketData(priorMarket.plaza(),List.of(deceased),0,priorMarket.sales()));
+   long successionTick=now;
+   for(UUID replacementOwner:new UUID[]{null,foreignOwner}) {
+    if(replacementOwner==null)chest.removeAttached(VillagerPlus.OWNER);
+    else chest.setAttached(VillagerPlus.OWNER,replacementOwner);
+    Market.plan(level,ref,successionTick);
+    var deferred=Market.of(ref);
+    check(deferred.shops().equals(List.of(deceased)) && deferred.nextPlan()>successionTick
+     && Objects.equals(chest.getAttached(VillagerPlus.OWNER),replacementOwner) && preservesContents.getAsBoolean(),
+     "succession defers an unmarked or foreign stock replacement without changing contents or ownership");
+    successionTick=deferred.nextPlan();
+   }
+   chest.setAttached(VillagerPlus.OWNER,deceasedOwner);
+   Market.plan(level,ref,successionTick);
+   var inherited=Market.of(ref).shops().getFirst();
+   check(!inherited.deceased() && !inherited.owner().equals(deceasedOwner)
+    && inherited.owner().equals(chest.getAttached(VillagerPlus.OWNER)) && preservesContents.getAsBoolean(),
+    "succession changes the owner of the verified single stock chest and preserves all its items");
+   return 3;
+  } finally {
+   var chest=level.getBlockEntity(stock);
+   if(chest instanceof ChestBlockEntity container)container.clearContent();
+   level.setBlock(stock,priorState,2);
+   Market.save(ref,priorMarket);
+   heir.discard();
+  }
+ }
+
  private static void villagerInfoChecks(ServerLevel level,ServerPlayer player,VillageRef ref) {
   BlockPos chestPos=ref.bell().east(9);level.setBlock(chestPos.below(),Blocks.STONE.defaultBlockState(),3);level.setBlock(chestPos,Blocks.CHEST.defaultBlockState(),3);
   Container chest=(Container)level.getBlockEntity(chestPos);chest.setItem(0,new ItemStack(Items.BREAD,2));
@@ -290,13 +347,22 @@ public final class Checks090 {
   * "seasons off"; the season group simulates each season itself (see SeasonFarmChecks).
   */
  public static int run(CommandSourceStack source,String mode)throws Exception {
+  // Read-only, dev-only progress snapshots for the local RCON benchmark. Never bypass the fixture gate for world mutations.
+  if(mode.equals("g02status") && source.getEntity()==null
+   && source.getLevel().getServer().getWorldData().getLevelName().startsWith("vp-natural111-")) {
+   G02SupplyTrace.report(source,source.getLevel());return 1;
+  }
   boolean hadOverride=de.villagerplus.compat.SeasonCompat.hasDevOverride();
   if(!hadOverride&&!mode.startsWith("season")&&!mode.equals("compat"))de.villagerplus.compat.SeasonCompat.setDevOverrideOff();
   try { return runMode(source,mode); }
   finally { if(!hadOverride)de.villagerplus.compat.SeasonCompat.clearDevOverride(); }
  }
  private static int runMode(CommandSourceStack source,String mode)throws Exception {
-  if(!java.util.Set.of("ctov","vp-ctov-headless","vp-master-test-2026-10-29","vp-master-test-2026-10-30","vp-k04-fresh-2026-10-30","vp-k04-fresh2-2026-10-30","vp-k04-fresh3-2026-10-30","vp-k04-fresh4-2026-10-30","vp-k04-fresh5-2026-10-30","vp-k04-fresh6-2026-10-30","vp-k04-fresh7-2026-10-30","vp-k04-fresh8-2026-10-30","vp-k04-fresh9-2026-10-30","vp-k04-fresh10-2026-10-30","vp-k04-fresh11-2026-10-30","vp-k04-fresh12-2026-10-30","vp-k04-fresh13-2026-10-30","vp-k04-fresh14-2026-10-30","vp-k04-fresh15-2026-10-30","vp-k04-fresh16-2026-10-30","vp-k04-fresh17-2026-10-30","vp-k04-fresh18-2026-10-30","vp-k04-fresh19-2026-10-30","vp-k04-fresh20-2026-10-30","vp-role-test","vp-g02-live-2026-10-31","vp-wave18-2026-11-01","vp-b05-debug-2026-11-01","vp-smithsmelting-serialization-2026-11-01","vp-path-cut-2026-11-01","vp-u07-quota-2026-11-01","vp-master-wave3-2026-11-01","vp-wave27-parallel-2026-11-01","vp-wave28-featurebatch-2026-11-01","vp-wave31-featurebatch-2026-11-01","vp-wave32-featurebatch-2026-11-01","vp-wave32-featurebatch-retry-2026-11-01","vp-wave33-featurebatch-2026-11-01","vp-wave34-featurebatch-2026-11-01","vp-g03-direct-set-2026-11-01","vp-continuation-batch-2026-11-02","vp-continuation-retry-2026-11-02","vp-continuation-final-2026-11-02","vp-continuation-settled-2026-11-02","vp-nextfeaturebatch-2026-11-02","vp-nextfeaturebatch-retry-2026-11-02","vp-nextfeaturebatch-final-2026-11-02","vp-lamp-spacing-2026-11-02","vp-featurebatch-2026-11-02","vp-master-progress-2026-11-02","vp-nextfeature-clean-2026-11-02","vp-nextfeature-final-2026-11-02","vp-nextfeature-verify-2026-11-02","vp-nextfeature-verify2-2026-11-02","vp-nextfeature-verify3-2026-11-02","vp-nextfeature-verify4-2026-11-02","vp-nextfeature-verify5-2026-11-02","vp-nextfeature-verify6-2026-11-02","vp-nextfeature-verify7-2026-11-02","vp-nextfeature-verify8-2026-11-02","vp-nextfeature-verify9-2026-11-02","vp-featurecontinuation-2026-11-02","vp-feature-wave-2026-11-02","vp-feature-wave-final-2026-11-02","vp-woodland-storage-checks-2026-11-02","vp-farmstart-test-2026-11-02","vp-farmstart-diagnostic-2026-11-02","vp-farmstart-verify-2026-11-02","vp-farmstart-final-2026-11-02","vp-farmstart-final2-2026-11-02","vp-farmstart-verify3-2026-11-02","vp-featurebatch37-verified-2026-11-02","vp-featurebatch37-2026-11-02","vp-featurebatch37-final-2026-11-02","vp-featurebatch37-final2-2026-11-02","vp-featurebatch39-2026-11-03","vp-featurebatch40-2026-11-03","vp-featurebatch40-retry-2026-11-03","vp-featurebatch41-2026-11-03","vp-featurebatch41-retry-2026-11-03","vp-featurebatch41-fixes-2026-11-03","vp-featurebatch41-fixes2-2026-11-03","vp-featurebatch41-fixes3-2026-11-03","vp-featurebatch41-fixes4-2026-11-03","vp-featurebatch42-recovery-2026-11-03","vp-featurebatch42-fixes-2026-11-03","vp-eqrepair03-2026-11-03","vp-housing-grade-2026-11-03","vp-farm-storage-parallel-2026-11-03","vp-caravan-visit-follow-2026-11-03","vp-featurebundle-2026-11-04","vp-featurebundle43-retry-2026-11-04","vp-featurebundle44-home-road-projects-2026-11-04","vp-featurebundle45-farms-market-crew-2026-11-04","vp-featurebundle46-2026-11-04","vp-featurebundle46-retry-2026-11-04","vp-featurebundle47-live","vp-featurebundle48-live","vp-featurebundle49-live","vp-featurebundle50-live","vp-featurebundle51-live","vp-featurebundle52-socialcrowd","vp-featurebundle53-design-live","vp-featurebundle54-live","vp-featurebundle55-live","vp-featurebundle56-live","vp-featurebundle56-retry-live","vp-featurebundle56-final-live","vp-featurebundle56-verify-live","vp-featurebundle58-live","vp-featurebundle59-live","vp-featurebundle59-retry-live","vp-featurebundle59-final-live","vp-featurebundle59-final2-live","vp-featurebundle59-final3-live","vp-featurebundle59-final4-live","vp-featurebundle63-verify","vp-featurebundle58-retry-live","vp-featurebundle58-retry2-live").contains(source.getLevel().getServer().getWorldData().getLevelName())&&!java.util.Set.of("vp-village-expansion-ui-2026-11-02","vp-cityscape-2026-11-02","vp-cityscape-final-2026-11-02","vp-cityscape-retry-2026-11-02","vp-settlement-next-2026-11-02").contains(source.getLevel().getServer().getWorldData().getLevelName()))throw new IllegalStateException("Checks only allowed in explicitly named development worlds; received: " + source.getLevel().getServer().getWorldData().getLevelName());
+  boolean dedicatedFarRoad=source.getEntity()==null && net.fabricmc.loader.api.FabricLoader.getInstance().isDevelopmentEnvironment()
+   && source.getLevel().getServer().getWorldData().getLevelName().equals("vp-far-linked-caravan-check")
+   && java.util.Set.of("farlinked","caravanroad","caravandeparture").contains(mode);
+  if(!dedicatedFarRoad)
+  if(!java.util.Set.of("ctov","vp-ctov-headless","vp-master-test-2026-10-29","vp-master-test-2026-10-30","vp-k04-fresh-2026-10-30","vp-k04-fresh2-2026-10-30","vp-k04-fresh3-2026-10-30","vp-k04-fresh4-2026-10-30","vp-k04-fresh5-2026-10-30","vp-k04-fresh6-2026-10-30","vp-k04-fresh7-2026-10-30","vp-k04-fresh8-2026-10-30","vp-k04-fresh9-2026-10-30","vp-k04-fresh10-2026-10-30","vp-k04-fresh11-2026-10-30","vp-k04-fresh12-2026-10-30","vp-k04-fresh13-2026-10-30","vp-k04-fresh14-2026-10-30","vp-k04-fresh15-2026-10-30","vp-k04-fresh16-2026-10-30","vp-k04-fresh17-2026-10-30","vp-k04-fresh18-2026-10-30","vp-k04-fresh19-2026-10-30","vp-k04-fresh20-2026-10-30","vp-role-test","vp-g02-live-2026-10-31","vp-wave18-2026-11-01","vp-b05-debug-2026-11-01","vp-smithsmelting-serialization-2026-11-01","vp-path-cut-2026-11-01","vp-u07-quota-2026-11-01","vp-master-wave3-2026-11-01","vp-wave27-parallel-2026-11-01","vp-wave28-featurebatch-2026-11-01","vp-wave31-featurebatch-2026-11-01","vp-wave32-featurebatch-2026-11-01","vp-wave32-featurebatch-retry-2026-11-01","vp-wave33-featurebatch-2026-11-01","vp-wave34-featurebatch-2026-11-01","vp-g03-direct-set-2026-11-01","vp-continuation-batch-2026-11-02","vp-continuation-retry-2026-11-02","vp-continuation-final-2026-11-02","vp-continuation-settled-2026-11-02","vp-nextfeaturebatch-2026-11-02","vp-nextfeaturebatch-retry-2026-11-02","vp-nextfeaturebatch-final-2026-11-02","vp-lamp-spacing-2026-11-02","vp-featurebatch-2026-11-02","vp-master-progress-2026-11-02","vp-nextfeature-clean-2026-11-02","vp-nextfeature-final-2026-11-02","vp-nextfeature-verify-2026-11-02","vp-nextfeature-verify2-2026-11-02","vp-nextfeature-verify3-2026-11-02","vp-nextfeature-verify4-2026-11-02","vp-nextfeature-verify5-2026-11-02","vp-nextfeature-verify6-2026-11-02","vp-nextfeature-verify7-2026-11-02","vp-nextfeature-verify8-2026-11-02","vp-nextfeature-verify9-2026-11-02","vp-featurecontinuation-2026-11-02","vp-feature-wave-2026-11-02","vp-feature-wave-final-2026-11-02","vp-woodland-storage-checks-2026-11-02","vp-farmstart-test-2026-11-02","vp-farmstart-diagnostic-2026-11-02","vp-farmstart-verify-2026-11-02","vp-farmstart-final-2026-11-02","vp-farmstart-final2-2026-11-02","vp-farmstart-verify3-2026-11-02","vp-featurebatch37-verified-2026-11-02","vp-featurebatch37-2026-11-02","vp-featurebatch37-final-2026-11-02","vp-featurebatch37-final2-2026-11-02","vp-featurebatch39-2026-11-03","vp-featurebatch40-2026-11-03","vp-featurebatch40-retry-2026-11-03","vp-featurebatch41-2026-11-03","vp-featurebatch41-retry-2026-11-03","vp-featurebatch41-fixes-2026-11-03","vp-featurebatch41-fixes2-2026-11-03","vp-featurebatch41-fixes3-2026-11-03","vp-featurebatch41-fixes4-2026-11-03","vp-featurebatch42-recovery-2026-11-03","vp-featurebatch42-fixes-2026-11-03","vp-eqrepair03-2026-11-03","vp-housing-grade-2026-11-03","vp-farm-storage-parallel-2026-11-03","vp-caravan-visit-follow-2026-11-03","vp-featurebundle-2026-11-04","vp-featurebundle43-retry-2026-11-04","vp-featurebundle44-home-road-projects-2026-11-04","vp-featurebundle45-farms-market-crew-2026-11-04","vp-featurebundle46-2026-11-04","vp-featurebundle46-retry-2026-11-04","vp-featurebundle47-live","vp-featurebundle48-live","vp-featurebundle49-live","vp-featurebundle50-live","vp-featurebundle51-live","vp-featurebundle52-socialcrowd","vp-featurebundle53-design-live","vp-featurebundle54-live","vp-featurebundle55-live","vp-featurebundle56-live","vp-featurebundle56-retry-live","vp-featurebundle56-final-live","vp-featurebundle56-verify-live","vp-featurebundle58-live","vp-featurebundle59-live","vp-featurebundle59-retry-live","vp-featurebundle59-final-live","vp-featurebundle59-final2-live","vp-featurebundle59-final3-live","vp-featurebundle59-final4-live","vp-featurebundle63-verify","vp-g15-wall-restart","vp-featurebundle58-retry-live","vp-featurebundle58-retry2-live").contains(source.getLevel().getServer().getWorldData().getLevelName())&&!java.util.Set.of("vp-village-expansion-ui-2026-11-02","vp-cityscape-2026-11-02","vp-cityscape-final-2026-11-02","vp-cityscape-retry-2026-11-02","vp-settlement-next-2026-11-02").contains(source.getLevel().getServer().getWorldData().getLevelName()))throw new IllegalStateException("Checks only allowed in explicitly named development worlds; received: " + source.getLevel().getServer().getWorldData().getLevelName());
   ServerLevel level=source.getLevel();ServerPlayer player=level.getServer().getPlayerList().getPlayers().stream().findFirst().orElse(null);
   if(mode.equals("g02status")) {
    G02SupplyTrace.report(source,level);return 1;
@@ -366,6 +432,7 @@ public final class Checks090 {
    int count=DevelopmentChecks.constructionProjectVisibilityChecks(level,fixture(level,new BlockPos(30600,201,30600)));
    source.sendSuccess(()->Component.literal("VP090 projectvisibility PASS "+count+" checks"),false);return count;
   }
+  if(mode.equals("schoolchunks")) return de.villagerplus.build.SchoolChunkChecks.run(level);
   if(mode.equals("school")) {
    int count=de.villagerplus.job.SchoolChecks.run(level,fixture(level,new BlockPos(13200,201,13200)));
    source.sendSuccess(()->Component.literal("VP090 school PASS "+count+" checks"),false);return count;
@@ -411,6 +478,7 @@ public final class Checks090 {
   }
   if(mode.equals("villagerinventory")) {
    int count=de.villagerplus.job.VillagerInventoryChecks.run(level,new BlockPos(34088,280,34088));
+   if(count<0) { source.sendSuccess(()->Component.literal("VP090 villagerinventory PREPARING entity-ticking fixture; retry after server ticks"),false);return -1; }
    source.sendSuccess(()->Component.literal("VP090 villagerinventory PASS "+count+" checks"),false);return count;
   }
   if(mode.equals("itempickup")) {
@@ -455,6 +523,7 @@ public final class Checks090 {
    int checks=count;
    source.sendSuccess(()->Component.literal("VP090 houseplot PASS "+checks+" checks"),false);return checks;
   }
+  if(mode.equals("houseworkstand")) return de.villagerplus.build.HouseWorkStandChecks.run(level,new BlockPos(36200,240,36200));
   if(mode.equals("housesitesearch")) {
    int count=de.villagerplus.build.HouseSiteSearchChecks.run(level,new BlockPos(36000,201,36000));
    source.sendSuccess(()->Component.literal("VP090 housesitesearch PASS "+count+" checks"),false);return count;
@@ -466,6 +535,43 @@ public final class Checks090 {
   if(mode.equals("lightspacing")) {
    int count=de.villagerplus.job.LightingSpacingChecks.run(level,new BlockPos(15500,201,15500));
    source.sendSuccess(()->Component.literal("VP090 lightspacing PASS "+count+" checks"),false);return count;
+  }
+  if(mode.equals("temporaryrestartprep") || mode.equals("temporaryrestartverify"))
+   return de.villagerplus.build.ConstructionOwnershipRestartChecks.run(level,mode.equals("temporaryrestartverify"));
+  if(mode.equals("surfacestonelive")) return de.villagerplus.job.SurfaceStoneZoneLiveChecks.run(level);
+  if(mode.equals("prepzone")) return de.villagerplus.build.PrepZoneChecks.run(level);
+  if(mode.equals("schoolemergencyzone")) return de.villagerplus.build.SchoolEmergencyZoneChecks.run(level);
+  if(mode.equals("scaffoldzonecleanup")) return de.villagerplus.build.ScaffoldZoneCleanupChecks.run(level);
+  if(mode.equals("guestpersistprep") || mode.equals("guestpersistverify")) return de.villagerplus.village.GuestOriginUnloadedRestartChecks.run(level,mode.endsWith("verify"));
+  if(mode.equals("guestwalk")) return de.villagerplus.village.GuestWalkDiscoveryChecks.run(level);
+  if(mode.equals("farlinked")) {
+   if(source.getEntity()!=null) throw new IllegalStateException("Far linked road is a private server fixture.");
+   return de.villagerplus.village.FarLinkedCaravanChecks.run(level);
+  }
+  if(mode.equals("delightpotwalk")) return de.villagerplus.job.DelightPotWalkChecks.run(level);
+  if(mode.equals("wallcolumnlive")) return de.villagerplus.build.WallColumnLiveChecks.run(level);
+  if(mode.equals("wallfundinglive")) return de.villagerplus.job.WallFundingLiveChecks.run(level);
+  if(mode.equals("wallrestartbefore")||mode.equals("wallrestartafter")) {
+   if(source.getEntity()!=null||!level.getServer().getWorldData().getLevelName().equals("vp-g15-wall-restart"))
+    throw new IllegalStateException("Wall restart stages are reserved for the disposable server fixture.");
+   return mode.equals("wallrestartbefore") ? de.villagerplus.job.WallFundingLiveChecks.runRestartBefore(level)
+    : de.villagerplus.job.WallFundingLiveChecks.runRestartAfter(level);
+  }
+  if(mode.equals("wallfunding")) return de.villagerplus.job.WallFundingChecks.run(level);
+  if(mode.equals("warehousereturnlive")) return de.villagerplus.job.WarehouseReturnLiveChecks.run(level);
+  if(mode.equals("marketstandlive")) return de.villagerplus.village.MarketStandLiveChecks.run(level);
+  if(mode.equals("minephysicalexit")) return de.villagerplus.job.MineProtectedExitChecks.run(level);
+  if(mode.equals("depotfinalstep")) return de.villagerplus.job.DepotFinalStepChecks.run(level);
+  if(mode.equals("fishingdelivery")) return de.villagerplus.job.FishingDeliveryChecks.run(level);
+  if(mode.equals("fishingbank")) return de.villagerplus.job.FishingBankChecks.run(level);
+  if(mode.equals("fishingready")) return de.villagerplus.job.FishingReadinessChecks.run(level);
+  if(mode.equals("temporaryidentity")) return de.villagerplus.build.ConstructionOwnershipChecks.run(level);
+  if(mode.equals("scaffoldqueue")) return de.villagerplus.build.ConstructionCleanupQueueChecks.run(level);
+  if(mode.equals("scaffoldlivecleanup")) return de.villagerplus.build.ScaffoldOccupancyChecks.run(level);
+  if(mode.equals("watchdeckbuild")) {
+   int count = de.villagerplus.build.WatchDeckBuildChecks.run(level);
+   if (count < 0) return -1;
+   source.sendSuccess(()->Component.literal("VP090 watchdeckbuild PASS "+count+" checks"),false);return count;
   }
    if(mode.equals("wallconstruction")) {
     VillageRef ref=fixture(level,new BlockPos(32000,201,32000));
@@ -753,7 +859,8 @@ public final class Checks090 {
     level.getServer().getCommands().performPrefixedCommand(source,"time set "+oldOverworldClock);
    }
    if(count<0)return -1;
-   source.sendSuccess(()->Component.literal("VP090 marketlifecycle PASS "+count+" checks"),false);return count;
+   int total=count+marketSuccessionChecks(level,ref);
+   source.sendSuccess(()->Component.literal("VP090 marketlifecycle PASS "+total+" checks"),false);return total;
   }
   if(mode.equals("a04survival")) {
    int count=de.villagerplus.village.A04SurvivalChecks.run();
@@ -822,6 +929,7 @@ public final class Checks090 {
   if(mode.equals("cookdelight")) {
    int count=de.villagerplus.job.CookDelightChecks.run(level,new BlockPos(13500,201,13500));
    count+=de.villagerplus.job.DelightKitchenCraftingChecks.run(level,new BlockPos(13700,201,13700));
+   count+=de.villagerplus.job.CookPotWalkPriorityChecks.run(level);
    int resultCount=count;
    source.sendSuccess(()->Component.literal("VP090 cookdelight PASS "+resultCount+" checks"),false);return count;
   }
@@ -877,7 +985,8 @@ public final class Checks090 {
   }
   if(mode.equals("smithanvil")) {
    int count=de.villagerplus.job.SmithAnvilChecks.run(level,new BlockPos(18800,201,18800))
-     +de.villagerplus.job.EquipmentMaintenanceChecks.run(level,new BlockPos(12400,201,12000));
+     +de.villagerplus.job.EquipmentMaintenanceChecks.run(level,new BlockPos(12400,201,12000))
+     +de.villagerplus.job.SmithGolemChecks.run(level,new BlockPos(19000,201,18800));
    source.sendSuccess(()->Component.literal("VP090 smithanvil PASS "+count+" checks"),false);return count;
   }
   if(mode.equals("thermalrecipes")) {
@@ -971,6 +1080,7 @@ public final class Checks090 {
   }
   if(mode.equals("houses")) {
    int count=de.villagerplus.build.HouseDesignCatalogChecks.run();
+   count+=de.villagerplus.build.HouseSourceShortlistChecks.run();
    count+=de.villagerplus.build.JobHutAppearanceChecks.run();
    count+=de.villagerplus.build.TemplateLibraryChecks.run();
    count+=de.villagerplus.build.HouseTemplateChecks.run(level,A.offset(440,0,440));
@@ -1016,7 +1126,8 @@ public final class Checks090 {
    source.sendSuccess(()->Component.literal("VP090 rolevisual PASS "+count+" checks"),false);return count;
   }
   if(mode.equals("neighbors")) {
-   int count=de.villagerplus.village.NetworkNeighborChecks.run();
+   int count=de.villagerplus.village.NetworkNeighborChecks.run()
+    +de.villagerplus.village.NetworkNeighborChecks.swapStorageAliases(level,new BlockPos(34560,281,34560));
    source.sendSuccess(()->Component.literal("VP090 neighbors PASS "+count+" checks"),false);return count;
   }
   if(mode.equals("villagelookup")) {

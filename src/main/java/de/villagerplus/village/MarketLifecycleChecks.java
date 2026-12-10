@@ -3,6 +3,8 @@ package de.villagerplus.village;
 import de.villagerplus.VillagerPlus;
 import de.villagerplus.job.Ctx;
 import de.villagerplus.job.JobManager;
+import de.villagerplus.job.JobState;
+import de.villagerplus.job.JobUtil;
 import de.villagerplus.job.Livestock;
 import de.villagerplus.build.Blueprints;
 import java.util.ArrayList;
@@ -401,7 +403,8 @@ public final class MarketLifecycleChecks {
 				&& Market.of(ref).sales() == 3, "tool sale conserves stock and transfers exactly two private emeralds");
 			require(MarketDisplays.displaysFor(level, ref.bell(), toolShop.origin()).isEmpty(),
 				"sold-out tool is removed from the visible stock display");
-			return 43;
+			int stallFallbackChecks = checkBlockedStallFallback(level, ref, origin, toolShop, owner, customer, shelf, toolVisitAt);
+			return 43 + stallFallbackChecks;
 		} finally {
 			MarketDisplays.clear(level, ref.bell(), origin);
 			Market.save(ref, marketBefore);
@@ -447,6 +450,115 @@ public final class MarketLifecycleChecks {
 					Market.refreshDisplays(level, ref, previousShop);
 				}
 			}
+		}
+	}
+
+	/** Two ordinary funded stalls: no physical interaction when blocked, no loss when a later one is usable. */
+	private static int checkBlockedStallFallback(ServerLevel level, VillageRef ref, BlockPos origin,
+			MarketData.Shop goodShop, Villager goodSeller, Villager buyer, Container goodShelf, long lastVisit) {
+		BlockPos blockedOrigin = origin.east(10);
+		level.getChunkAt(blockedOrigin);
+		Villager blockedSeller = EntityTypes.VILLAGER.spawn(level, blockedOrigin, EntitySpawnReason.COMMAND);
+		if (blockedSeller == null) throw new IllegalStateException("Could not create blocked market seller fixture");
+		blockedSeller.addTag("vp090_fixture");
+		blockedSeller.setNoAi(true);
+		blockedSeller.setInvulnerable(true);
+		blockedSeller.setPos(blockedOrigin.getX() + 0.5, blockedOrigin.getY(), blockedOrigin.getZ() + 0.5);
+		MarketData previous = Market.of(ref);
+		var blockedShop = new MarketData.Shop(blockedSeller.getUUID(), blockedOrigin, Direction.NORTH.get2DDataValue(), 2,
+			0, Math.max(1L, level.getGameTime()), level.getGameTime(), List.of(), false, 0);
+		Map<BlockPos, BlockSnapshot> blockedSite = new java.util.LinkedHashMap<>();
+		Map<BlockPos, BlockSnapshot> goodObstacles = new java.util.LinkedHashMap<>();
+		try {
+			prepareBuyerStandRing(level, blockedShop, blockedSite);
+			BlockPos stockPos = Market.stockPos(blockedShop);
+			level.getChunkAt(stockPos);
+			require(level.getBlockEntity(stockPos) == null, "blocked stall stock fixture does not replace an existing container");
+			setFixtureBlock(level, blockedSite, stockPos, Blocks.CHEST.defaultBlockState());
+			var blockedStockEntity = level.getBlockEntity(stockPos);
+			require(blockedStockEntity != null, "first stall has its physical stock chest");
+			blockedStockEntity.setAttached(VillagerPlus.OWNER, blockedSeller.getUUID());
+			Container blockedShelf = Market.stock(level, blockedShop);
+			require(blockedShelf != null && Market.stock(level, goodShop) == goodShelf,
+				"both physical shelves are held by their respective sellers");
+			blockedShelf.setItem(0, new ItemStack(Items.IRON_PICKAXE));
+			blockedShelf.setItem(1, new ItemStack(Items.COAL, 4));
+			goodShelf.setItem(0, new ItemStack(Items.IRON_PICKAXE));
+			coverBuyerStandRing(level, blockedShop, blockedSite);
+			coverBuyerStandRing(level, goodShop, goodObstacles);
+			Market.save(ref, new MarketData(previous.plaza(), List.of(blockedShop, goodShop), previous.nextPlan(), previous.sales()));
+
+			long now = lastVisit + 3_000;
+			buyer.getInventory().clearContent();
+			buyer.getInventory().setItem(0, new ItemStack(Items.EMERALD, 2));
+			buyer.setPos(blockedOrigin.getX() + 0.5, blockedOrigin.getY(), blockedOrigin.getZ() - 0.5);
+			var buyerPos = buyer.position();
+			var firstSellerPos = blockedSeller.position();
+			var secondSellerPos = goodSeller.position();
+			int firstMoney = count(Market.wallet(level, blockedSeller), Items.EMERALD);
+			int secondMoney = count(Market.wallet(level, goodSeller), Items.EMERALD);
+			long treasury = Network.treasuryEmeralds(ref);
+			JobState state = new JobState();
+			var memory = buyer.getAttachedOrCreate(VillagerPlus.MEMORY);
+			Ctx blocked = new Ctx(level, buyer, state, memory, ref, now);
+			require(JobUtil.sharedStandSpot(blocked, Market.counter(blockedShop), firstSellerPos, 6.0) == null
+					&& JobUtil.sharedStandSpot(blocked, Market.counter(goodShop), secondSellerPos, 6.0) == null,
+				"both stalls have no legal in-range buyer stand under a physical obstruction");
+			require(Market.visit(blocked) && state.cooldownUntil == now + 40 && state.target == null
+					&& buyer.position().equals(buyerPos) && Market.of(ref).sales() == previous.sales()
+					&& count(buyer.getInventory(), Items.EMERALD) == 2 && count(buyer.getInventory(), Items.IRON_PICKAXE) == 0
+					&& count(blockedShelf, Items.IRON_PICKAXE) == 1 && count(blockedShelf, Items.COAL) == 4
+					&& count(goodShelf, Items.IRON_PICKAXE) == 1
+					&& count(Market.wallet(level, blockedSeller), Items.EMERALD) == firstMoney
+					&& count(Market.wallet(level, goodSeller), Items.EMERALD) == secondMoney,
+				"all blocked stalls set one short wait without changing goods, money, position or sales");
+
+			goodObstacles.forEach((pos, before) -> before.restore(level, pos));
+			goodObstacles.clear();
+			long retryAt = now + 41;
+			Ctx retry = new Ctx(level, buyer, state, memory, ref, retryAt);
+			BlockPos secondStand = JobUtil.sharedStandSpot(retry, Market.counter(goodShop), secondSellerPos, 6.0);
+			require(secondStand != null && buyer.position().equals(buyerPos), "the second stall alone has a physical buyer stand");
+			require(Market.visit(retry) && secondStand.equals(state.target) && state.cooldownUntil == now + 40
+					&& buyer.position().equals(buyerPos) && count(buyer.getInventory(), Items.EMERALD) == 2
+					&& count(goodShelf, Items.IRON_PICKAXE) == 1 && Market.of(ref).sales() == previous.sales(),
+				"ordinary market search skips the first blocked stocked stall and approaches the second without paying remotely");
+
+			// Simulated fixture arrival only: production must choose and validate the actual shared stand without moving the actor.
+			buyer.setPos(secondStand.getX() + 0.5, secondStand.getY(), secondStand.getZ() + 0.5);
+			var arrived = buyer.position();
+			require(Market.visit(retry) && state.cooldownUntil == retryAt + 60 && buyer.position().equals(arrived)
+					&& count(buyer.getInventory(), Items.IRON_PICKAXE) == 1 && count(buyer.getInventory(), Items.EMERALD) == 0
+					&& count(goodShelf, Items.IRON_PICKAXE) == 0 && count(blockedShelf, Items.IRON_PICKAXE) == 1
+					&& count(blockedShelf, Items.COAL) == 4
+					&& count(Market.wallet(level, blockedSeller), Items.EMERALD) == firstMoney
+					&& count(Market.wallet(level, goodSeller), Items.EMERALD) == secondMoney + 2
+					&& Network.treasuryEmeralds(ref) == treasury && Market.of(ref).sales() == previous.sales() + 1
+					&& blockedSeller.position().equals(firstSellerPos) && goodSeller.position().equals(secondSellerPos)
+					&& level.getBlockState(Market.counter(blockedShop).above(8)).is(Blocks.STONE),
+				"the later stall alone sells and receives the posted two emeralds; positions and obstruction are unchanged");
+			require(!Market.visit(retry) && Market.of(ref).sales() == previous.sales() + 1
+					&& count(buyer.getInventory(), Items.IRON_PICKAXE) == 1,
+				"the actual sale is not repeated on the same arrival");
+			return 6;
+		} finally {
+			MarketDisplays.clear(level, ref.bell(), blockedOrigin);
+			Market.save(ref, previous);
+			blockedSeller.discard();
+			goodObstacles.forEach((pos, before) -> before.restore(level, pos));
+			blockedSite.forEach((pos, before) -> before.restore(level, pos));
+		}
+	}
+
+	/** Roof spans the interaction columns; their new top is above the seller's interaction reach. */
+	private static void coverBuyerStandRing(ServerLevel level, MarketData.Shop shop, Map<BlockPos, BlockSnapshot> before) {
+		BlockPos counter = Market.counter(shop);
+		for (int x = -3; x <= 3; x++) for (int z = -3; z <= 3; z++) {
+			BlockPos roof = counter.offset(x, 8, z);
+			level.getChunkAt(roof);
+			require(level.getBlockState(roof).isAir() && level.getBlockEntity(roof) == null,
+				"market roof fixture never overwrites existing terrain or block entities");
+			setFixtureBlock(level, before, roof, Blocks.STONE.defaultBlockState());
 		}
 	}
 

@@ -5,7 +5,13 @@ import de.villagerplus.village.VillageData;
 import de.villagerplus.village.VillageRef;
 
 import de.villagerplus.VillagerPlus;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Objects;
 import java.util.function.Predicate;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
@@ -81,12 +87,21 @@ public final class Workstation {
 			}
 			return table != null && RecipeCrafting.craft(c, chest, table, match, 1);
 		}
-		BlockPos spot = site(c, origin, state);
-		if (spot == null) return false;
+		PlacementSite placement = placementSite(c, origin, state);
+		if (placement == null) return false;
+		BlockPos spot = placement.spot();
 		c.setActivity("stellt einen Arbeitsblock auf");
 		Anim.hold(c, item);
-		if (!JobUtil.approach(c, spot, 3.0)) return true;
-		if (!canPlace(c, spot, state) || JobUtil.count(chest, match) <= 0) return false;
+		if (placement.stand() != null) {
+			long primary = c.st().idleUntil[0], secondary = c.st().idleUntil[1];
+			if (!JobUtil.approachShared(c, placement.stand(), 0.35)
+				&& !JobUtil.failedLongRoute(c.v(), placement.stand(), c.now()) && c.st().target != null) return true;
+			c.st().idleUntil[0] = primary;
+			c.st().idleUntil[1] = secondary;
+			c.st().rememberNoWork(PLACEMENT_ROUTE, placementFingerprint(c, origin, state), c.now());
+		}
+		if (!canPlace(c, spot, state) || !canReachPlacement(c, spot, c.v().position(), c.v().getEyePosition())
+			|| JobUtil.count(chest, match) <= 0) return false;
 		if (!c.level().setBlock(spot, state, 3) || !c.level().getBlockState(spot).is(block)) return false;
 		if (block == Blocks.FURNACE || block == Blocks.SMOKER || block == Blocks.BLAST_FURNACE) {
 			var entity = c.level().getBlockEntity(spot);
@@ -403,6 +418,68 @@ public final class Workstation {
 			}
 		}
 		return null;
+	}
+
+	private static final int PLACEMENT_REACH = 3;
+	private static final int PLACEMENT_ROUTE_SITES = 4;
+	private static final String PLACEMENT_ROUTE = "regular-workstation-placement";
+	private record PlacementSite(BlockPos spot, BlockPos stand) { }
+
+	private static int placementFingerprint(Ctx c, BlockPos origin, BlockState state) {
+		BlockPos from = c.v().blockPosition();
+		return Objects.hash(origin, state.getBlock(), from.getX() >> 1, from.getY() >> 1, from.getZ() >> 1);
+	}
+
+	private static PlacementSite placementSite(Ctx c, BlockPos origin, BlockState state) {
+		Vec3 feet = c.v().position(), eyes = c.v().getEyePosition();
+		int fingerprint = placementFingerprint(c, origin, state);
+		boolean mayRoute = !c.st().knownNoWork(PLACEMENT_ROUTE, fingerprint, c.now());
+		Map<BlockPos, BlockPos> stands = new LinkedHashMap<>();
+		int routeSites = 0;
+		for (int radius = 2; radius <= 4; radius++) {
+			for (int dx = -radius; dx <= radius; dx++) for (int dz = -radius; dz <= radius; dz++) {
+				if (Math.max(Math.abs(dx), Math.abs(dz)) != radius) continue;
+				BlockPos spot = origin.offset(dx, 0, dz);
+				if (!canPlace(c, spot, state)) continue;
+				if (canReachPlacement(c, spot, feet, eyes)) return new PlacementSite(spot, null);
+				if (!mayRoute || routeSites == PLACEMENT_ROUTE_SITES) continue;
+				int before = stands.size();
+				for (Direction side : Direction.Plane.HORIZONTAL) for (int dy = -1; dy <= 1; dy++) {
+					BlockPos stand = spot.relative(side).above(dy);
+					Vec3 at = Vec3.atBottomCenterOf(stand);
+					if (canPlace(c, stand) && canReachPlacement(c, spot, at, at.add(0, c.v().getEyeHeight(), 0))) {
+						stands.putIfAbsent(stand, spot);
+					}
+				}
+				if (stands.size() != before) routeSites++;
+			}
+		}
+		if (!mayRoute) return null;
+		BlockPos previous = c.st().target;
+		if (previous != null && stands.containsKey(previous) && !JobUtil.failedLongRoute(c.v(), previous, c.now())
+			&& c.v().getBrain().getMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.WALK_TARGET).isPresent()) {
+			return new PlacementSite(stands.get(previous), previous);
+		}
+		var path = de.villagerplus.build.Builder.workPathToStands(c, origin, stands.keySet());
+		if (path == null || !path.canReach() || !stands.containsKey(path.getTarget())) {
+			c.st().rememberNoWork(PLACEMENT_ROUTE, fingerprint, c.now());
+			return null;
+		}
+		BlockPos stand = path.getTarget();
+		JobUtil.cacheReachableRoute(c, stand, path);
+		return new PlacementSite(stands.get(stand), stand);
+	}
+
+	private static boolean canReachPlacement(Ctx c, BlockPos spot, Vec3 feet, Vec3 eyes) {
+		if (feet.distanceToSqr(Vec3.atBottomCenterOf(spot)) > PLACEMENT_REACH * PLACEMENT_REACH) return false;
+		BlockPos eye = BlockPos.containing(eyes);
+		for (int x = Math.min(eye.getX(), spot.getX()) >> 4; x <= Math.max(eye.getX(), spot.getX()) >> 4; x++) {
+			for (int z = Math.min(eye.getZ(), spot.getZ()) >> 4; z <= Math.max(eye.getZ(), spot.getZ()) >> 4; z++) {
+				if (!de.villagerplus.world.LoadedColumns.readyChunk(c.level(), x, z)) return false;
+			}
+		}
+		return c.level().clip(new ClipContext(eyes, Vec3.atCenterOf(spot), ClipContext.Block.COLLIDER,
+			ClipContext.Fluid.NONE, c.v())).getType() == HitResult.Type.MISS;
 	}
 
 	private static boolean canPlace(Ctx c, BlockPos spot) {

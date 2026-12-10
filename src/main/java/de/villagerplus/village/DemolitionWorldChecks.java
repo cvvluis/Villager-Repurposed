@@ -1,6 +1,7 @@
 package de.villagerplus.village;
 
 import de.villagerplus.VillagerPlus;
+import de.villagerplus.job.JobUtil;
 import de.villagerplus.build.Blueprints;
 import de.villagerplus.build.Built;
 import de.villagerplus.build.Builder;
@@ -176,17 +177,33 @@ public final class DemolitionWorldChecks {
 			if (!(level.getBlockEntity(transactionalChestPos) instanceof Container transactionalChest)) {
 				throw new IllegalStateException("DEMOLITION WORLD CHECK FAILED: transactional public chest missing");
 			}
-			transactionalChest.setItem(0, new ItemStack(Items.EMERALD, 7));
+			ItemStack plainEmerald = new ItemStack(Items.EMERALD);
+			ItemStack markedEmerald = new ItemStack(Items.EMERALD, 3);
+			var components = new CompoundTag();
+			components.putString("vp_demolition_fixture", "different-components");
+			markedEmerald.set(net.minecraft.core.component.DataComponents.CUSTOM_DATA,
+				net.minecraft.world.item.component.CustomData.of(components));
+			transactionalChest.setItem(0, new ItemStack(Items.EMERALD, 40));
+			transactionalChest.setItem(3, new ItemStack(Items.EMERALD, 45));
 			transactionalChest.setItem(4, new ItemStack(Items.DIAMOND, 2));
+			transactionalChest.setItem(6, markedEmerald.copy());
+			transactionalChest.setItem(8, new ItemStack(Items.CHEST, 2));
 			transactionalChest.setChanged();
 			int transactionalEmeralds = recoverableCount(level, ref, transactionalChestPos, Items.EMERALD)
 				+ count(transactionalChest, Items.EMERALD);
 			int transactionalDiamonds = recoverableCount(level, ref, transactionalChestPos, Items.DIAMOND)
 				+ count(transactionalChest, Items.DIAMOND);
+			int chestItemsBefore = recoverableCount(level, ref, transactionalChestPos, Items.CHEST);
+			int plainBefore = recoverableMatching(level, ref, transactionalChestPos, stack -> ItemStack.isSameItemSameComponents(stack, plainEmerald));
+			int markedBefore = recoverableMatching(level, ref, transactionalChestPos, stack -> ItemStack.isSameItemSameComponents(stack, markedEmerald));
 			check(!Demolition.removeAndCollect(level, ref, transactionalChestPos, level.getBlockState(transactionalChestPos), null, () -> false)
 				&& level.getBlockState(transactionalChestPos).is(Blocks.CHEST)
-				&& transactionalChest.getItem(0).is(Items.EMERALD) && transactionalChest.getItem(0).getCount() == 7
+				&& transactionalChest.getItem(0).is(Items.EMERALD) && transactionalChest.getItem(0).getCount() == 40
+				&& transactionalChest.getItem(3).is(Items.EMERALD) && transactionalChest.getItem(3).getCount() == 45
 				&& transactionalChest.getItem(4).is(Items.DIAMOND) && transactionalChest.getItem(4).getCount() == 2
+				&& ItemStack.isSameItemSameComponents(transactionalChest.getItem(6), markedEmerald)
+				&& transactionalChest.getItem(6).getCount() == 3
+				&& transactionalChest.getItem(8).is(Items.CHEST) && transactionalChest.getItem(8).getCount() == 2
 				&& recoverableCount(level, ref, transactionalChestPos, Items.EMERALD) + count(transactionalChest, Items.EMERALD) == transactionalEmeralds
 				&& recoverableCount(level, ref, transactionalChestPos, Items.DIAMOND) + count(transactionalChest, Items.DIAMOND) == transactionalDiamonds,
 				"a rejected physical block removal restores exact public-chest slots without routing duplicate contents"); passed++;
@@ -196,6 +213,35 @@ public final class DemolitionWorldChecks {
 			check(transactionalRemoval.removed() && transactionalRemoval.dropsSecured()
 				&& level.getBlockState(transactionalChestPos).isAir() && transactionalChest.isEmpty(),
 				"successful physical removal routes each public-chest item exactly once"); passed++;
+			int plainAfter = recoverableMatching(level, ref, transactionalChestPos, stack -> ItemStack.isSameItemSameComponents(stack, plainEmerald));
+			int markedAfter = recoverableMatching(level, ref, transactionalChestPos, stack -> ItemStack.isSameItemSameComponents(stack, markedEmerald));
+			check(plainAfter==plainBefore+85 && markedAfter==markedBefore+3
+					&& recoverableCount(level,ref,transactionalChestPos,Items.DIAMOND)==transactionalDiamonds,
+				"physical public chest refund conserves all 85 split emeralds and three separately marked emeralds: "
+				+plainBefore+" -> "+plainAfter+", marked "+markedBefore+" -> "+markedAfter); passed++;
+
+			check(recoverableCount(level,ref,transactionalChestPos,Items.CHEST)==chestItemsBefore+3,
+				"the physical chest shell does not replace either stored empty chest"); passed++;
+			int looseLapis = recoverableCount(level,ref,transactionalChestPos,Items.LAPIS_LAZULI);
+			level.setBlock(transactionalChestPos, Blocks.SHULKER_BOX.defaultBlockState(), FLAGS);
+			if (!(level.getBlockEntity(transactionalChestPos) instanceof Container shulker)) {
+				throw new IllegalStateException("DEMOLITION WORLD CHECK FAILED: shulker fixture missing");
+			}
+			shulker.setItem(2,new ItemStack(Items.LAPIS_LAZULI,4));
+			shulker.setItem(3,new ItemStack(Items.LAPIS_LAZULI,5));
+			shulker.setChanged();
+			var sealedPayload = (java.util.function.Predicate<ItemStack>) stack -> {
+				var packed = stack.get(net.minecraft.core.component.DataComponents.CONTAINER);
+				return stack.is(Items.SHULKER_BOX) && packed != null && packed.nonEmptyItemCopyStream()
+					.filter(item -> item.is(Items.LAPIS_LAZULI)).mapToInt(ItemStack::getCount).sum() == 9;
+			};
+			int sealedBefore = recoverableMatching(level,ref,transactionalChestPos,sealedPayload);
+			var shulkerRemoval = Demolition.removeAndCollectResult(level,ref,transactionalChestPos,
+				level.getBlockState(transactionalChestPos),null,()->level.setBlock(transactionalChestPos,Blocks.AIR.defaultBlockState(),FLAGS));
+			check(shulkerRemoval.removed()&&shulkerRemoval.dropsSecured()
+					&&recoverableMatching(level,ref,transactionalChestPos,sealedPayload)==sealedBefore+1
+					&&recoverableCount(level,ref,transactionalChestPos,Items.LAPIS_LAZULI)==looseLapis,
+				"vanilla packed shulker preserves nine lapis in one box without creating a loose duplicate"); passed++;
 			BlockPos replaced = steps.stream().map(Step::pos).filter(p -> !p.equals(privateChestPos)).findFirst().orElseThrow();
 			level.setBlock(replaced, Blocks.COBBLESTONE.defaultBlockState(), FLAGS);
 			int cobbleBefore = recoverableCount(level, ref, replaced, Items.COBBLESTONE);
@@ -293,6 +339,11 @@ public final class DemolitionWorldChecks {
 			addedBarrel.setItem(0, new ItemStack(Items.EMERALD, 6));
 			addedBarrel.setChanged();
 			passed += proveDetection(level, ref, origin, built, steps);
+			List<ZonePolicy.Zone> activeZones = ref.bellEntity().getAttachedOrElse(VillagerPlus.ZONES, List.of());
+			ref.bellEntity().setAttached(VillagerPlus.ZONES, List.of(protection(box.minX(), box.minZ())));
+			check(Demolition.request(level, ref, origin).contains("Sperrzone") && Demolition.jobs(ref).isEmpty(),
+				"G11 board demolition refuses an already protected footprint"); passed++;
+			ref.bellEntity().setAttached(VillagerPlus.ZONES, activeZones);
 			String accepted = Demolition.request(level, ref, origin);
 			List<Demolition.Job> queuedJobs = Demolition.jobs(ref);
 			check(accepted.startsWith("Abriss angeordnet") && queuedJobs.size() == 1
@@ -368,7 +419,9 @@ public final class DemolitionWorldChecks {
 			boolean standing = false;
 			for (int i = 0; i < 6; i++) standing |= !Demolition.detectRuined(level, ref, t + 20_000L + i * 500L).isEmpty();
 			check(!standing, "G11 an intact village building is not detected as removable"); n++;
+			check(!Demolition.hasRuinShape(level, built, steps), "G11 repair and detection share the intact-house cutoff"); n++;
 			for (BlockPos p : stoneSteps) level.setBlock(p, Blocks.AIR.defaultBlockState(), FLAGS);
+			check(Demolition.hasRuinShape(level, built, steps), "G11 repair preserves the destroyed registered house for detection"); n++;
 			// 4. The ruin needs a second sighting after the confirm time, then is returned exactly once.
 			Demolition.resetDetectionForTest();
 			long u = t + 40_000L;
@@ -377,6 +430,32 @@ public final class DemolitionWorldChecks {
 			boolean confirmed = Demolition.detectRuined(level, ref, u + Demolition.RUIN_CONFIRM_TICKS + 250L)
 				.stream().anyMatch(b -> b.origin().equals(origin));
 			check(!first && !early && confirmed, "G11 a ruined village building is queued only after a confirming second sighting"); n++;
+			// A second independent bell at identical coordinates must not borrow a sighting
+			// (reloaded/replaced bell or same-position village in another dimension).
+			Demolition.resetDetectionForTest();
+			var otherBell = new net.minecraft.world.level.block.entity.BellBlockEntity(ref.bell(), Blocks.BELL.defaultBlockState());
+			var other = new VillageRef(ref.bell(), new VillageData(), otherBell);
+			otherBell.setAttached(VillagerPlus.BUILDINGS, List.of(built));
+			long isolated = u + 2_000L;
+			check(Demolition.detectRuined(level, ref, isolated).isEmpty()
+				&& Demolition.detectRuined(level, other, isolated + Demolition.RUIN_CONFIRM_TICKS).isEmpty(),
+				"G11 another live bell at identical coordinates starts a new ruin sighting"); n++;
+			check(Demolition.detectRuined(level, ref, isolated + Demolition.RUIN_CONFIRM_TICKS).contains(built),
+				"G11 the other bell neither throttles nor clears the original village's confirmation"); n++;
+			check(Demolition.detectRuined(level, other, isolated + 2 * Demolition.RUIN_CONFIRM_TICKS).contains(built),
+				"G11 the second bell confirms only after its own second sighting"); n++;
+			// A protected sighting interrupts an ongoing confirmation, even if the zone is removed later.
+			Demolition.resetDetectionForTest();
+			long interrupted = isolated + 5_000L;
+			Demolition.detectRuined(level, ref, interrupted);
+			ref.bellEntity().setAttached(VillagerPlus.ZONES, List.of(new ZonePolicy.Zone("det-protected", "protected",
+				box.minX(), box.minZ(), box.maxX(), box.maxZ())));
+			boolean duringZone = !Demolition.detectRuined(level, ref, interrupted + Demolition.RUIN_CONFIRM_TICKS).isEmpty();
+			ref.bellEntity().setAttached(VillagerPlus.ZONES, List.of());
+			boolean immediatelyAfter = !Demolition.detectRuined(level, ref, interrupted + 2 * Demolition.RUIN_CONFIRM_TICKS).isEmpty();
+			check(!duringZone && !immediatelyAfter && Demolition.detectRuined(level, ref,
+				interrupted + 3 * Demolition.RUIN_CONFIRM_TICKS).contains(built),
+				"G11 temporary protection resets the pending ruin confirmation"); n++;
 			// 5. End to end: a mason who finds no order detects the ruin and starts the normal demolition (crack stages follow in B03).
 			Demolition.resetDetectionForTest();
 			var type = net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getValue(net.minecraft.resources.Identifier.parse("minecraft:villager"));
@@ -418,11 +497,15 @@ public final class DemolitionWorldChecks {
 		long breaks0 = de.villagerplus.job.Anim.breakEffectCount();
 		int maxStage = -1, removed = 0;
 		long now = level.getGameTime();
+		List<ZonePolicy.Zone> zones = ref.bellEntity().getAttached(VillagerPlus.ZONES);
+		boolean testedPause = false;
 		try {
 			for (int n = 0; n < 40 && removed == 0; n++) {
+				BlockPos target = null;
 				for (Step s : steps) {
 					if (de.villagerplus.world.LoadedColumns.ready(level, s.pos()) && !Demolition.skipDuringDemolition(level.getBlockState(s.pos()))
 						&& !(level.getBlockEntity(s.pos()) instanceof Container)) {
+						target = s.pos();
 						v.teleportTo(s.pos().getX() + 0.5, origin.getY(), s.pos().getZ() + 0.5);
 						break;
 					}
@@ -430,7 +513,25 @@ public final class DemolitionWorldChecks {
 				now += 6;
 				int before = Demolition.jobs(ref).isEmpty() ? 0 : Demolition.jobs(ref).get(0).index();
 				Demolition.work(new de.villagerplus.job.Ctx(level, v, state, v.getAttachedOrCreate(VillagerPlus.MEMORY), ref, now), ref);
-				maxStage = Math.max(maxStage, de.villagerplus.job.Anim.breakingStage(v));
+				int stage = de.villagerplus.job.Anim.breakingStage(v);
+				maxStage = Math.max(maxStage, stage);
+				if (!testedPause && stage >= 0 && target != null) {
+					List<Demolition.Job> paused = Demolition.jobs(ref);
+					BlockState block = level.getBlockState(target);
+					int stock = recoverableCount(level, ref, target, block.getBlock().asItem());
+					ref.bellEntity().setAttached(VillagerPlus.ZONES, List.of(protection(target.getX(), target.getZ())));
+					for (int wait = 0; wait < 20; wait++) {
+						now += 6;
+						Demolition.work(new de.villagerplus.job.Ctx(level, v, state, v.getAttachedOrCreate(VillagerPlus.MEMORY), ref, now), ref);
+					}
+					check(Demolition.jobs(ref).equals(paused) && level.getBlockState(target).equals(block)
+						&& recoverableCount(level, ref, target, block.getBlock().asItem()) == stock
+						&& de.villagerplus.job.Anim.breakingStage(v) == -1 && de.villagerplus.job.Anim.breakEffectCount() == breaks0,
+						"G11 a newly protected footprint pauses live demolition without advancing or salvaging");
+					if (zones == null) ref.bellEntity().removeAttached(VillagerPlus.ZONES);
+					else ref.bellEntity().setAttached(VillagerPlus.ZONES, zones);
+					testedPause = true;
+				}
 				if (de.villagerplus.job.Anim.breakEffectCount() > breaks0) removed++;
 			}
 			check(maxStage == 9 && de.villagerplus.job.Anim.hitSoundCount() - hits0 >= 10,
@@ -438,11 +539,18 @@ public final class DemolitionWorldChecks {
 				+ ", hits=" + (de.villagerplus.job.Anim.hitSoundCount() - hits0) + "]");
 			check(removed == 1 && de.villagerplus.job.Anim.breakEffectCount() - breaks0 == 1,
 				"B03 demolition ends the block with exactly one break sound plus particle burst");
-			return 2;
+			check(testedPause && removed == 1, "G11 removing the zone resumes the same order and dismantles one block");
+			return 4;
 		} finally {
+			if (zones == null) ref.bellEntity().removeAttached(VillagerPlus.ZONES);
+			else ref.bellEntity().setAttached(VillagerPlus.ZONES, zones);
 			de.villagerplus.job.Anim.cancelBreaking(v);
 			v.discard();
 		}
+	}
+
+	private static ZonePolicy.Zone protection(int x, int z) {
+		return new ZonePolicy.Zone("demolition-pause-fixture", "protected", x, z, x, z);
 	}
 
 	private static int count(Container container, net.minecraft.world.item.Item item) {
@@ -454,6 +562,16 @@ public final class DemolitionWorldChecks {
 	private static int nearbyDrops(ServerLevel level, BlockPos pos, net.minecraft.world.item.Item item) {
 		return level.getEntitiesOfClass(ItemEntity.class, new AABB(pos).inflate(4)).stream()
 			.filter(drop -> drop.getItem().is(item)).mapToInt(drop -> drop.getItem().getCount()).sum();
+	}
+
+	private static int recoverableMatching(ServerLevel level, VillageRef ref, BlockPos pos,
+			java.util.function.Predicate<ItemStack> matches) {
+		int stored = 0;
+		Container home = ref.chest(level);
+		if (home != null) stored += JobUtil.count(home, matches);
+		for (Container lager : Lager.containers(level, ref.data())) stored += JobUtil.count(lager, matches);
+		return stored + level.getEntitiesOfClass(ItemEntity.class,new AABB(pos).inflate(4)).stream()
+			.filter(drop -> matches.test(drop.getItem())).mapToInt(drop->drop.getItem().getCount()).sum();
 	}
 
 	private static int recoverableCount(ServerLevel level, VillageRef ref, BlockPos pos, net.minecraft.world.item.Item item) {

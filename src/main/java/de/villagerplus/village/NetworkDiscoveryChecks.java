@@ -49,14 +49,26 @@ public final class NetworkDiscoveryChecks {
 			ServerPlayer actionPlayer = new ServerPlayer(level.getServer(), level,
 				new GameProfile(UUID.randomUUID(), "GuestNetworkFixture"), ClientInformation.createDefault());
 			actionPlayer.setPos(Vec3.atBottomCenterOf(hostBell.south(2)));
-			Guests.State visit = new Guests.State(destination, startingPoint, visitorOrigin.name(), visitorOrigin);
+			Guests.State visit = new Guests.State(destination, startingPoint, visitorOrigin.name(), visitorOrigin, now);
 			require(!Guests.arrive(level, host, guest, goal, visit, now)
 				&& Network.of(host.bellEntity()).links().isEmpty()
 				&& !Network.act(level, actionPlayer, hostBell, Network.ACTION_GREET, 0, dimension, originBell).success(),
 				"a guest still on the way unlocks no village action"); checks++;
 
 			guest.setPos(Vec3.atBottomCenterOf(goal.south()));
-			Guests.State fictional = new Guests.State(destination, startingPoint, visitorOrigin.name(), null);
+			var expired = new Guests.State(destination, startingPoint, visitorOrigin.name(), visitorOrigin, now - Guests.ARRIVAL_TIMEOUT_TICKS);
+			var beforeTimeout = Network.of(host.bellEntity());
+			require(!expired.arrivalExpired(now - 1) && expired.arrivalExpired(now)
+				&& expired.arrivalExpired(now - Guests.ARRIVAL_TIMEOUT_TICKS - 1)
+				&& !Guests.arrive(level, host, guest, goal, expired, now)
+				&& !expired.arrived && expired.leaveAt == 0 && Network.of(host.bellEntity()).equals(beforeTimeout),
+				"an overdue visitor at actual arrival range cannot gain a contact or reset from a rolled-back clock"); checks++;
+			var falseHost = new VillageRef(goal, host.data(), level.getBlockEntity(goal));
+			var wrongDestination = new Guests.State(GlobalPos.of(level.dimension(), goal), startingPoint, visitorOrigin.name(), visitorOrigin, now);
+			require(!Guests.arrive(level, falseHost, guest, goal, wrongDestination, now)
+				&& !wrongDestination.arrived && Network.of(host.bellEntity()).equals(beforeTimeout),
+				"a loaded chest replacing the destination cannot receive a guest"); checks++;
+			Guests.State fictional = new Guests.State(destination, startingPoint, visitorOrigin.name(), null, now);
 			require(Guests.arrive(level, host, guest, goal, fictional, now) && Network.of(host.bellEntity()).links().isEmpty(),
 				"a fictional visitor with the same displayed name never identifies a real village"); checks++;
 			require(Guests.arrive(level, host, guest, goal, visit, now),

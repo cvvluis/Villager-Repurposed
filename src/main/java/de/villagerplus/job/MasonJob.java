@@ -2,9 +2,11 @@ package de.villagerplus.job;
 
 import de.villagerplus.Config;
 import de.villagerplus.build.Builder;
+import de.villagerplus.village.VillageRef;
 import java.util.function.Predicate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.Container;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -55,6 +57,12 @@ public class MasonJob implements Job {
 			&& JobUtil.depositSurplus(c, produce(), 64, 0)) {
 			return true;
 		}
+		var village = c.village();
+		var publicStock = village.chest(c.level());
+		if (shouldMinePaidAnvil(c.level(), village, publicStock)) {
+			// Once stone is covered, independent miners can supply the paid construction anvil too.
+			return Mining.tick(c, Mining.Need.METAL);
+		}
 		if (Mining.tick(c, Mining.Need.STONE)) {
 			return true;
 		}
@@ -63,6 +71,14 @@ public class MasonJob implements Job {
 		var box = c.village().chest(c.level());
 		return box != null && Mining.needed(c.level(), c.village(), c.village().data(), box, Mining.Need.STONE)
 			&& StoneHands.surfaceStep(c, box);
+	}
+
+	/** Match the mine's real iron hand-in scope; a missing background workbench does not redirect the mason. */
+	static boolean shouldMinePaidAnvil(ServerLevel level, VillageRef village, Container publicStock) {
+		return level != null && village != null && publicStock != null
+			&& Mining.hasActivePaidAnvilRequest(village.data())
+			&& Workstation.anvilIronShortage(level, village, village.data(), publicStock) > 0
+			&& !Mining.needed(level, village, village.data(), publicStock, Mining.Need.STONE);
 	}
 
 	private static boolean placeTorch(Ctx c) {

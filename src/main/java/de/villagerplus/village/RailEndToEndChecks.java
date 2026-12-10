@@ -476,13 +476,44 @@ public final class RailEndToEndChecks {
 		var memory = worker.getAttachedOrCreate(VillagerPlus.MEMORY);
 		int stockBefore = countRailItem(level, ref, item);
 		int carriedBefore = JobUtil.count(worker.getInventory(), st -> st.is(item));
+		var linkedPeer = Network.of(ref.bellEntity()).links().stream()
+			.filter(link -> link.dimension().equals(Network.dim(level)) && link.bell().equals(peerBell))
+			.findFirst().orElseThrow();
+		var peer = Network.resolve(level, linkedPeer);
+		check(peer != null, "pending rail fixture has the real loaded peer endpoint"); checks++;
+		var previousNetwork = Network.of(peer.bellEntity());
+		var approvalKey = Network.pairKey(ref, peer, "large_project_approval");
+		BlockPos source = RailResources.sourceFor(level, ref, item);
+		var oldPosition = worker.position();
+		var oldSite = level.getBlockState(work.site());
+		worker.setPos(source.getX() + .5, source.getY() + 1, source.getZ() + .5);
+		try {
+			Network.save(peer.bellEntity(), previousNetwork.withCooldown(approvalKey, 0L));
+			var brain = worker.getBrain();
+			var walk = brain.getMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.WALK_TARGET);
+			var livePath = worker.getNavigation().getPath();
+			check(Roads.pendingRailWork(level, ref) == null
+				&& !RailMaintenance.construct(new Ctx(level, worker, state, memory, ref, level.getGameTime() + 4999L))
+				&& countRailItem(level, ref, item) == stockBefore
+				&& JobUtil.count(worker.getInventory(), st -> st.is(item)) == carriedBefore
+				&& brain.getMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.WALK_TARGET).equals(walk)
+				&& worker.getNavigation().getPath() == livePath,
+				"withdrawing the peer vote stops saved rail work before navigation or paid pickup"); checks++;
+			check(ref.bellEntity().getAttachedOrElse(VillagerPlus.ROADS, Map.of()).equals(roads)
+				&& level.getBlockState(work.site()).equals(oldSite),
+				"rejected dispatch leaves the pending route ledger, cursor and physical site intact"); checks++;
+		} finally {
+			Network.save(peer.bellEntity(), previousNetwork);
+			worker.setPos(oldPosition.x, oldPosition.y, oldPosition.z);
+		}
+		check(work.equals(Roads.pendingRailWork(level, ref)),
+			"restoring the peer vote exposes the same pending physical rail task without requeueing"); checks++;
 		BlockPos far = work.site().offset(40, 0, 40);
 		worker.setPos(far.getX() + .5, far.getY() + 1, far.getZ() + .5);
 		RailMaintenance.construct(new Ctx(level, worker, state, memory, ref, level.getGameTime() + 5000L));
 		check(countRailsOnRoute(level, ref.bellEntity().getAttachedOrElse(VillagerPlus.ROADS, Map.of()),
 				routeKey, ref.bell(), peerBell, length) == railsBefore,
 			"a builder standing far away does not place track from a distance"); checks++;
-		BlockPos source = RailResources.sourceFor(level, ref, item);
 		worker.setPos(source.getX() + .5, source.getY() + 1, source.getZ() + .5);
 		if (carriedBefore < 1) {
 			RailMaintenance.construct(new Ctx(level, worker, state, memory, ref, level.getGameTime() + 5001L));

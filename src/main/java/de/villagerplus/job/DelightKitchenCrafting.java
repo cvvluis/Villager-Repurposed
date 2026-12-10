@@ -41,14 +41,28 @@ final class DelightKitchenCrafting {
 
 	private DelightKitchenCrafting() { }
 
-	static BlockPos findStation(ServerLevel level, BlockPos kitchen, Identifier stationId) {
-		if (kitchen == null || !FabricLoader.getInstance().isModLoaded(MOD_ID)) return null;
-		Block station = BuiltInRegistries.BLOCK.getOptional(stationId).orElse(null);
-		if (station == null) return null;
-		for (BlockPos pos : BlockPos.betweenClosed(kitchen.offset(-8, -3, -8), kitchen.offset(8, 5, 8))) {
-			if (de.villagerplus.world.LoadedColumns.ready(level, pos) && level.getBlockState(pos).is(station)) return pos.immutable();
+	record Stations(List<BlockPos> pots, List<BlockPos> boards) { }
+
+	static Stations findStations(ServerLevel level, BlockPos anchor, Block pot, Block board) {
+		if (anchor == null || pot == null && board == null) return new Stations(List.of(), List.of());
+		BlockPos low = anchor.offset(-8, -3, -8), high = anchor.offset(8, 5, 8);
+		List<BlockPos> pots = new ArrayList<>(), boards = new ArrayList<>();
+		for (int cx = low.getX() >> 4; cx <= high.getX() >> 4; cx++) {
+			for (int cz = low.getZ() >> 4; cz <= high.getZ() >> 4; cz++) {
+				var chunk = level.getChunkSource().getChunkNow(cx, cz);
+				if (chunk == null) continue;
+				for (BlockPos pos : chunk.getBlockEntitiesPos()) {
+					if (pos.getX() < low.getX() || pos.getX() > high.getX() || pos.getY() < low.getY() || pos.getY() > high.getY()
+							|| pos.getZ() < low.getZ() || pos.getZ() > high.getZ()) continue;
+					Block block = chunk.getBlockState(pos).getBlock();
+					if (pot != null && block == pot) pots.add(pos.immutable());
+					if (board != null && block == board) boards.add(pos.immutable());
+				}
+			}
 		}
-		return null;
+		pots.sort(STATION_ORDER);
+		boards.sort(STATION_ORDER);
+		return new Stations(pots, boards);
 	}
 
 	static CookingPotRecipe firstPreparedPotRecipe(ServerLevel level, Predicate<ItemStack> outputFilter) {
@@ -67,6 +81,11 @@ final class DelightKitchenCrafting {
 				&& recipe.getType() == ModRecipeTypes.COOKING.get() && outputFilter.test(recipe.result().create())) return recipe;
 		}
 		return null;
+	}
+
+	static ItemStack servingContainer(CookingPotRecipe recipe) {
+		var template = recipe.container();
+		return template == null ? ItemStack.EMPTY : template.create();
 	}
 
 	static int seedIngredients(Container pantry, CookingPotRecipe recipe) {
@@ -111,13 +130,22 @@ final class DelightKitchenCrafting {
 		return 2;
 	}
 
-	static boolean cookFromPot(Ctx c, Container pantry, BlockPos pot, Predicate<ItemStack> outputFilter, int cap) {
-		return cookFromPot(c, pantry, pot, outputFilter, cap, null);
-	}
-
 	static boolean cookFromPot(Ctx c, Container pantry, BlockPos pot, Predicate<ItemStack> outputFilter, int cap,
 			CookingPotRecipe onlyRecipe) {
-		if (!FabricLoader.getInstance().isModLoaded(MOD_ID) || pot == null) return false;
+		return cookAtPots(c, pantry, pot == null ? List.of() : List.of(pot), outputFilter, cap, onlyRecipe);
+	}
+
+	record MissingVessel(ItemStack sample, int count) { }
+
+	static boolean cookAtPots(Ctx c, Container pantry, List<BlockPos> pots, Predicate<ItemStack> outputFilter, int cap,
+			CookingPotRecipe onlyRecipe) {
+		return cookAtPots(c, pantry, pots, outputFilter, cap, onlyRecipe, null);
+	}
+
+	static boolean cookAtPots(Ctx c, Container pantry, List<BlockPos> pots, Predicate<ItemStack> outputFilter, int cap,
+			CookingPotRecipe onlyRecipe, java.util.function.Consumer<MissingVessel> shortage) {
+		if (pots.isEmpty() || !FabricLoader.getInstance().isModLoaded(MOD_ID)) return false;
+		RecipeCrafting.CraftApproach approach = null;
 		for (RecipeHolder<?> holder : RecipeIndex.all()) {
 			if (!(holder.value() instanceof CookingPotRecipe recipe) || recipe.getType() != ModRecipeTypes.COOKING.get()) continue;
 			if (onlyRecipe != null && recipe != onlyRecipe) continue;
@@ -134,14 +162,27 @@ final class DelightKitchenCrafting {
 			if (!recipe.matches(input, c.level())) continue;
 			ItemStack result = recipe.assemble(input);
 			if (result.isEmpty() || !outputFilter.test(result) || count(pantry, result) + result.getCount() > cap) continue;
-			if (!JobUtil.approachLong(c, pot, 3.0)) return true;
-			List<ItemStack> returned = ingredientRemainders(chosen);
-			var containerTemplate = recipe.container();
-			if (containerTemplate != null) {
-				ItemStack servingContainer = containerTemplate.create();
-				if (!servingContainer.isEmpty()) returned.add(servingContainer);
+			List<ItemStack> payment = chosen;
+			ItemStack servingContainer = servingContainer(recipe);
+			if (!servingContainer.isEmpty()) {
+				// Farmer's Delight serves one portion per vessel. The template is not
+				// an ingredient remainder; each filled serving spends an empty vessel.
+				long ingredientVessels = chosen.stream().filter(item -> ItemStack.isSameItemSameComponents(item, servingContainer)).count();
+				int missing = (int) (ingredientVessels + result.getCount() - count(pantry, servingContainer));
+				if (missing > 0) {
+					if (shortage != null && (servingContainer.is(net.minecraft.world.item.Items.BOWL)
+							|| servingContainer.is(net.minecraft.world.item.Items.GLASS_BOTTLE))) {
+						shortage.accept(new MissingVessel(servingContainer.copyWithCount(1), missing));
+					}
+					continue;
+				}
+				payment = new ArrayList<>(chosen);
+				for (int i = 0; i < result.getCount(); i++) payment.add(servingContainer);
 			}
-			if (!RecipeCrafting.commit(pantry, chosen, withResult(returned, result))) continue;
+			if (approach == null) approach = RecipeCrafting.approachCookingPots(c, pots);
+			if (approach == RecipeCrafting.CraftApproach.BLOCKED) return false;
+			if (approach == RecipeCrafting.CraftApproach.MOVING) return true;
+			if (!RecipeCrafting.commit(pantry, payment, withResult(ingredientRemainders(chosen), result))) continue;
 			c.setActivity("kocht am Topf: " + result.getHoverName().getString());
 			Anim.hold(c, result.getItem());
 			c.st().cooldownUntil = c.now() + Math.max(100, recipe.getCookTime());
@@ -151,17 +192,19 @@ final class DelightKitchenCrafting {
 		return false;
 	}
 
-	static boolean prepareOnBoard(Ctx c, Container pantry, BlockPos board, int cap) {
-		return prepareOnBoard(c, pantry, board, cap, c.level().getRandom());
-	}
-
 	static boolean prepareOnBoard(Ctx c, Container pantry, BlockPos board, int cap, RandomSource random) {
 		return prepareOnBoard(c, pantry, board, cap, random, null);
 	}
 
 	static boolean prepareOnBoard(Ctx c, Container pantry, BlockPos board, int cap, RandomSource random,
 			CuttingBoardRecipe requiredRecipe) {
-		if (!FabricLoader.getInstance().isModLoaded(MOD_ID) || board == null) return false;
+		return prepareAtBoards(c, pantry, board == null ? List.of() : List.of(board), cap, random, requiredRecipe);
+	}
+
+	static boolean prepareAtBoards(Ctx c, Container pantry, List<BlockPos> boards, int cap, RandomSource random,
+			CuttingBoardRecipe requiredRecipe) {
+		if (boards.isEmpty() || !FabricLoader.getInstance().isModLoaded(MOD_ID)) return false;
+		RecipeCrafting.CraftApproach approach = null;
 		List<CookingPotRecipe> potRecipes = new ArrayList<>();
 		for (RecipeHolder<?> holder : RecipeIndex.all()) {
 			if (holder.value() instanceof CookingPotRecipe recipe && recipe.getType() == ModRecipeTypes.COOKING.get()) potRecipes.add(recipe);
@@ -184,7 +227,9 @@ final class DelightKitchenCrafting {
 			if (!recipe.matches(input, c.level())) continue;
 			List<ItemStack> results = recipe.rollResults(random, 1);
 			if (countAll(pantry) + results.stream().mapToInt(ItemStack::getCount).sum() > cap) continue;
-			if (!JobUtil.approachLong(c, board, 3.0)) return true;
+			if (approach == null) approach = RecipeCrafting.approachCraftStations(c, boards);
+			if (approach == RecipeCrafting.CraftApproach.BLOCKED) return false;
+			if (approach == RecipeCrafting.CraftApproach.MOVING) return true;
 			if (tool.isDamageableItem()) tool.hurtAndBreak(1, c.level(), null, ignored -> { });
 			List<ItemStack> returned = new ArrayList<>();
 			for (ItemStack result : results) returned.add(result.copy());
@@ -233,10 +278,7 @@ final class DelightKitchenCrafting {
 				furnace.setChanged();
 				return false;
 			}
-			AbstractCookingRecipe recipe = SmithSmelting.matchingRecipe(c.level(), input, RecipeType.SMELTING);
-			ItemStack expected = recipe == null ? ItemStack.EMPTY : recipe.assemble(new SingleRecipeInput(input));
-			if (expected.isEmpty() || !Meals.isPreparedFood(expected)
-				|| expected.getCount() != claim.getCount() || !ItemStack.isSameItemSameComponents(expected, claim)) return false;
+			if (!validOvenInput(c.level(), input, claim)) return false;
 			if (furnace.getItem(1).isEmpty()) {
 				Container storage = Lager.combined(c.level(), c.village());
 				ItemStack fuel = withdrawFuel(storage);
@@ -272,27 +314,70 @@ final class DelightKitchenCrafting {
 		return true;
 	}
 
+	private static final java.util.Comparator<BlockPos> STATION_ORDER = java.util.Comparator
+		.<BlockPos>comparingInt(BlockPos::getZ).thenComparingInt(BlockPos::getY).thenComparingInt(BlockPos::getX);
+
+	/** Collect only actual loaded furnace positions (including pending block-entity NBT). */
+	private static List<BlockPos> ovenCandidates(ServerLevel level, BlockPos kitchen) {
+		BlockPos low = kitchen.offset(-16, -4, -16), high = kitchen.offset(16, 8, 16);
+		List<BlockPos> positions = new ArrayList<>();
+		for (int cx = low.getX() >> 4; cx <= high.getX() >> 4; cx++) {
+			for (int cz = low.getZ() >> 4; cz <= high.getZ() >> 4; cz++) {
+				var chunk = level.getChunkSource().getChunkNow(cx, cz);
+				if (chunk == null) continue;
+				for (BlockPos pos : chunk.getBlockEntitiesPos()) {
+					if (pos.getX() < low.getX() || pos.getX() > high.getX() || pos.getY() < low.getY() || pos.getY() > high.getY()
+							|| pos.getZ() < low.getZ() || pos.getZ() > high.getZ() || !chunk.getBlockState(pos).is(Blocks.FURNACE)) continue;
+					positions.add(pos.immutable());
+				}
+			}
+		}
+		positions.sort(STATION_ORDER);
+		return positions;
+	}
+
 	private static BlockPos findMarkedOven(ServerLevel level, BlockPos kitchen) {
-		for (BlockPos pos : BlockPos.betweenClosed(kitchen.offset(-16, -4, -16), kitchen.offset(16, 8, 16))) {
-			if (!de.villagerplus.world.LoadedColumns.ready(level, pos) || !level.getBlockState(pos).is(Blocks.FURNACE)
-				|| !(level.getBlockEntity(pos) instanceof AbstractFurnaceBlockEntity furnace)) continue;
+		BlockPos pending = null, idle = null, emptyClaim = null;
+		for (BlockPos pos : ovenCandidates(level, kitchen)) {
+			if (!(level.getBlockEntity(pos) instanceof AbstractFurnaceBlockEntity furnace)) continue;
 			Integer communal = furnace.getAttached(VillagerPlus.COMMUNAL_FURNACE);
 			if (communal == null || communal != 0) continue;
 			ItemStack claim = furnace.getAttached(VillagerPlus.SMITH_FURNACE);
-			if (claim == null && furnace.getItem(0).isEmpty() && furnace.getItem(2).isEmpty()) {
-				// Older workstations may have the village marker but predate the empty recipe-claim attachment.
-				furnace.setAttached(VillagerPlus.SMITH_FURNACE, ItemStack.EMPTY);
-				furnace.setChanged();
-				claim = ItemStack.EMPTY;
-			}
-			if (claim == null) continue;
-			if (claim.isEmpty()) {
-				if (furnace.getItem(0).isEmpty() && furnace.getItem(2).isEmpty()) return pos.immutable();
+			ItemStack output = furnace.getItem(2);
+			ItemStack input = furnace.getItem(0);
+			if (claim == null || claim.isEmpty()) {
+				if (idle == null && input.isEmpty() && output.isEmpty()) idle = pos;
 				continue;
 			}
-			if (Meals.isPreparedFood(claim)) return pos.immutable();
+			if (!Meals.isPreparedFood(claim)) continue;
+			// A finished valid job precedes any new input search, even if the earlier
+			// oven could start a batch or the pantry can no longer supply another one.
+			if (!output.isEmpty()) {
+				if (ItemStack.isSameItemSameComponents(output, claim)) return pos;
+				continue;
+			}
+			if (input.isEmpty()) {
+				if (emptyClaim == null) emptyClaim = pos;
+			} else if (pending == null && validOvenInput(level, input, claim)) {
+				pending = pos;
+			}
 		}
-		return null;
+		if (pending != null) return pending;
+		if (idle == null) return emptyClaim;
+		if (level.getBlockEntity(idle) instanceof AbstractFurnaceBlockEntity furnace
+				&& furnace.getAttached(VillagerPlus.SMITH_FURNACE) == null) {
+			// Enable only the selected legacy empty oven; do not write to competitors.
+			furnace.setAttached(VillagerPlus.SMITH_FURNACE, ItemStack.EMPTY);
+			furnace.setChanged();
+		}
+		return idle;
+	}
+
+	private static boolean validOvenInput(ServerLevel level, ItemStack input, ItemStack claim) {
+		AbstractCookingRecipe recipe = SmithSmelting.matchingRecipe(level, input, RecipeType.SMELTING);
+		ItemStack expected = recipe == null ? ItemStack.EMPTY : recipe.assemble(new SingleRecipeInput(input));
+		return !expected.isEmpty() && Meals.isPreparedFood(expected) && expected.getCount() == claim.getCount()
+			&& ItemStack.isSameItemSameComponents(expected, claim);
 	}
 
 	private static OvenBatch findOvenBatch(ServerLevel level, de.villagerplus.village.VillageRef ref,

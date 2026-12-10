@@ -132,6 +132,34 @@ public final class StockPolicyChecks {
 				ref.data().chest = oldCenterChest;
 			}
 			check(passed, StockPolicy.communalCount(level, ref, Items.BREAD) == 3, "private chest contents are excluded from communal count");
+			var reusableContainers = List.of(Items.BUCKET, Items.BOWL, Items.GLASS_BOTTLE);
+			boolean acceptsReusable = true, keepsSurplus = true;
+			for (Item item : reusableContainers) {
+				String id = net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(item).toString();
+				int before = StockPolicy.communalCount(level, ref, item);
+				acceptsReusable &= StockPolicy.category(item) == StockPolicy.Category.MATERIAL
+					&& StockPolicy.data(level, ref).rows().stream().anyMatch(row -> row.startsWith(id + "|material|"));
+				setPolicy(ref, id, before + 1);
+				ItemStack rejected = StockPolicy.insertVillage(level, ref, new ItemStack(item, 3));
+				keepsSurplus &= rejected.is(item) && rejected.getCount() == 2
+					&& StockPolicy.communalCount(level, ref, item) == before + 1 && total(privateBox, item) == 0;
+			}
+			check(passed, acceptsReusable, "empty buckets, bowls and glass bottles are selectable public recipe supplies");
+			check(passed, keepsSurplus, "returning recipe containers honors stock targets and leaves other residents' chests untouched");
+
+			for (Item item : List.of(Items.PAPER, Items.BOOKSHELF, Items.LECTERN)) {
+				String id = net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(item).toString();
+				int before = StockPolicy.communalCount(level, ref, item);
+				int privateBefore = total(privateBox, item);
+				setPolicy(ref, id, before + 1);
+				ItemStack left = StockPolicy.insertVillage(level, ref, new ItemStack(item, 3));
+				check(passed, StockPolicy.category(item) == StockPolicy.Category.MATERIAL
+					&& StockPolicy.acceptsMaterialStoreItem(item) && left.is(item) && left.getCount() == 2
+					&& StockPolicy.communalCount(level, ref, item) == before + 1 && total(privateBox, item) == privateBefore,
+					"one real school supply enters public stock without exceeding the limit or accessing a private chest: " + id);
+			}
+
+
 
 			inventory.clearContent();
 			inventory.setItem(0, new ItemStack(Items.OAK_LOG, 8));
@@ -408,6 +436,56 @@ public final class StockPolicyChecks {
 			Specials.set(ref, de.villagerplus.build.Blueprints.TOOLSHED, toolshedPos);
 			Container granary = HopperBlockEntity.getContainerAt(level, granaryPos), toolshed = HopperBlockEntity.getContainerAt(level, toolshedPos);
 			if (granary == null || toolshed == null) throw new IllegalStateException("Depot filter fixture barrels are missing");
+			// Real registered tool chamber: the material chest intentionally refuses these writes.
+			var wearSaved = snapshot(toolshed);
+			var policiesBeforeWear = ref.bellEntity().getAttachedOrElse(VillagerPlus.STOCK_POLICIES, Map.of());
+			try {
+				toolshed.clearContent();
+				var usable = new ItemStack(unstockedTool);
+				var worn = new ItemStack(unstockedTool);
+				worn.setDamageValue(worn.getMaxDamage() - 1);
+				toolshed.setItem(0, usable);
+				toolshed.setItem(1, worn);
+				check(passed, ItemStack.isSameItemSameComponents(toolshed.getItem(0),usable)
+						&& ItemStack.isSameItemSameComponents(toolshed.getItem(1),worn),
+					"real toolshed accepts both staged tools; no material chest filter suppresses the test setup");
+				var fullPolicies = new java.util.LinkedHashMap<String,Integer>();
+				fullPolicies.put(unstockedToolId,2);
+				for (Item item : net.minecraft.core.registries.BuiltInRegistries.ITEM) {
+					if (fullPolicies.size() == StockPolicy.MAX_POLICIES) break;
+					if (item != Items.AIR) fullPolicies.putIfAbsent(
+						net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(item).toString(),4);
+				}
+				ref.bellEntity().setAttached(VillagerPlus.STOCK_POLICIES, Map.copyOf(fullPolicies));
+				var legacy = StockPolicy.data(level,ref).rows();
+				var v2 = StockPolicy.dataV2(level,ref);
+				String normal = unstockedToolId + "|tools|2|2";
+				check(passed, legacy.size() == StockPolicy.MAX_ROWS && legacy.contains(normal)
+						&& v2.rows().equals(legacy) && v2.usableRows().size() <= StockPolicy.MAX_ROWS
+						&& "1".equals(v2.usableToolCounts().get(unstockedToolId))
+						&& StockPolicy.communalCount(level,ref,unstockedTool) == 2
+						&& StockPolicy.deliveryRoom(level,ref,unstockedTool) == 1
+						&& StockPolicy.deliveryRooms(level,ref,List.of(unstockedTool)).get(unstockedTool) == 1,
+					"full legacy rows are byte-identical in V2 and separately bounded usable metadata matches both quota APIs"
+						+ " [rows="+legacy.size()+", hoeRow="+legacy.contains(normal)+", v2Equal="+v2.rows().equals(legacy)
+						+", usable="+v2.usableToolCounts().get(unstockedToolId)+", public="+StockPolicy.communalCount(level,ref,unstockedTool)
+						+", room="+StockPolicy.deliveryRoom(level,ref,unstockedTool)+"]");
+				var unset = new String[]{unstockedToolId,"tools","2","-1"};
+				check(passed, "2".equals(de.villagerplus.net.StockPolicyData.initialTarget(unset,Map.of()))
+						&& "1".equals(de.villagerplus.net.StockPolicyData.initialTarget(unset,v2.usableToolCounts())),
+					"legacy-only target defaults to raw without claiming usability; V2 defaults to known usable");
+				setPolicy(ref, unstockedToolId, 0);
+				var zero = StockPolicy.dataV2(level,ref);
+				check(passed, zero.rows().contains(unstockedToolId + "|tools|2|0")
+						&& "1".equals(zero.usableToolCounts().get(unstockedToolId))
+						&& "0".equals(de.villagerplus.net.StockPolicyData.initialTarget(
+							new String[]{unstockedToolId,"tools","2","0"},zero.usableToolCounts()))
+						&& StockPolicy.deliveryRoom(level,ref,unstockedTool) == 0 && toolshed.getItem(1).getDamageValue() == worn.getMaxDamage()-1,
+					"zero target blocks deliveries but does not hide or change the worn tool");
+			} finally {
+				restoreContents(toolshed, wearSaved);
+				ref.bellEntity().setAttached(VillagerPlus.STOCK_POLICIES, policiesBeforeWear);
+			}
 			ItemStack food = new ItemStack(Items.BREAD, 4), foodRejected = StockPolicy.insertInto(level, ref, de.villagerplus.build.Blueprints.STORAGE, communal, food);
 			check(passed, foodRejected.getCount() == 4 && total(communal, Items.BREAD) == 0,
 				"central materials depot rejects food without consuming the offered stack");
@@ -505,6 +583,54 @@ public final class StockPolicyChecks {
 			ItemStack retainedFood = StockPolicy.insertVillage(level, ref, new ItemStack(Items.BREAD, 3));
 			check(passed, retainedFood.getCount() == 3 && total(communal, Items.BREAD) == 0,
 				"food remains with its caller when the granary is not registered");
+			// Reuse the now-unregistered real granary barrel as the only public warehouse overflow fixture.
+			// Its mere registration is not permission to move goods into the owner-marked earlier candidate.
+			ref.data().extra.lager = java.util.Optional.of(granaryPos);
+			ref.data().extra.lagerChests.add(granaryPos);
+			granary.clearContent();
+			for (int slot = 1; slot < granary.getContainerSize(); slot++) granary.setItem(slot, new ItemStack(Items.STONE, 64));
+			var mismatched = new ItemStack(Items.OAK_LOG, 60);
+			mismatched.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME, net.minecraft.network.chat.Component.literal("different components"));
+			granary.setItem(0, mismatched.copy());
+			setPolicy(ref, "minecraft:oak_log", 62);
+			inventory.clearContent();
+			inventory.setItem(0, new ItemStack(Items.OAK_LOG, 5));
+			var warehouseCtx = new Ctx(level, villager, new de.villagerplus.job.JobState(), ctx.mem(), ref, level.getGameTime());
+			villager.teleportTo(deliveryStand.getX() + 0.5, deliveryStand.getY(), deliveryStand.getZ() + 0.5);
+			check(passed, !JobUtil.depositSurplus(warehouseCtx, stack -> stack.is(Items.OAK_LOG), 1, 0)
+					&& warehouseCtx.st().depositBlockedUntil > warehouseCtx.now()
+					&& !JobUtil.depositSurplus(warehouseCtx, stack -> stack.is(Items.OAK_LOG), 1, 0)
+					&& ItemStack.isSameItemSameComponents(granary.getItem(0), mismatched)
+					&& total(granary, Items.OAK_LOG) == 60 && total(inventory, Items.OAK_LOG) == 5,
+				"an incompatible merge-only warehouse keeps the carried stock and backs off instead of retrying every tick");
+			granary.setItem(0, new ItemStack(Items.OAK_LOG, 60));
+			for (int[] offset : deliveryOffsets) {
+				BlockPos support = granaryPos.offset(offset[0], -1, offset[1]);
+				if (level.getBlockEntity(support) != null)
+					throw new IllegalStateException("Warehouse merge stand overlaps a protected block entity");
+				var supportState = level.getBlockState(support);
+				if (supportState.isAir()) {
+					oldStandSupport.putIfAbsent(support.immutable(), supportState);
+					level.setBlock(support, Blocks.STONE.defaultBlockState(), 3);
+				}
+			}
+			warehouseCtx.st().depositBlockedUntil = 0L;
+			BlockPos warehouseStand = JobUtil.sharedStandSpot(warehouseCtx, granaryPos, 4.0);
+			if (warehouseStand == null) throw new IllegalStateException("Merge-only warehouse fixture has no physical stand");
+			villager.teleportTo(warehouseStand.getX() + 0.5, warehouseStand.getY(), warehouseStand.getZ() + 0.5);
+			check(passed, !JobUtil.hasEmptySlot(granary)
+					&& JobUtil.depositSurplus(warehouseCtx, stack -> stack.is(Items.OAK_LOG), 1, 0)
+					&& !JobUtil.hasEmptySlot(granary) && total(granary, Items.OAK_LOG) == 62
+					&& total(inventory, Items.OAK_LOG) == 3 && total(communal, Items.OAK_LOG) == 0
+					&& total(privateBox, Items.OAK_LOG) == 63 && StockPolicy.communalCount(level, ref, Items.OAK_LOG) == 62,
+				"ordinary delivery uses a real merge-only public barrel, respects the target and retains every surplus log");
+			check(passed, !JobUtil.depositSurplus(warehouseCtx, stack -> stack.is(Items.OAK_LOG), 1, 0)
+					&& total(granary, Items.OAK_LOG) == 62 && total(inventory, Items.OAK_LOG) == 3
+					&& total(privateBox, Items.OAK_LOG) == 63,
+				"repeated delivery at the filled target moves nothing even though the compatible stack has room");
+			granary.clearContent();
+			ref.data().extra.lager = java.util.Optional.empty();
+			ref.data().extra.lagerChests.remove(granaryPos);
 			privatePairBlocksTouched = true;
 			level.setBlock(privateDepotPos, Blocks.AIR.defaultBlockState(), 3);
 			level.setBlock(privateDepotPos.below(), Blocks.STONE.defaultBlockState(), 3);
@@ -533,6 +659,16 @@ public final class StockPolicyChecks {
 			ref.data().extra.lager = java.util.Optional.empty();
 			ref.data().extra.lagerMore.clear();
 			ref.data().extra.lagerChests.clear();
+			Specials.set(ref, de.villagerplus.build.Blueprints.GRANARY, privateDepotPos);
+			try {
+				mateHalf.setItem(0, new ItemStack(Items.REDSTONE, 3));
+				check(passed, de.villagerplus.village.Balance.storage(level, ref).stream()
+					.mapToInt(box -> total(box, Items.REDSTONE)).sum() == 3,
+					"the physical double chest is counted once even when the center uses its right half and the granary uses its left");
+			} finally {
+				mateHalf.removeItemNoUpdate(0);
+				Specials.remove(ref, de.villagerplus.build.Blueprints.GRANARY);
+			}
 			ItemStack rightHalfRemainder = HopperBlockEntity.addItem(null, mateHalf, directFood.copy(), null);
 			boolean rightRegisteredHalfFiltered = StockPolicy.rejectsDirectMaterialStoreInsert(level, privateDepotPos, directFood)
 				&& StockPolicy.rejectsDirectMaterialStoreInsert(level, privatePairMatePos, directFood)
@@ -593,6 +729,49 @@ public final class StockPolicyChecks {
 			ref.data().extra.lager = beforePairLager;
 			ref.data().extra.lagerMore.clear(); ref.data().extra.lagerMore.addAll(beforePairLagerMore);
 			ref.data().extra.lagerChests.clear(); ref.data().extra.lagerChests.addAll(beforePairLagerChests);
+			// Reuse the real adjacent double chest without changing its placement, using isolated village data.
+			var manualData = new de.villagerplus.village.VillageData();
+			var manualRef = new VillageRef(privateDepotPos.south(12), manualData, ref.bellEntity());
+			var foreignData = new de.villagerplus.village.VillageData();
+			var foreignRef = new VillageRef(privateDepotPos.north(12), foreignData, ref.bellEntity());
+			var loadedVillages = List.of(manualRef, foreignRef);
+			manualData.chest = java.util.Optional.of(privatePairMatePos);
+			check(passed, "excluded".equals(de.villagerplus.village.LagerCommand.edit(level, manualRef, loadedVillages, privateDepotPos, true))
+				&& manualData.extra.lagerChests.isEmpty(), "manual registration rejects the central half of a real double chest");
+			manualData.chest = java.util.Optional.empty();
+			foreignData.extra.lagerChests.add(privatePairMatePos);
+			check(passed, "excluded".equals(de.villagerplus.village.LagerCommand.edit(level, manualRef, loadedVillages, privateDepotPos, true))
+				&& manualData.extra.lagerChests.isEmpty(), "manual registration rejects an existing foreign alias");
+			foreignData.extra.lagerChests.clear();
+			pairedPrivateBe.setAttached(VillagerPlus.OWNER, UUID.randomUUID());
+			check(passed, "excluded".equals(de.villagerplus.village.LagerCommand.edit(level, manualRef, loadedVillages, privatePairMatePos, true))
+				&& manualData.extra.lagerChests.isEmpty(), "manual registration rejects a double chest with a private partner");
+			pairedPrivateBe.removeAttached(VillagerPlus.OWNER);
+			mateHalf.setItem(0, new ItemStack(Items.REDSTONE, 3));
+			try {
+				check(passed, de.villagerplus.village.LagerCommand.edit(level, manualRef, loadedVillages, privatePairMatePos, true) == null
+					&& manualData.extra.lagerChests.equals(List.of(privateDepotPos))
+					&& "duplicate".equals(de.villagerplus.village.LagerCommand.edit(level, manualRef, loadedVillages, privateDepotPos, true)),
+					"looking at either half registers the same canonical public chest only once");
+				var ops = net.minecraft.resources.RegistryOps.create(com.mojang.serialization.JsonOps.INSTANCE, level.registryAccess());
+				var saved = de.villagerplus.village.VillageData.CODEC.encodeStart(ops, manualData).getOrThrow();
+				check(passed, de.villagerplus.village.VillageData.CODEC.parse(ops, saved).getOrThrow().extra.lagerChests.equals(List.of(privateDepotPos)),
+					"manual Lager registration survives the actual village codec");
+				foreignData.extra.lagerChests.add(privatePairMatePos);
+				check(passed, "excluded".equals(de.villagerplus.village.LagerCommand.edit(level, manualRef, loadedVillages, privatePairMatePos, false))
+					&& manualData.extra.lagerChests.equals(List.of(privateDepotPos)),
+					"ambiguous double-chest registrations cannot be removed through either bell");
+				foreignData.extra.lagerChests.clear();
+				UUID newOwner = UUID.randomUUID();
+				pairedPrivateBe.setAttached(VillagerPlus.OWNER, newOwner);
+				check(passed, de.villagerplus.village.LagerCommand.edit(level, manualRef, loadedVillages, privatePairMatePos, false) == null
+					&& manualData.extra.lagerChests.isEmpty() && mateHalf.getItem(0).is(Items.REDSTONE)
+					&& mateHalf.getItem(0).getCount() == 3 && newOwner.equals(pairedPrivateBe.getAttached(VillagerPlus.OWNER)),
+					"unregistering the now-private chest preserves its owner and physical contents");
+			} finally {
+				pairedPrivateBe.removeAttached(VillagerPlus.OWNER);
+				mateHalf.removeItemNoUpdate(0);
+			}
 			pairedPrivateBe.setAttached(VillagerPlus.OWNER, UUID.randomUUID());
 			ref.data().extra.lager = java.util.Optional.empty();
 			ref.data().extra.lagerMore.clear();

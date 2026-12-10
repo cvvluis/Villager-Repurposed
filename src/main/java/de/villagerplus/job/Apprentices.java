@@ -53,11 +53,12 @@ public final class Apprentices {
 
 	/** Selects a manual future profession. "minecraft:none" records a persistent opt-out from automatic allocation. */
 	public static void plan(Villager villager, String profession) {
+		Progress old = get(villager);
 		if (profession == null || profession.equals("minecraft:none")) {
-			villager.setAttached(VillagerPlus.APPRENTICE, new Progress("", 0, NO_LESSON, false, true));
+			// Reset qualification, not the receipt for the active lecture.
+			villager.setAttached(VillagerPlus.APPRENTICE, new Progress("", 0, old.lastLessonAt(), false, true));
 			return;
 		}
-		Progress old = get(villager);
 		villager.setAttached(VillagerPlus.APPRENTICE, new Progress(profession, old.lessonXp(), old.lastLessonAt(), false, false));
 	}
 

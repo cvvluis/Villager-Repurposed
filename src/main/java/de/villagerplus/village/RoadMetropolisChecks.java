@@ -107,6 +107,31 @@ public final class RoadMetropolisChecks {
 				"exact iron, gold and redstone minimums pass without any manufactured rail stock");
 			suite.check(Roads.railProjectReady(level, home, peer),
 				"fully prepared endpoints unlock with a reciprocal relation of exactly ninety");
+			setApproval(home, peer, true, true);
+			var oldRoad = home.bellEntity().getAttached(VillagerPlus.ROADS);
+			var oldPeerRoad = peer.bellEntity().getAttached(VillagerPlus.ROADS);
+			try {
+				home.bellEntity().setAttached(VillagerPlus.ROADS, Map.of());
+				peer.bellEntity().setAttached(VillagerPlus.ROADS, Map.of());
+				var link = Network.of(home.bellEntity()).links().getFirst();
+				suite.check(Network.railStatus(level, home, link, peer, true, false).equals("Strecke noch nicht vorbereitet"),
+					"the physical fully gated villages do not claim readiness without saved route geometry");
+				String key = Network.dim(level) + peerBell.asLong();
+				Map<String, Long> route = Map.of(key + ":routeFrom", Math.min(homeBell.asLong(), peerBell.asLong()),
+					key + ":routeTo", Math.max(homeBell.asLong(), peerBell.asLong()), key + ":routeGeometry", 2L,
+					key + ":routeCount", 0L);
+				home.bellEntity().setAttached(VillagerPlus.ROADS, route);
+				suite.check(Network.railStatus(level, home, link, peer, true, false).equals(
+					"Hier: kein aktuell nutzbarer Bahnhofszugang zur Strecke")
+					&& home.bellEntity().getAttachedOrElse(VillagerPlus.ROADS, Map.of()).equals(route)
+					&& peer.bellEntity().getAttachedOrElse(VillagerPlus.ROADS, Map.of()).isEmpty(),
+					"the physically separated station has no access to the persisted route; status does not mutate either route");
+			} finally {
+				if (oldRoad == null) home.bellEntity().removeAttached(VillagerPlus.ROADS);
+				else home.bellEntity().setAttached(VillagerPlus.ROADS, oldRoad);
+				if (oldPeerRoad == null) peer.bellEntity().removeAttached(VillagerPlus.ROADS);
+				else peer.bellEntity().setAttached(VillagerPlus.ROADS, oldPeerRoad);
+			}
 
 			setLinks(level, home, peer, Roads.METROPOLIS - 1, Roads.METROPOLIS - 1, true, true,
 				Network.dim(level));
@@ -196,6 +221,7 @@ public final class RoadMetropolisChecks {
 		home.data().extra.lagerChests.addAll(lagerChests);
 		home.dirty();
 
+			testModernStationContact(level, suite, at.south(192), originalBlocks);
 			testResourceBoundaries(level, suite, a, b, watched);
 			ItemStack peerRedstone = b.center().getItem(2).copy();
 			b.center().setItem(2, new ItemStack(Items.REDSTONE, peerRedstone.getCount() - 1));
@@ -379,6 +405,61 @@ public final class RoadMetropolisChecks {
 			}
 		}
 		return new Materials(iron, gold, redstone, rails);
+	}
+
+	private static void testModernStationContact(ServerLevel level, Suite suite, BlockPos a,
+			Map<BlockPos, net.minecraft.world.level.block.state.BlockState> originalBlocks) {
+		BlockPos b = a.east(128);
+		String key = Network.dim(level) + b.asLong();
+		var points = new ArrayList<BlockPos>();
+		points.add(a);
+		for (int z = 1; z <= 24; z++) points.add(a.south(z));
+		for (int x = 1; x <= 128; x++) points.add(a.south(24).east(x));
+		for (int z = 23; z >= 0; z--) points.add(b.south(z));
+		Map<String, Long> route = new LinkedHashMap<>();
+		boolean forward = a.asLong() <= b.asLong();
+		route.put(key + ":routeFrom", Math.min(a.asLong(), b.asLong()));
+		route.put(key + ":routeTo", Math.max(a.asLong(), b.asLong()));
+		route.put(key + ":routeCount", (long) points.size());
+		for (int i = 0; i < points.size(); i++) {
+			route.put(key + ":routePoint:" + i, points.get(forward ? i : points.size() - 1 - i).asLong());
+		}
+		BlockPos staleContact = points.get(30), boundaryContact = points.get(36);
+		placeRailFooting(level, originalBlocks, staleContact, Blocks.SPRUCE_PLANKS);
+		placeRailFooting(level, originalBlocks, boundaryContact.below(), Blocks.SPRUCE_PLANKS);
+		placeRailFooting(level, originalBlocks, boundaryContact, Blocks.REDSTONE_BLOCK);
+		BlockPos falseStation = a.east(30).north(5);
+		BlockPos boundaryStation = a.east(12).south(48);
+		for (long geometry : new long[] {3L, 4L}) {
+			route.put(key + ":routeGeometry", geometry);
+			suite.check(Roads.stationStartCursor(a, b, falseStation, 89, 176) == 30
+				&& falseStation.distSqr(staleContact) > 24 * 24
+				&& Roads.stationRailStartForCheck(level, a, b, falseStation, route, key) == -1,
+				"modern geometry " + geometry + " rejects the legacy index outside the station radius despite its real support");
+			suite.check(boundaryStation.distSqr(boundaryContact) == 24 * 24
+				&& Roads.stationRailStartForCheck(level, a, b, boundaryStation, route, key) == 36,
+				"modern geometry " + geometry + " accepts a loaded supported detour contact at the exact inclusive radius");
+		}
+		route.put(key + ":routeGeometry", 2L);
+		suite.check(Roads.stationRailStartForCheck(level, a, b, falseStation, route, key) == 30
+			&& Roads.stationRailStartForCheck(level, a, b, boundaryStation, route, key) == -1,
+			"older persisted geometry retains its prior index fallback");
+		BlockPos legacyContact = a.east(30);
+		placeRailFooting(level, originalBlocks, legacyContact, Blocks.SPRUCE_PLANKS);
+		route.keySet().removeIf(k -> k.startsWith(key + ":routePoint:"));
+		route.put(key + ":routeCount", 0L);
+		BlockPos legacyStation = legacyContact.north(24);
+		suite.check(Roads.stationRailStartForCheck(level, a, b, legacyStation, route, key) == 30
+			&& Roads.stationRailStartForCheck(level, a, b, legacyStation, Map.of(), key) == 30,
+			"legacy saved and unsaved lines keep their previous exact-boundary fallback");
+	}
+
+	private static void placeRailFooting(ServerLevel level,
+			Map<BlockPos, net.minecraft.world.level.block.state.BlockState> originalBlocks, BlockPos pos,
+			net.minecraft.world.level.block.Block block) {
+		level.getChunkAt(pos);
+		rememberBlock(level, originalBlocks, pos);
+		level.setBlock(pos, block.defaultBlockState(), 3);
 	}
 
 	private static void captureFixtureBlocks(ServerLevel level,

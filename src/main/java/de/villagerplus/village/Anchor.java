@@ -1,5 +1,7 @@
 package de.villagerplus.village;
 
+import it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap;
+import java.util.function.LongPredicate;
 import de.villagerplus.Config;
 import java.util.HashMap;
 import java.util.Map;
@@ -115,27 +117,23 @@ public final class Anchor {
 	private static final Map<AnchorKey, Long> WARNED = new HashMap<>();
 	/**
 	 * Performance budget: at most this many villages per level are held loaded at once (nearest to a player first).
-	 * Every further village is released, including chunks that older versions saved as /forceload entries. Override with
-	 * the JVM property -Dvillagerplus.keptVillages=N (0 = never force-load villages).
+	 * Additional villages receive no renewed mod tickets. Vanilla /forceload entries belong to the save and are not changed.
+	 * Override with -Dvillagerplus.keptVillages=N (0 = do not automatically keep villages loaded).
 	 */
 	public static final int MAX_KEPT_VILLAGES = Math.max(0, Integer.getInteger("villagerplus.keptVillages", 1));
-	/** Hard cap of forced chunks per kept village (older versions forced up to {@link #LEGACY_MAX_FORCED_CHUNKS}). */
+	/** Hard cap of temporary footprint tickets per kept village. */
 	private static final int MAX_FORCED_CHUNKS = 49;
-	private static final int LEGACY_MAX_FORCED_CHUNKS = 256;
-	private static final int LEGACY_RADIUS_CHUNKS = 3;
 	private static final int FOOTPRINT_MARGIN_CHUNKS = 1;
 	/** A village competes for the budget only while one of its residents ticked within this many ticks. */
 	private static final long SEEN_WINDOW = 1200L;
 	/** Villages already kept need to fall clearly behind before they are dropped (avoids load/unload flapping). */
 	private static final double KEPT_DISTANCE_BONUS = 0.5625D;
-	private static final long RELEASE_INTERVAL = 12000L;
 	/** Average tick time above which nothing is pinned any more (the tick budget is 50 ms). */
 	private static final long OVERLOAD_TICK_NANOS = 40_000_000L;
 	record SeenVillage(BlockPos bell, long seen) { }
 	record ForcedChunk(ResourceKey<Level> dimension, long pos) { }
 	private static final Map<AnchorKey, SeenVillage> SEEN = new HashMap<>();
 	private static final Map<AnchorKey, Set<ForcedChunk>> KEPT = new HashMap<>();
-	private static final Map<AnchorKey, Long> RELEASED = new HashMap<>();
 	private static final org.slf4j.Logger LOGGER = com.mojang.logging.LogUtils.getLogger();
 	record AnchorKey(ResourceKey<Level> dimension, long pos) { }
 	private static final int MAX_WORK_TICKET_CACHE_ENTRIES = 8192;
@@ -201,13 +199,10 @@ public final class Anchor {
 		SEEN.put(key, new SeenVillage(ref.bell(), now));
 		boolean inBudget = withinBudget(level, key, ref.bell(), now);
 		if (!inBudget || attended(level, ref.bell()) || overloaded(level)) {
-			// A village near a player is simulated by the game itself; a village outside the budget or under server load is
-			// simply not pinned any more (its tickets expire). Chunks that older versions saved as /forceload are freed.
-			if (!inBudget || attended(level, ref.bell())) release(level, ref, key, now);
-			else KEPT.remove(key);
+			// Stop refreshing our expiring ticket types; never touch vanilla or another mod's forced chunks.
+			releaseFootprint(key);
 			return;
 		}
-		RELEASED.remove(key);
 		keepWallWorkLoaded(level, ref, ref.bell());
 		pinFootprint(level, ref, key, now);
 		// Refresh active mine leases with the village. An underground route owner renews its
@@ -231,7 +226,6 @@ public final class Anchor {
 		WARNED.clear();
 		SEEN.clear();
 		KEPT.clear();
-		RELEASED.clear();
 		WORK_TICKET_REFRESHES.clear();
 	}
 
@@ -370,12 +364,29 @@ public final class Anchor {
 
 	/** Only a chunk with all eight neighbours already loaded may be pinned: pinning must never trigger world generation. */
 	static boolean pinnable(ServerLevel level, ChunkPos chunk) {
+		return pinnable(chunk, pos -> level.getChunkSource().getChunkNow(ChunkPos.getX(pos), ChunkPos.getZ(pos)) != null);
+	}
+
+	static boolean pinnable(ChunkPos chunk, LongPredicate loaded) {
 		for (int dx = -1; dx <= 1; dx++) {
 			for (int dz = -1; dz <= 1; dz++) {
-				if (level.getChunkSource().getChunkNow(chunk.x() + dx, chunk.z() + dz) == null) return false;
+				if (!loaded.test(ChunkPos.pack(chunk.x() + dx, chunk.z() + dz))) return false;
 			}
 		}
 		return true;
+	}
+
+	/** The same synchronous footprint pass only reads current fully-loaded chunks; ticket changes are processed later. */
+	static LongPredicate footprintLoadedThisPass(LongPredicate lookup) {
+		var results = new Long2ByteOpenHashMap(81);
+		return key -> {
+			byte cached = results.get(key);
+			if (cached == 0) {
+				cached = (byte) (lookup.test(key) ? 1 : 2);
+				results.put(key, cached);
+			}
+			return cached == 1;
+		};
 	}
 
 	private static void pinFootprint(ServerLevel level, VillageRef ref, AnchorKey key, long now) {
@@ -394,45 +405,19 @@ public final class Anchor {
 					ref.bell().toShortString(), chunks.size(), MAX_FORCED_CHUNKS);
 			}
 		}
+		if (kept.isEmpty()) return;
+		var source = level.getChunkSource();
+		LongPredicate loaded = footprintLoadedThisPass(pos -> source.getChunkNow(ChunkPos.getX(pos), ChunkPos.getZ(pos)) != null);
 		for (ForcedChunk c : kept) {
 			ChunkPos chunk = new ChunkPos(ChunkPos.getX(c.pos()), ChunkPos.getZ(c.pos()));
-			if (pinnable(level, chunk)) addWorkTicket(level, FOOTPRINT_WORK, chunk, VILLAGER_LEASE_RADIUS, now);
+			if (pinnable(chunk, loaded)) addWorkTicket(level, FOOTPRINT_WORK, chunk, VILLAGER_LEASE_RADIUS, now);
 		}
 	}
 
-	/**
-	 * Gives a village outside the budget back to normal chunk handling. Also frees chunks that earlier versions saved as
-	 * /forceload entries around the bell (radius 3, up to 256 chunks); chunks shared with a kept village stay loaded.
-	 */
-	private static void release(ServerLevel level, VillageRef ref, AnchorKey key, long now) {
-		Set<ForcedChunk> mine = KEPT.remove(key);
+	/** When our budget changes, expire our own leases instead of guessing who set a vanilla /forceload. */
+	static void releaseFootprint(AnchorKey key) {
+		KEPT.remove(key);
 		RING.remove(key);
-		Long last = RELEASED.get(key);
-		if (mine == null && last != null && now >= last && now - last < RELEASE_INTERVAL) return;
-		RELEASED.put(key, now);
-		Set<ForcedChunk> others = new java.util.HashSet<>();
-		for (Set<ForcedChunk> kept : KEPT.values()) others.addAll(kept);
-		ArrayList<int[]> candidates = footprint(level, ref, LEGACY_RADIUS_CHUNKS);
-		int released = releaseChunks(level, candidates.subList(0, Math.min(LEGACY_MAX_FORCED_CHUNKS, candidates.size())), mine, others);
-		if (released > 0) {
-			LOGGER.info("Village at {} is outside the load budget ({} kept villages); released {} forced chunks.",
-				ref.bell().toShortString(), MAX_KEPT_VILLAGES, released);
-		}
-	}
-
-	/** Unforces the candidate and own chunks except those another kept village still needs; returns how many were freed. */
-	static int releaseChunks(ServerLevel level, java.util.List<int[]> candidates, Set<ForcedChunk> mine, Set<ForcedChunk> others) {
-		int released = 0;
-		for (int[] c : candidates) {
-			if (others.contains(new ForcedChunk(level.dimension(), ChunkPos.pack(c[0], c[1])))) continue;
-			if (level.setChunkForced(c[0], c[1], false)) released++;
-		}
-		if (mine != null) {
-			for (ForcedChunk c : mine) {
-				if (!others.contains(c) && level.setChunkForced(ChunkPos.getX(c.pos()), ChunkPos.getZ(c.pos()), false)) released++;
-			}
-		}
-		return released;
 	}
 
 	/** Test hook: registers a village as recently active so the budget ranking sees it. */
@@ -452,7 +437,4 @@ public final class Anchor {
 		KEPT.clear();
 	}
 
-	static ForcedChunk forcedChunkForTest(ServerLevel level, int x, int z) {
-		return new ForcedChunk(level.dimension(), ChunkPos.pack(x, z));
-	}
 }

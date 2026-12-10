@@ -54,11 +54,14 @@ public record TradeNetwork(List<Partner> partners, List<Link> links, Map<String,
 	}
 
 	/** Verbindung zu einem echten Dorf (dimensionsqualifiziert), mit Einwohnerstand und letztem echten Handelsbesuch. */
-	public record Link(String dimension, BlockPos bell, String name, int relation, boolean route, int population, long populationDay, long lastVisitDay) {
+	public record Link(String dimension, BlockPos bell, String name, int relation, boolean route, int population, long populationDay, long lastVisitDay, boolean mapped) {
 		public Link(String dimension, BlockPos bell, String name, int relation, boolean route, int population, long populationDay) {
-			this(dimension, bell, name, relation, route, population, populationDay, -1L);
+			this(dimension, bell, name, relation, route, population, populationDay, -1L, false);
 		}
 
+		public Link(String dimension, BlockPos bell, String name, int relation, boolean route, int population, long populationDay, long lastVisitDay) {
+			this(dimension, bell, name, relation, route, population, populationDay, lastVisitDay, false);
+		}
 		public static final Codec<Link> CODEC = RecordCodecBuilder.create(i -> i.group(
 			Codec.STRING.fieldOf("dimension").forGetter(Link::dimension),
 			BlockPos.CODEC.fieldOf("bell").forGetter(Link::bell),
@@ -67,22 +70,23 @@ public record TradeNetwork(List<Partner> partners, List<Link> links, Map<String,
 			Codec.BOOL.optionalFieldOf("route", false).forGetter(Link::route),
 			Codec.INT.optionalFieldOf("population", -1).forGetter(Link::population),
 			Codec.LONG.optionalFieldOf("population_day", -1L).forGetter(Link::populationDay),
-			Codec.LONG.optionalFieldOf("last_visit_day", -1L).forGetter(Link::lastVisitDay)).apply(i, Link::new));
+			Codec.LONG.optionalFieldOf("last_visit_day", -1L).forGetter(Link::lastVisitDay),
+			Codec.BOOL.optionalFieldOf("mapped", false).forGetter(Link::mapped)).apply(i, Link::new));
 
 		public Link withRelation(int r) {
-			return new Link(dimension, bell, name, Math.max(-100, Math.min(100, r)), route, population, populationDay, lastVisitDay);
+			return new Link(dimension, bell, name, Math.max(-100, Math.min(100, r)), route, population, populationDay, lastVisitDay, mapped);
 		}
 
 		public Link withRoute(boolean on) {
-			return new Link(dimension, bell, name, relation, on, population, populationDay, lastVisitDay);
+			return new Link(dimension, bell, name, relation, on, population, populationDay, lastVisitDay, mapped);
 		}
 
 		public Link withPopulation(int pop, long day) {
-			return new Link(dimension, bell, name, relation, route, pop, day, lastVisitDay);
+			return new Link(dimension, bell, name, relation, route, pop, day, lastVisitDay, mapped);
 		}
 
 		public Link visited(long day) {
-			return new Link(dimension, bell, name, relation, route, population, populationDay, day);
+			return new Link(dimension, bell, name, relation, route, population, populationDay, day, mapped);
 		}
 	}
 

@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.Container;
@@ -20,6 +21,9 @@ import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.state.properties.ChestType;
 import net.minecraft.world.phys.AABB;
 
 /** Targeted checks for neighbor-tab status, paired approvals, transaction balance, and saved network state. */
@@ -39,6 +43,14 @@ public final class NetworkNeighborChecks {
 			"server rejects actions submitted outside the board's 24-block reach"); checks++;
 		require(Networking.networkActionAdmissionFailure(false, true, true, true, false) != null,
 			"server rejects requests after the board has been removed or replaced"); checks++;
+		require(Network.remainingCooldownSeconds(100L, 1300L) == 60L
+			&& Network.cooldownMessage(100L, 1300L).contains("1:00")
+			&& Network.remainingCooldownSeconds(100L, 1301L) == 61L,
+			"cooldown rounds the remainder to seconds, not to an extra minute on an exact boundary"); checks++;
+		require(Network.remainingCooldownSeconds(1299L, 1300L) == 1L
+			&& Network.remainingCooldownSeconds(1300L, 1300L) == 0L
+			&& Network.remainingCooldownSeconds(1400L, 1300L) == 0L,
+			"the final blocked tick still displays one second, and the legal action time displays zero"); checks++;
 		Network.ActionOutcome invalidActor = Network.act(null, null, BlockPos.ZERO, Network.ACTION_GREET, 0);
 		require(!invalidActor.success() && !invalidActor.message().isBlank(),
 			"invalid server context returns an explicit failure and performs no action"); checks++;
@@ -49,6 +61,17 @@ public final class NetworkNeighborChecks {
 		TradeNetwork.Link eastLink = new TradeNetwork.Link(dimension, west, "Westheim", 90, true, 8, 12);
 		TradeNetwork westNet = new TradeNetwork(List.of(), List.of(westLink), Map.of(), 0, 0L, Map.of());
 		TradeNetwork eastNet = new TradeNetwork(List.of(), List.of(eastLink), Map.of(), 0, 0L, Map.of());
+		String swapTimer = Network.pairKey(west, east, Network.ACTION_SWAP);
+		String greetTimer = Network.pairKey(west, east, Network.ACTION_GREET);
+		var timingLocal = westNet.withCooldown(swapTimer, 1100L);
+		var timingPeer = eastNet.withCooldown(swapTimer, 1300L).withCooldown(greetTimer, 120L)
+			.withCooldown(Network.pairKey(west, east, Network.ACTION_ROUTE), 5000L);
+		require(Network.actionCooldownSummary(timingLocal, timingPeer, west, east, 100L).equals("Tausch 1:00, Gruß 0:01")
+			&& Network.actionCooldownSummary(timingLocal, timingPeer, west, east, 1299L).equals("Tausch 0:01")
+			&& Network.actionCooldownSummary(timingLocal, timingPeer, west, east, 1300L).isEmpty()
+			&& Network.actionCooldownSummary(timingLocal, null, west, east, 100L).isEmpty(),
+			"board reflects the maximum serialized peer/local timer, omits unrelated actions and clears on the first eligible tick");
+		checks++;
 		String voteKey = Network.pairKey(west, east, "large_project_approval");
 		TradeNetwork.Link otherDimension = new TradeNetwork.Link("minecraft:the_nether", east, "Netherheim", 90, true, 4, 12);
 		TradeNetwork reordered = westNet.withLinks(List.of(otherDimension, westLink));
@@ -102,6 +125,31 @@ public final class NetworkNeighborChecks {
 		TradeNetwork westNo = Network.toggleProjectVote(westYes, west, east);
 		require(!Network.projectApproved(westNo, eastYes, dimension, west, east), "withdrawing one village's yes immediately removes bilateral approval"); checks++;
 		require(westNo.cooldowns().get(voteKey) == 0L, "withdrawal is stored as an explicit no rather than a stale yes"); checks++;
+
+		require(Network.railStatus(true, true, false, 37, false).equals("pausiert · Voraussetzungen fehlen")
+			&& Network.railStatus(true, true, true, 0, false).equals("bereit · wartet auf Baustart"),
+			"a halted project is not advertised as actively building, and zero progress is not shown as started"); checks++;
+
+		require(Network.railReadinessStatus(0, false, "4/8 Bewohner").equals("Hier: 4/8 Bewohner")
+			&& Network.railReadinessStatus(35, true, "Bahnhof nicht nutzbar")
+				.equals("pausiert · Nachbar: Bahnhof nicht nutzbar"),
+			"rail prereq text identifies the blocked endpoint and whether prior progress is paused"); checks++;
+		require(Network.railRouteStatus(0, -2, 0).equals("Strecke noch nicht vorbereitet")
+			&& Network.railRouteStatus(11, 0, -2).equals("pausiert · Strecke noch nicht vorbereitet")
+			&& Network.railRouteStatus(0, -1, 0).equals("Hier: kein aktuell nutzbarer Bahnhofszugang zur Strecke")
+			&& Network.railRouteStatus(11, 0, -1).equals("pausiert · Nachbar: kein aktuell nutzbarer Bahnhofszugang zur Strecke")
+			&& Network.railRouteStatus(0, 0, 7).equals("bereit · wartet auf Baustart"),
+			"unknown geometry, blocked access and a valid start at zero remain distinct"); checks++;
+		String routeKey = dimension + east.asLong();
+		Map<String, Long> legacy = Map.of(routeKey + ":routeFrom", Math.min(west.asLong(), east.asLong()),
+			routeKey + ":routeTo", Math.max(west.asLong(), east.asLong()), routeKey + ":routeGeometry", 2L,
+			routeKey + ":routeCount", 0L);
+		var savedLegacy = RoadRoute.decodeSavedPoints(legacy, routeKey, west, east);
+		require(RoadRoute.decodeSavedPoints(Map.of(), routeKey, west, east) == null
+			&& RoadRoute.decodeSavedPoints(legacy, routeKey, west.offset(1, 0, 0), east) == null
+			&& savedLegacy != null && savedLegacy.length() == Roads.routeLength(west, east)
+			&& savedLegacy.point(0).getX() == west.getX(),
+			"board route decoding accepts only persisted matching geometry and never infers an unprepared route"); checks++;
 
 		String pairTrade = "pair/" + Network.pairKey(west, east, "trade") + "/";
 		String railFreight = "rail/" + Network.pairKey(west, east, "freight") + "/";
@@ -179,6 +227,79 @@ public final class NetworkNeighborChecks {
 			"the reciprocal load applies one greeting to both relations and moods, persists cooldowns, and never repeats it"); checks++;
 		require(Network.bilateralLedger(restoredWest, west, east).equals(ledger), "real transaction balance survives network codec restoration"); checks++;
 		return checks;
+	}
+
+	/** Two actual bell inventories sharing either half of a double chest must not alias a transaction. */
+	public static int swapStorageAliases(ServerLevel level, BlockPos at) {
+		VillageRef a = de.villagerplus.dev.Checks090.fixtureForEquipment(level, at);
+		VillageRef b = de.villagerplus.dev.Checks090.fixtureForEquipment(level, at.offset(32, 0, 0));
+		BlockPos left = a.data().chest.orElseThrow();
+		BlockPos right = left.east();
+		level.getChunkAt(right);
+		level.setBlock(right.below(), Blocks.STONE.defaultBlockState(), 3);
+		var chest = Blocks.CHEST.defaultBlockState().setValue(ChestBlock.FACING, Direction.NORTH);
+		level.setBlock(right, Blocks.AIR.defaultBlockState(), 3);
+		level.setBlock(left, chest.setValue(ChestBlock.TYPE, ChestType.LEFT), 3);
+		level.setBlock(right, chest.setValue(ChestBlock.TYPE, ChestType.RIGHT), 3);
+		Container wa = a.chest(level), wb = b.chest(level);
+		Container rightView = Lager.publicContainerAt(level, right);
+		require(wa != null && wb != null && rightView != null && wa != rightView
+			&& wa.getContainerSize() == 54 && wb.getContainerSize() == 27
+			&& left.equals(Lager.canonicalStoragePosition(level, right)),
+			"barter fixture resolves one real double chest through distinct views and one real separate single chest");
+		wa.clearContent();
+		wb.clearContent();
+		a.bellEntity().removeAttached(VillagerPlus.STOCK_POLICIES);
+		b.bellEntity().removeAttached(VillagerPlus.STOCK_POLICIES);
+		wa.setItem(0, new ItemStack(Items.COAL, 40));
+		wb.setItem(0, new ItemStack(Items.COPPER_INGOT, 36));
+		String key = Network.pairKey(a, b, Network.ACTION_SWAP);
+		long now = level.getGameTime();
+		var aNet = Network.of(a.bellEntity());
+		var bNet = Network.of(b.bellEntity());
+		var aLog = Journal.of(a);
+		var bLog = Journal.of(b);
+		var aBefore = snapshot(wa);
+		var bBefore = snapshot(wb);
+		b.data().extra.lagerChests.add(right);
+		var denied = Network.swap(level, a, b, key, now);
+		require(!denied.success() && denied.message().contains("dieselbe Kiste")
+			&& sameContents(wa, aBefore) && sameContents(wb, bBefore),
+			"opposite-half registration on the other side rejects barter before changing any slot");
+		require(aNet.equals(Network.of(a.bellEntity())) && bNet.equals(Network.of(b.bellEntity()))
+			&& aLog.equals(Journal.of(a)) && bLog.equals(Journal.of(b)),
+			"overlapping barter leaves both ledgers, cooldowns and journals unchanged");
+
+		b.data().extra.lagerChests.clear();
+		a.data().extra.lagerChests.addAll(List.of(left, right, left));
+		wa.setItem(0, new ItemStack(Items.COAL, 24));
+		var noSurplus = Network.swap(level, a, b, key, now);
+		require(!noSurplus.success() && noSurplus.message().contains("Warenüberschuss")
+			&& JobUtil.count(wa, item -> item.is(Items.COAL)) == 24 && sameContents(wb, bBefore),
+			"own opposite-half registrations cannot invent exportable surplus");
+		wa.setItem(0, new ItemStack(Items.COAL, 40));
+		var paid = Network.swap(level, a, b, key, now);
+		require(paid.success() && JobUtil.count(wa, item -> item.is(Items.COAL)) == 28
+			&& JobUtil.count(wa, item -> item.is(Items.COPPER_INGOT)) == 12
+			&& JobUtil.count(wb, item -> item.is(Items.COAL)) == 12
+			&& JobUtil.count(wb, item -> item.is(Items.COPPER_INGOT)) == 24
+			&& JobUtil.count(wa, item -> true) == 40 && JobUtil.count(wb, item -> true) == 36,
+			"a separate buyer still trades twelve coal for twelve copper with exact physical conservation");
+		var aAfter = Network.of(a.bellEntity());
+		var bAfter = Network.of(b.bellEntity());
+		require(Network.bilateralLedger(aAfter, a.bell(), b.bell()).equals(Map.of("minecraft:coal", -12L, "minecraft:copper_ingot", 12L))
+			&& Network.bilateralLedger(bAfter, b.bell(), a.bell()).equals(Map.of("minecraft:coal", 12L, "minecraft:copper_ingot", -12L))
+			&& aAfter.cooldowns().getOrDefault(key, -1L) == now + 12000L
+			&& bAfter.cooldowns().getOrDefault(key, -1L) == now + 12000L,
+			"physical barter writes both inverse ledgers and exactly one bilateral cooldown");
+		return 6;
+	}
+
+	private static boolean sameContents(Container container, List<ItemStack> contents) {
+		for (int slot = 0; slot < contents.size(); slot++) {
+			if (!ItemStack.matches(container.getItem(slot), contents.get(slot))) return false;
+		}
+		return true;
 	}
 
 	/** World-backed check for the real invitation action; callers provide two reciprocal loaded fixtures. */

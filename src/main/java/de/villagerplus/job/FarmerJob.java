@@ -54,7 +54,7 @@ public class FarmerJob implements Job {
 	private static final int CLUSTER_SEEDS = 15;
 	private static final int STARTER_SEEDS = Config.FARM_MIN_SEEDS;
 	private static final int VISIBLE_STARTER_FIELD_SEEDS = STARTER_SEEDS;
-	private static final long MISSING_REPLANT_SEED_CHEAT_TICKS = 6_000L;
+	static final long MISSING_REPLANT_SEED_CHEAT_TICKS = Config.EMERGENCY_RESOURCE_WAIT_TICKS;
 	private static final long HARVEST_ROUTE_RETRY_TICKS = 200L;
 	private static final double HARVEST_REACH = 2.6;
 	private static final String HARVEST_ACTIVITY = "erntet auf dem Feld";
@@ -302,12 +302,12 @@ public class FarmerJob implements Job {
 	// Wheat seeds use the materials depot rather than the granary.
 	private static final Predicate<ItemStack> FOOD_PRODUCE = stack -> isCrop(stack.getItem()) && !stack.is(Items.WHEAT_SEEDS);
 
-	private static boolean cropDeliveryInProgress(Ctx c) {
-		GlobalPos pending = c.st().cropDeliveryVillage;
+	static boolean cropDeliveryInProgress(Ctx c) {
+		GlobalPos pending = c.mem().cropDeliveryVillage.orElse(null);
 		if (pending == null) return false;
 		VillageRef ref = c.village();
 		if (ref != null && pending.dimension().equals(c.level().dimension()) && pending.pos().equals(ref.bell())) return true;
-		c.st().cropDeliveryVillage = null;
+		c.mem().cropDeliveryVillage = java.util.Optional.empty();
 		return false;
 	}
 
@@ -315,15 +315,25 @@ public class FarmerJob implements Job {
 		JobUtil.DepositOutcome outcome = JobUtil.depositSurplusOutcome(c, FOOD_PRODUCE, urgent ? 1 : Config.FARM_DEPOSIT_THRESHOLD,
 			urgent ? 0 : Config.FARM_KEEP);
 		if (urgent && outcome == JobUtil.DepositOutcome.EN_ROUTE && c.village() != null) {
-			if (c.st().cropDeliveryVillage == null) c.st().cropDeliveryVillage = GlobalPos.of(c.level().dimension(), c.village().bell());
+			if (c.mem().cropDeliveryVillage.isEmpty()) {
+				c.mem().cropDeliveryVillage = java.util.Optional.of(GlobalPos.of(c.level().dimension(), c.village().bell()));
+			}
 		} else {
-			c.st().cropDeliveryVillage = null;
+			c.mem().cropDeliveryVillage = java.util.Optional.empty();
+		}
+		if (outcome == JobUtil.DepositOutcome.DELIVERED && JobUtil.count(c.v().getInventory(), FOOD_PRODUCE) == 0) {
+			c.st().cropBatchStartedAt = Long.MIN_VALUE;
 		}
 		return outcome.busy();
 	}
 
 	@Override
 	public boolean primary(Ctx c) {
+		return primary(c, FarmerJob::find);
+	}
+
+	/** The crop search is injected only by the fixture that counts actual searches in one dispatch. */
+	boolean primary(Ctx c, java.util.function.Function<Ctx, BlockPos> findCrop) {
 		if (c.idle(0)) {
 			return false;
 		}
@@ -331,14 +341,16 @@ public class FarmerJob implements Job {
 		boolean foodDeficit = belowFoodTarget(c);
 		boolean continuingDelivery = cropDeliveryInProgress(c);
 		int carriedBefore = JobUtil.count(c.v().getInventory(), FOOD_PRODUCE);
-		// In a food deficit every unit is delivered at once, but a farmer whose generated field lies far from the depot keeps
-		// harvesting until a small batch is full or no ripe crop is left (otherwise one crop costs one round trip of 100+ blocks).
+		// Batch nearby ripe crops to avoid a whole round trip for each unit, but release the small load after a short
+		// window even if an elusive or newly ripe crop keeps showing up.
 		int carriedSeeds = JobUtil.count(c.v().getInventory(), stack -> stack.is(Items.WHEAT_SEEDS));
-		Boolean ripeLeft = null;
+		boolean checkedRipe = false;
+		BlockPos ripe = null;
 		boolean batching = false;
-		if (!continuingDelivery && foodDeficit && carriedBefore > 0 && carriedBefore < DEFICIT_DEPOSIT_BATCH) {
-			ripeLeft = ripeCropLeft(c);
-			batching = keepHarvesting(foodDeficit, carriedBefore, ripeLeft);
+		if (cropBatchWindowOpen(c.st(), c.now(), foodDeficit, carriedBefore, continuingDelivery)) {
+			ripe = ripeCrop(c, findCrop);
+			checkedRipe = true;
+			batching = keepHarvesting(foodDeficit, carriedBefore, ripe != null, continuingDelivery);
 		}
 		if (!batching && deliverFoodProduce(c, foodDeficit || continuingDelivery)) {
 			return true;
@@ -346,8 +358,11 @@ public class FarmerJob implements Job {
 		// The harvest drops seeds too: do not walk to the depot for two seeds while ripe crops are waiting in a distant field.
 		boolean seedsWait = false;
 		if (carriedSeeds > 0 && carriedSeeds < SEED_HARVEST_BATCH) {
-			if (ripeLeft == null) ripeLeft = ripeCropLeft(c);
-			seedsWait = c.village() != null && seedsWaitForRipeCrops(ripeLeft, c.village().data().farms,
+			if (!checkedRipe) {
+				ripe = ripeCrop(c, findCrop);
+				checkedRipe = true;
+			}
+			seedsWait = c.village() != null && seedsWaitForRipeCrops(ripe != null, c.village().data().farms,
 				publicFarmSeedCount(Balance.storage(c.level(), c.village())), carriedSeeds);
 		}
 		if (!seedsWait && starterSeedDepositDue(c) && JobUtil.depositSurplus(c, stack -> stack.is(Items.WHEAT_SEEDS), 1, 0)) {
@@ -366,12 +381,17 @@ public class FarmerJob implements Job {
 		if (st.replantTarget != null && replantBareSoil(c)) return true;
 		BlockPos target = st.target;
 		// Dormant season: keep fishing between the periodic harvest re-scans instead of clearing the water target every tick.
-		if (dormantFishing(c, target, foodDeficit) && FISHING_FALLBACK.primary(c)) return true;
+		if (dormantFishing(c, target, foodDeficit)) {
+			if (FISHING_FALLBACK.primary(c)) return true;
+			checkedRipe = false;
+		}
 		if (!harvestCandidate(c, zones, target)) {
 			// Keep the approach timer while an existing starter-seed route is active.
 			// JobUtil.approachLong owns that route while st.target remains null.
 			if (target != null) st.clearTarget();
-			target = find(c);
+			// Reuse a result (including a miss) only inside this dispatch. A previously selected crop
+			// must still pass the same loaded, maturity, zone and retry gates before navigation.
+			target = checkedRipe && (ripe == null || harvestCandidate(c, zones, ripe)) ? ripe : findCrop.apply(c);
 			if (target == null) {
 				if (replantBareSoil(c)) return true;
 				if (forageStarterWheatSeeds(c)) return true;
@@ -621,7 +641,8 @@ public class FarmerJob implements Job {
 	}
 
 	static boolean replantSeedCheatDue(long startedAt, long now) {
-		return startedAt >= 0 && now >= startedAt && now - startedAt >= MISSING_REPLANT_SEED_CHEAT_TICKS;
+		return MISSING_REPLANT_SEED_CHEAT_TICKS > 0 && startedAt >= 0 && now >= startedAt
+			&& now - startedAt >= MISSING_REPLANT_SEED_CHEAT_TICKS;
 	}
 
 	static boolean replantBareSoilForChecks(Ctx c) {
@@ -2287,7 +2308,7 @@ public class FarmerJob implements Job {
 	}
 
 	/** Erst die gemerkten Felder pruefen (billig), sonst die Umgebung des Arbeitsplatzes absuchen. */
-	private static BlockPos find(Ctx c) {
+	static BlockPos find(Ctx c) {
 		ServerLevel level = c.level();
 		Villager v = c.v();
 		List<ZonePolicy.Zone> zones = farmZones(c.village());
@@ -2326,17 +2347,32 @@ public class FarmerJob implements Job {
 
 	/** With a food deficit a farmer delivers at once only when this many food units are carried or nothing ripe is left to harvest. */
 	private static final int DEFICIT_DEPOSIT_BATCH = 6;
+	private static final long DEFICIT_BATCH_WAIT_TICKS = 600L;
+
+	static boolean cropBatchWindowOpen(JobState state, long now, boolean foodDeficit, int carriedFood, boolean delivering) {
+		if (!foodDeficit || carriedFood <= 0 || carriedFood >= DEFICIT_DEPOSIT_BATCH) {
+			state.cropBatchStartedAt = Long.MIN_VALUE;
+			return false;
+		}
+		if (delivering) return false;
+		if (state.cropBatchStartedAt == Long.MIN_VALUE || now < state.cropBatchStartedAt) state.cropBatchStartedAt = now;
+		return now - state.cropBatchStartedAt < DEFICIT_BATCH_WAIT_TICKS;
+	}
+
 	private static final int SEED_HARVEST_BATCH = 16;
 
 	/** In a food deficit a small load stays with the farmer while ripe crops remain; a full batch or an empty field triggers the delivery. */
 	static boolean keepHarvesting(boolean foodDeficit, int carriedFood, boolean ripeCropLeft) {
-		return foodDeficit && carriedFood > 0 && carriedFood < DEFICIT_DEPOSIT_BATCH && ripeCropLeft;
+		return keepHarvesting(foodDeficit, carriedFood, ripeCropLeft, false);
 	}
 
-	private static boolean ripeCropLeft(Ctx c) {
+	static boolean keepHarvesting(boolean foodDeficit, int carriedFood, boolean ripeCropLeft, boolean delivering) {
+		return !delivering && foodDeficit && carriedFood > 0 && carriedFood < DEFICIT_DEPOSIT_BATCH && ripeCropLeft;
+	}
+
+	private static BlockPos ripeCrop(Ctx c, java.util.function.Function<Ctx, BlockPos> findCrop) {
 		BlockPos target = c.st().target;
-		if (harvestCandidate(c, farmZones(c.village()), target)) return true;
-		return find(c) != null;
+		return harvestCandidate(c, farmZones(c.village()), target) ? target : findCrop.apply(c);
 	}
 
 	private static boolean harvestCandidate(Ctx c, List<ZonePolicy.Zone> zones, BlockPos target) {

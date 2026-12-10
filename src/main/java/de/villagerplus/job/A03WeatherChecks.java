@@ -7,7 +7,6 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityTypes;
@@ -68,8 +67,8 @@ public final class A03WeatherChecks {
 			long today = Math.floorDiv(level.getOverworldClockTime(), 24_000L);
 			long previousDay = today - 1L;
 			check(Villages.ringMorningBell(level, bellRef, previousDay), "morning cue rings the village's real bell once"); checks++;
-			check(bellEntity.shaking && bellEntity.clickDirection == Direction.UP,
-				"morning cue triggers the vanilla bell animation event as well as sound"); checks++;
+			check(!bellEntity.shaking,
+				"cosmetic morning cue never starts the server-side alarm animation"); checks++;
 			check(!Villages.ringMorningBell(level, bellRef, previousDay), "repeated morning ticks do not ring twice on the same day"); checks++;
 			bellEntity.shaking = false;
 
@@ -96,8 +95,9 @@ public final class A03WeatherChecks {
 			setWeather(level, weather, false, false);
 			villager.setPos(shelterFeet.getX() + 0.5, shelterFeet.getY(), shelterFeet.getZ() + 0.5);
 			Routine.run(new Ctx(level, villager, st, memory, bellRef, start), outdoor, Phase.MORNING);
-			check(bellEntity.shaking && bellEntity.clickDirection == Direction.UP,
-				"entering the morning routine emits the real bell's vanilla animation event"); checks++;
+			check(!bellEntity.shaking && !villager.getBrain().hasMemoryValue(
+					net.minecraft.world.entity.ai.memory.MemoryModuleType.HEARD_BELL_TIME),
+				"entering the morning routine does not flag the worker to hide"); checks++;
 			check(bellEntity.getAttachedOrElse(VillagerPlus.LAST_MORNING_BELL, Long.MIN_VALUE) == today,
 				"entering the morning routine claims and rings the real village bell for the current day"); checks++;
 			check(!Villages.ringMorningBell(level, bellRef, today),

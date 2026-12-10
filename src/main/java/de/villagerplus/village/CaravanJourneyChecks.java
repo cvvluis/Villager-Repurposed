@@ -119,6 +119,7 @@ public final class CaravanJourneyChecks {
 			}
 			run.step = 3;
 			run.started = now;
+			sprintReadyJourney(level, 4000);
 			return -1;
 		}
 		var trader = level.getEntity(run.trader);
@@ -132,7 +133,8 @@ public final class CaravanJourneyChecks {
 		if (now % 200 == 0) System.out.println("CARAVAN JOURNEY tick " + now + " " + run.diag(level) + " tpos=" + trader.position());
 		if (now % 400 == 200) System.out.println("CARAVAN JOURNEY probe " + probe(level, state, trader));
 		double along = run.peer.bell().getX() - trader.getX(); // trader starts near the peer and walks west to the home depot
-		if (state.roadKey == null || along < 42 || along > 60 || run.onRoadSamples < 30) return -1;
+		if (state.roadKey == null || along < 42 || along > 60 || run.onRoadSamples < 30
+			|| !run.joinedRoad || run.roadEntryX - trader.getX() < 12.0) return -1;
 		check(run.onRoadSamples >= 20 && run.maxLateral <= 4.5,
 			"before half-way the trader stayed within " + run.maxLateral + " blocks of the paved lane over " + run.onRoadSamples + " samples"); run.checks++;
 		check(state.roadCursor >= 0 && state.roadCursor < run.roadLength, "the caravan holds a road cursor on the canonical route (" + state.roadCursor + ")"); run.checks++;
@@ -143,6 +145,7 @@ public final class CaravanJourneyChecks {
 		marker.setProperty("trader", run.trader.toString());
 		marker.setProperty("cursor", Integer.toString(state.roadCursor));
 		marker.setProperty("y0", Integer.toString(run.y0));
+		marker.setProperty("wheat", Integer.toString(homeWheat(level, run.home)));
 		write(marker);
 		level.getServer().saveEverything(true, true, true);
 		System.out.println("CARAVAN JOURNEY 1 saved: trader " + run.trader + " at " + trader.blockPosition().toShortString() + " cursor " + state.roadCursor + " tick " + now);
@@ -194,6 +197,9 @@ public final class CaravanJourneyChecks {
 		// The production reciprocal-route filter requires both depots; a stocked depot gives the trader something to trade.
 		var depot = run.home.chest(level);
 		depot.setItem(5, new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.WHEAT, 64));
+		depot.setItem(6, new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.WHEAT, 64));
+		check(homeWheat(level, run.home) > Caravan.keep(net.minecraft.world.item.Items.WHEAT),
+			"the controlled trade stock exceeds the real village wheat reserve"); run.checks++;
 		depot.setChanged();
 		run.home = reload(level, Long.toString(homeBell.asLong()));
 		run.peer = reload(level, Long.toString(peerBell.asLong()));
@@ -224,33 +230,50 @@ public final class CaravanJourneyChecks {
 			// The in-memory state is rebuilt from the persisted tags by the production adoption path (ticks later).
 			run.step = 2;
 			run.started = now;
+			sprintReadyJourney(level, 12500);
 		}
 		if (now - run.started > 12000) throw new IllegalStateException("Caravan journey 2: stalled at stage " + run.stage + ": " + run.diag(level));
 		var trader = level.getEntity(run.trader);
 		Caravan.State state = Caravan.activeStateForChecks(run.trader);
+		if ((now - run.started) % 400 == 0) {
+			System.out.println("CARAVAN JOURNEY 2 tick=" + now + " elapsed=" + (now - run.started) + " phase=" + run.stage
+				+ " " + run.diag(level) + (state == null ? "" : " originTick=" + state.born + " endpoint=" + state.spawn));
+		}
+		if (run.stage == 1 && trader == null && state == null) {
+			if (++run.missingTraderTicks >= 100) throw new IllegalStateException("Caravan vanished before trade at tick " + now
+				+ " following last live observation " + run.lastLive);
+		} else {
+			run.missingTraderTicks = 0;
+			if (run.stage == 1 && trader != null && state != null && (now - run.started) % 20 == 0) run.lastLive = run.diag(level);
+		}
 		if (run.stage == 0) {
 			if (state == null || trader == null) return -1;
 			check(state.routeBell != null && state.routeBell.asLong() == run.peer.bell().asLong() && state.roadKey != null,
 				"the restored caravan state still names its origin village and its canonical road"); run.checks++;
 			run.stage = 1;
 		}
-		if (trader == null && state != null && run.stage == 1) return -1;
 		if (run.stage == 1) {
-			if (state != null && state.traded) {
+			if (state != null && state.traded && trader != null) {
 				check(trader.blockPosition().distSqr(run.home.chestPos(level)) < 16 * 16 && trader.position().distanceTo(net.minecraft.world.phys.Vec3.atCenterOf(run.home.bell())) < 20,
 					"the trader trades at the home depot after walking the road"); run.checks++;
+				run.tradeDay = visitedDay(run.home, run.peer);
+				check(run.tradeDay >= 0 && visitedDay(run.peer, run.home) < 0
+					&& homeWheat(level, run.home) < Integer.parseInt(marker.getProperty("wheat")),
+					"arrival trades actual wheat surplus; the origin is not credited before the physical return"); run.checks++;
 				run.stage = 2;
 			}
 			return -1;
 		}
 		if (run.stage == 2) {
+			if (state != null && state.roadKey != null && trader != null && trader.getX() > run.home.bell().getX() + 24
+				&& trader.getX() < run.peer.bell().getX() - 12) run.observedReturnRoad = true;
 			if (state == null) {
 				// Cleanup removed the active state: the visit is over.
 				boolean gone = trader == null || !trader.isAlive();
 				var link = Network.of(run.peer.bellEntity()).links();
 				var homeLink = Network.of(run.home.bellEntity()).links();
-				check(gone || trader.position().distanceTo(net.minecraft.world.phys.Vec3.atCenterOf(run.peer.bell())) < 60,
-					"the caravan departs back toward its origin and is cleaned up"); run.checks++;
+				check(gone && run.observedReturnRoad && visitedDay(run.peer, run.home) == run.tradeDay,
+					"the trader walks back on the road and credits its origin before real cleanup"); run.checks++;
 				check(level.getEntitiesOfClass(Donkey.class, new AABB(run.home.bell()).inflate(200), d -> d.entityTags().contains("vp_caravan")).isEmpty(),
 					"no caravan donkey stays tagged to the finished visit"); run.checks++;
 				System.out.println("CARAVAN JOURNEY 2 links peer=" + link + " home=" + homeLink);
@@ -261,6 +284,21 @@ public final class CaravanJourneyChecks {
 			return -1;
 		}
 		return -1;
+	}
+
+	/** Cold chunk generation must run at normal speed; only sprint once the saved-world fixture is actually ready. */
+	private static void sprintReadyJourney(ServerLevel level, int ticks) {
+		if ("1".equals(System.getenv("VP_AUTOTEST_SPRINT_JOURNEY"))) level.getServer().tickRateManager().requestGameToSprint(ticks);
+	}
+
+	private static long visitedDay(VillageRef from, VillageRef to) {
+		return Network.of(from.bellEntity()).links().stream().filter(link -> link.bell().equals(to.bell()))
+			.mapToLong(TradeNetwork.Link::lastVisitDay).findFirst().orElse(-1);
+	}
+
+	private static int homeWheat(ServerLevel level, VillageRef ref) {
+		var box = ref.chest(level);
+		return box == null ? 0 : de.villagerplus.job.JobUtil.count(box, stack -> stack.is(net.minecraft.world.item.Items.WHEAT));
 	}
 
 	private static String probe(ServerLevel level, Caravan.State state, Entity trader) {
@@ -322,13 +360,17 @@ public final class CaravanJourneyChecks {
 	private static final class Run {
 		final int phase;
 		int step, stage, checks, y0, roadLength;
-		long started;
+		long started, tradeDay = -1;
+		boolean observedReturnRoad;
+		int missingTraderTicks;
+		String lastLive = "none";
 		List<ChunkPos> chunks = List.of();
 		VillageRef home, peer;
 		UUID trader;
 		final List<BlockPos> lane = new ArrayList<>();
 		int onRoadSamples;
-		double maxLateral;
+		boolean joinedRoad;
+		double roadEntryX, maxLateral;
 
 		Run(int phase, long now) { this.phase = phase; this.started = now; }
 
@@ -338,6 +380,12 @@ public final class CaravanJourneyChecks {
 			if (x > home.bell().getX() + 6 && x < peer.bell().getX() - 6) {
 				double best = Double.MAX_VALUE;
 				for (BlockPos p : lane) best = Math.min(best, Math.hypot(p.getX() + .5 - x, p.getZ() + .5 - trader.getZ()));
+				// Arrival can start outside the road. Count and bound the whole interval only after joining it.
+				if (!joinedRoad) {
+					if (best > 4.5) return;
+					joinedRoad = true;
+					roadEntryX = x;
+				}
 				maxLateral = Math.max(maxLateral, best);
 				onRoadSamples++;
 			}

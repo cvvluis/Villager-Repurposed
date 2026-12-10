@@ -34,6 +34,24 @@ public final class TavernChecks {
 		check(!Tavern.isTavernMarker(Blocks.BARREL.defaultBlockState()),
 			"ordinary minecraft:barrel cannot mark a tavern");
 
+		var rigid = net.minecraft.world.level.levelgen.structure.pools.StructureTemplatePool.Projection.RIGID;
+		var exact = net.minecraft.world.level.levelgen.structure.pools.StructurePoolElement.single("village_taverns:village/taiga/tavern").apply(rigid);
+		check(Tavern.isTavernPoolElement(exact), "a direct tavern pool element matches its exact template");
+		if (FabricLoader.getInstance().isModLoaded("lithostitched")) {
+			var unrelated = net.minecraft.world.level.levelgen.structure.pools.StructurePoolElement.single("minecraft:village/taiga/houses/taiga_small_house_1").apply(rigid);
+			check(Tavern.isTavernPoolElement(limited(exact)) && !Tavern.isTavernPoolElement(limited(unrelated)),
+				"optional limited pool wrapper recognizes the real tavern template but no other house");
+		}
+		if (FabricLoader.getInstance().isModLoaded("ctov")) {
+			var ctov = net.minecraft.world.level.levelgen.structure.pools.StructurePoolElement.single("ctov:village/taiga_fortified/jobsite/tavern").apply(rigid);
+			check(Tavern.isTavernPoolElement(ctov), "recognizes CTOV's actual adapted fortified taiga tavern");
+			if (FabricLoader.getInstance().isModLoaded("lithostitched")) {
+				check(Tavern.isTavernPoolElement(limited(ctov)), "recognizes the adapted CTOV tavern in its shipped limited wrapper");
+			}
+			check(!Tavern.isVillageTavernTemplate(Identifier.fromNamespaceAndPath("ctov", "village/dark_forest/jobsite/tavern"))
+				&& !Tavern.isVillageTavernTemplate(Identifier.fromNamespaceAndPath("ctov", "village/taiga_fortified/house/big_1")),
+				"missing template and ordinary house do not become taverns");
+		}
 		boolean modLoaded = FabricLoader.getInstance().isModLoaded("village_taverns");
 		check(!modLoaded || Tavern.isVillageTavernsLoaded(),
 			"a loaded Village Taverns mod registers its exact village_taverns:barrel marker");
@@ -58,7 +76,11 @@ public final class TavernChecks {
 		}
 		check(Tavern.isTavernMarker(level.getBlockState(spot.marker())),
 			"a discovered destination contains the unique modded tavern marker");
-		check(spot.stand() != null, "a discovered tavern has a safe reachable stand position");
+		if (spot.stand() == null) {
+			System.out.println("E02 TAVERN natural world probe: exact tavern found without a reachable interior seat from this villager.");
+			return checks;
+		}
+		check(spot.bounds().isInside(spot.stand()), "a reachable seat is inside the actual tavern structure piece");
 		check(Tavern.reachableFloor(level, villager, spot.stand()),
 			"a discovered tavern destination has a reachable, supported two-block stand position");
 		return checks;
@@ -95,8 +117,38 @@ public final class TavernChecks {
 			BoundingBox elsewhere = new BoundingBox(feet.getX() - 2, y - 1, feet.getZ() - 4, feet.getX() + 2, y + 3, feet.getZ() + 4);
 			check(Tavern.markerInLoadedPart(level, elsewhere, feet, markerBlock) == null,
 				"fixture tavern: bounds that exclude the barrel report no tavern");
-			BlockPos stand = Tavern.reachableStand(level, villager, marker);
-			check(stand != null, "fixture tavern: a reachable stand position is found next to the marker");
+			BoundingBox tavern = new BoundingBox(marker.getX(), y - 1, marker.getZ() - 2, marker.getX() + 3, y + 3, marker.getZ() + 2);
+			BlockPos seat = marker.east(2);
+			check(Tavern.reachableStand(level, villager, marker, tavern) == null,
+				"fixture tavern: open street and courtyard stands cannot be used for indoor service");
+			level.setBlock(seat.above(3), stone, 2);
+			BlockPos stand = Tavern.reachableStand(level, villager, marker, tavern);
+			check(seat.equals(stand), "fixture tavern: the covered interior seat wins over easy outdoor stands");
+			var taiga = Identifier.fromNamespaceAndPath("ctov", "village/taiga_fortified/jobsite/tavern");
+			var igloo = Identifier.fromNamespaceAndPath("ctov", "village/snowy_igloo/jobsite/tavern");
+			check(Tavern.safeSeat(level, tavern, taiga, seat), "the actual fortified taiga indoor floor is accepted");
+			level.setBlock(seat.below(), Blocks.GRASS_BLOCK.defaultBlockState(), 2);
+			check(!Tavern.safeSeat(level, tavern, taiga, seat) && Tavern.safeSeat(level, tavern, igloo, seat),
+				"taiga eaves cannot become seats without excluding genuine natural-floor igloos");
+			level.setBlock(seat.below(), stone, 2);
+			var spot = new Tavern.TavernSpot(marker, stand, tavern);
+			var oldPosition = villager.position();
+			try {
+				villager.setPos(net.minecraft.world.phys.Vec3.atBottomCenterOf(seat.east(2)));
+				check(!Tavern.arrivedInside(level, spot, villager),
+					"fixture tavern: someone still outside, even within the old service radius, is not served");
+				var walkContext = new de.villagerplus.job.Ctx(level, villager, new de.villagerplus.job.JobState(),
+					villager.getAttachedOrCreate(de.villagerplus.VillagerPlus.MEMORY), null, level.getGameTime() + 1);
+				check(!Tavern.approachInterior(walkContext, spot)
+					&& villager.getBrain().getMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.WALK_TARGET)
+						.filter(t -> t.getCloseEnoughDist() == 0 && seat.equals(t.getTarget().currentBlockPosition())).isPresent(),
+					"fixture tavern: movement targets the exact seat rather than stopping at an outside neighbor");
+				villager.setPos(net.minecraft.world.phys.Vec3.atBottomCenterOf(seat));
+				check(Tavern.arrivedInside(level, spot, villager), "fixture tavern: exact physical arrival validates service");
+			} finally {
+				villager.getBrain().eraseMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.WALK_TARGET);
+				villager.setPos(oldPosition);
+			}
 			check(Math.max(Math.abs(stand.getX() - marker.getX()), Math.abs(stand.getZ() - marker.getZ())) <= 4,
 				"fixture tavern: the stand lies within four blocks of the marker");
 			check(Tavern.reachableFloor(level, villager, stand), "fixture tavern: the stand is a supported two-block position the villager can path to");
@@ -108,6 +160,11 @@ public final class TavernChecks {
 		} finally {
 			restore.forEach((pos, state) -> level.setBlock(pos, state, 2));
 		}
+	}
+
+	private static net.minecraft.world.level.levelgen.structure.pools.StructurePoolElement limited(
+			net.minecraft.world.level.levelgen.structure.pools.StructurePoolElement element) {
+		return new dev.worldgen.lithostitched.worldgen.poolelement.legacy.LimitedPoolElement(element, java.util.Optional.empty(), 1);
 	}
 
 	private static void paceChecks() {

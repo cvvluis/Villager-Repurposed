@@ -15,12 +15,15 @@ import net.minecraft.tags.ItemTags;
 import net.minecraft.world.Container;
 import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.ai.memory.MemoryModuleType;
+import net.minecraft.world.entity.ai.memory.WalkTarget;
 import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.item.*;
 import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 
 /** Persistent shopkeeper careers, real hut construction, private stock and conserved villager-to-villager payments. */
 public final class Market {
@@ -95,21 +98,32 @@ public final class Market {
    deferPlan(ref,m,now,PLAN_RETRY_TICKS); return;
   }
   int target=targetShopCount(people.size());
-  if(!deceased && m.shops().size()>=target) { deferPlan(ref,m,now,PLAN_INTERVAL_TICKS); return; }
-
-  int professionReassignmentPopulation=professionReassignmentPopulation(m,deceased);
-  List<Villager> candidates=ownerCandidates(level,ref,people,people.size(),!deceased,deceased,
-   professionReassignmentPopulation);
-  if(candidates.isEmpty()) { deferPlan(ref,m,now,PLAN_RETRY_TICKS); return; }
   if(deceased) {
-   for(int i=0;i<m.shops().size();i++) if(m.shops().get(i).deceased()) {
-    var old=m.shops().get(i); Villager owner=candidates.getFirst();
+   List<Villager> heirs=ownerCandidates(level,ref,people,people.size(),false,true,
+    professionReassignmentPopulation(m,true));
+   for(int i=0;!heirs.isEmpty()&&i<m.shops().size();i++) if(m.shops().get(i).deceased()) {
+    var old=m.shops().get(i);
+    BlockPos stockPos=stockPos(old);
+    if(!de.villagerplus.world.LoadedColumns.ready(level,stockPos)) continue;
+    Container verifiedStock=stock(level,old);
+    // Never claim a replacement chest (even unmarked), a double chest or another block entity.
+    // Unopened stalls without stock can pass on only a still-empty, replaceable stock position.
+    if(verifiedStock==null && (old.opened()>0 || level.getBlockEntity(stockPos)!=null
+      || !level.getBlockState(stockPos).canBeReplaced())) continue;
+    Villager owner=heirs.getFirst();
     var heir=new MarketData.Shop(owner.getUUID(),old.origin(),old.facing(),old.kind(),old.progress(),old.opened(),now,old.palette(),false,0,old.sitePrepared());
     List<MarketData.Shop> replacement=new ArrayList<>(m.shops());replacement.set(i,heir);
-    var be=level.getBlockEntity(stockPos(old));if(be!=null)be.setAttached(VillagerPlus.OWNER,owner.getUUID());
+    if(verifiedStock instanceof net.minecraft.world.level.block.entity.ChestBlockEntity chest) {
+     chest.setAttached(VillagerPlus.OWNER,owner.getUUID());chest.setChanged();
+    }
     save(ref,new MarketData(m.plaza(),List.copyOf(replacement),now+PLAN_INTERVAL_TICKS,m.sales()));return;
    }
   }
+  // An unsafe inheritance must not prevent a separate, rentable stall when the village has room.
+  if(m.shops().size()>=target) { deferPlan(ref,m,now,deceased?PLAN_RETRY_TICKS:PLAN_INTERVAL_TICKS); return; }
+  List<Villager> candidates=ownerCandidates(level,ref,people,people.size(),true,false,
+   professionReassignmentPopulation(m,false));
+  if(candidates.isEmpty()) { deferPlan(ref,m,now,PLAN_RETRY_TICKS); return; }
 
   // A missing plaza must not permanently disable trade. Use the known village footprint
   // midpoint as a temporary search anchor; candidate checks still reject protected or
@@ -843,7 +857,7 @@ public final class Market {
   return new ArrayList<>(plan.values());
  }
  private static Palette palette(ServerLevel l,VillageRef r,MarketData.Shop s,Villager v) {
-  Palette p=Palette.ofIds(s.palette()); return p==null?Palette.detect(l,r.bell(),v,s.origin().asLong(),s.origin()):p;
+  Palette p=Palette.ofIds(s.palette()); return p==null?Palette.inferUnsavedLegacyPalette(l,r.bell(),v,s.origin().asLong(),s.origin()):p;
  }
 
  /** Move only identifiable pre-project shop wishes out of the legacy shared wanted list. */
@@ -883,11 +897,36 @@ public final class Market {
   updateShop(c.village(),shop.retry(c.now()+PLAN_RETRY_TICKS));
   c.st().cooldownUntil=c.now()+100;
  }
+ private record StallDebit(Container store,int slot,ItemStack original,int amount) {
+  void apply() {
+   store.setItem(slot,original.copyWithCount(original.getCount()-amount));
+   store.setChanged();
+  }
+  void refund() {
+   store.setItem(slot,original.copy());
+   store.setChanged();
+  }
+ }
+ /** Reserve exact ordinary construction items without changing their source slots. */
+ private static List<StallDebit> stallPayment(List<Container> stores,Item item,int amount) {
+  List<StallDebit> payment=new ArrayList<>(amount);
+  var components=new ItemStack(item).getComponents();
+  for(Container store:stores) for(int slot=0;slot<store.getContainerSize();slot++) {
+   ItemStack stack=store.getItem(slot);
+   if(!stack.is(item)||!stack.getComponents().equals(components)) continue;
+   int count=Math.min(amount,stack.getCount());
+   payment.add(new StallDebit(store,slot,stack.copy(),count));
+   amount-=count;
+   if(amount==0) return payment;
+  }
+  return null;
+ }
  public static boolean work(Ctx c) {
   if(c.village()==null) return false; MarketData.Shop s=shop(c.village(),c.v().getUUID()); if(s==null) return false;
   if(s.deceased() || c.now()<s.retryAt()) return false;
   Palette p=palette(c.level(),c.village(),s,c.v()); List<Step> steps=hut(s,p);
   boolean firstPaidStepAlreadyPlaced=s.progress()<0&&!steps.isEmpty()
+   &&de.villagerplus.world.LoadedColumns.ready(c.level(),steps.getFirst().pos())
    &&c.level().getBlockState(steps.getFirst().pos()).equals(
     steps.getFirst().make().apply(steps.getFirst().item()==null?Blocks.AIR:Block.byItem(steps.getFirst().item())));
   if(s.opened()==0&&s.progress()<=0&&!firstPaidStepAlreadyPlaced) {
@@ -929,6 +968,8 @@ public final class Market {
    s=s.progress(-1,c.now(),false); updateShop(c.village(),s);
   }
   if(s.opened()>0 && stock(c.level(),s)==null) {
+   if(!de.villagerplus.world.LoadedColumns.ready(c.level(),stockPos(s))
+    ||ZonePolicy.blocksWork(c.village(),stockPos(s))) return false;
    MarketDisplays.clear(c.level(),c.village().bell(),s.origin());
    if(!c.level().getBlockState(stockPos(s)).canBeReplaced()) { updateShop(c.village(),s.retry(c.now()+1200));return false; }
    for(int k=0;k<steps.size();k++) if(steps.get(k).pos().equals(stockPos(s))) {
@@ -940,12 +981,28 @@ public final class Market {
    int progress=Math.max(0,s.progress());
    Step st=steps.get(progress);
    if(!JobUtil.approach(c,counter(s),2.5)) return true;
+   if(!de.villagerplus.world.LoadedColumns.ready(c.level(),st.pos())) return false;
    var current=c.level().getBlockState(st.pos());
    var desired=st.make().apply(st.item()==null?Blocks.AIR:Block.byItem(st.item()));
-   if(!current.equals(desired)) {
-    if(!current.isAir() && !current.canBeReplaced() && !VillageStyle.natural(current)) {
+   boolean alreadyExact=current.equals(desired);
+   boolean last=progress==steps.size()-1;
+   // Exact replay is ordinarily read-only; the last cell also opens the stall and claims its stock.
+   if((!alreadyExact||last)&&ZonePolicy.blocksWork(c.village(),st.pos())) {
+    c.setActivity("wartet wegen einer Sperrzone am Marktstand");
+    c.st().cooldownUntil=c.now()+40;
+    return false;
+   }
+   // An exact-looking chest is not a receipt for a paid step. Only a marked
+   // single stock chest owned by this stall can be replayed as complete.
+   if(last&&alreadyExact&&stock(c.level(),s)==null) {
+    c.setActivity("wartet auf einen freien Warenkistenplatz");
+    c.st().cooldownUntil=c.now()+40;
+    return false;
+   }
+   if(!alreadyExact) {
+    if(current.hasBlockEntity()||!current.isAir()&&!current.canBeReplaced()&&!VillageStyle.natural(current)) {
      // A saved READY marker may resume directly at the first paid block after restart.
-     // If that still-unbuilt cell became protected in the meantime, move the unopened
+     // If that still-unbuilt cell became obstructed in the meantime, move the unopened
      // stall instead of leaving its owner retrying the same unsafe plot forever.
      if(s.opened()==0&&progress==0) {
       MarketData.Shop alternative=alternativeUnbuiltShopSite(c.level(),c.village(),s,c.now());
@@ -958,24 +1015,38 @@ public final class Market {
      c.st().cooldownUntil=c.now()+100; updateShop(c.village(),s.retry(c.now()+1200)); return false;
     }
     if(!c.level().getEntitiesOfClass(net.minecraft.world.entity.LivingEntity.class,new AABB(st.pos()),e->e.isAlive()).isEmpty()) return true;
+    List<StallDebit> payment=List.of();
     if(!st.free()) {
-     List<Container> stores=Balance.storage(c.level(),c.village());
-     if(count(stores,st.item())<st.cost()) {
+     payment=stallPayment(Balance.storage(c.level(),c.village()),st.item(),st.cost());
+     if(payment==null) {
       String wish=net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(st.item()).toString();
       c.village().data().addMarketDemand(Optional.of(s.owner()),wish,32);
       c.village().dirty();
       c.setActivity("wartet auf Ladenmaterial"); c.st().cooldownUntil=c.now()+100; return true;
      }
-     take(stores,st.item(),st.cost());
     }
-    c.level().setBlock(st.pos(),desired,3); Anim.blockPlace(c.level(),st.pos(),desired,0.8F,1.0F); JobUtil.swing(c.v()); Anim.hold(c,Items.STONE_AXE);
+    payment.forEach(StallDebit::apply);
+    boolean changed=c.level().setBlock(st.pos(),desired,3);
+    var live=c.level().getBlockState(st.pos());
+    var placedChest=last&&c.level().getBlockEntity(st.pos()) instanceof net.minecraft.world.level.block.entity.ChestBlockEntity chest
+     ?chest:null;
+    if(!changed||!live.equals(desired)||last&&placedChest==null) {
+     payment.forEach(StallDebit::refund);
+     if(!live.equals(current)) c.level().setBlock(st.pos(),current,3);
+     c.st().cooldownUntil=c.now()+40;
+     return false;
+    }
+    if(placedChest!=null) {
+     placedChest.setAttached(VillagerPlus.OWNER,s.owner());
+     placedChest.setChanged();
+    }
+    Anim.blockPlace(c.level(),st.pos(),desired,0.8F,1.0F); JobUtil.swing(c.v()); Anim.hold(c,Items.STONE_AXE);
    }
    int n=progress+1; updateShop(c.village(),s.progress(n,c.now(),n==steps.size()));
    c.village().data().removeMarketDemands(s.owner());
    c.mem().jobsDone++;
    if(n==steps.size()) {
     Journal.add(c.level(),c.village(),"Bauen",c.mem().name,KINDS[s.kind()]+" eröffnet",0);
-    var be=c.level().getBlockEntity(stockPos(s));if(be!=null) be.setAttached(VillagerPlus.OWNER,c.v().getUUID());
     JobUtil.tellNearbyPlayers(c.level(),c.v(),32,Component.translatable("message.villagerplus.market_opened",c.mem().name,KINDS[s.kind()]));
    }
    c.st().cooldownUntil=c.now()+20; return true;
@@ -1132,17 +1203,29 @@ public final class Market {
   if(seller.getTradingPlayer()!=null)seller.setTradingPlayer(null);
  }
  /** Customers visit during breaks, carrying real money and choosing goods they actually lack. */
- public static boolean visit(Ctx c) {
+ public static boolean visit(Ctx c) { return visit(c,null); }
+
+ /** A rail customer can spend only carried money, at the market beside its waiting cart. */
+ static boolean visitFromRail(Ctx c,BlockPos platform) {
+  if(c.v().isSleeping() || c.v().isNoAi() || c.v().isPassenger() || c.v().getTradingPlayer()!=null
+    || c.v().blockPosition().distSqr(platform)>100)return false;
+  return visit(c,platform);
+ }
+
+ private static boolean visit(Ctx c,BlockPos platform) {
   if(!open(c.level()) || c.village()==null || shop(c.village(),c.v().getUUID())!=null || c.now()<c.v().getAttachedOrElse(VillagerPlus.LAST_SHOP,0L)+2400)return false;
-  List<Container> funds=wallet(c.level(),c.v());if(count(funds,Items.EMERALD)==0)return false;
+  List<Container> funds=platform==null?wallet(c.level(),c.v()):List.of(c.v().getInventory());
+  if(count(funds,Items.EMERALD)==0)return false;
+  boolean blockedBuyerStand=false;
   for(MarketData.Shop s:of(c.village()).shops()) {
    if(s.deceased() || s.opened()==0 || !(c.level().getEntity(s.owner()) instanceof Villager seller)
      || seller.isBaby() || seller.isSleeping() || seller.getTradingPlayer()!=null)continue;
+   if(platform!=null && (counter(s).distSqr(platform)>100 || seller.blockPosition().distSqr(platform)>100))continue;
    Container shelf=stock(c.level(),s);if(shelf==null)continue;
    for(Item item:goods(s.kind())) {
     int shelfStock=JobUtil.count(shelf,a->a.is(item));
     if(shelfStock<1)continue;
-    int breedingShortage=s.kind()==0?Livestock.marketFeedShortage(c.level(),c.village(),c.v(),item):0;
+    int breedingShortage=platform==null && s.kind()==0?Livestock.marketFeedShortage(c.level(),c.village(),c.v(),item):0;
     int target=handTool(item)?1:4;
     if(breedingShortage==0 && count(funds,item)>=target)continue;
     if(s.kind()==0 && ((item==Items.WHEAT || item==Items.WHEAT_SEEDS) && breedingShortage==0
@@ -1152,26 +1235,52 @@ public final class Market {
     int price=handTool(item)?2:1;
     if(shelfStock<quantity || !fits(c.v().getInventory(),new ItemStack(item,quantity)))continue;
     if(count(funds,Items.EMERALD)<price)continue;
-    List<Container> proceeds=wallet(c.level(),seller);
+    List<Container> proceeds=platform==null?wallet(c.level(),seller):List.of(seller.getInventory());
     if(proceeds.stream().noneMatch(b->fits(b,new ItemStack(Items.EMERALD,price))))continue;
-    c.setActivity("kauft bei "+seller.getName().getString());
     BlockPos stand=JobUtil.sharedStandSpot(c,counter(s),seller.position(),6.0);
-    if(stand==null) { c.st().cooldownUntil=Math.max(c.st().cooldownUntil,c.now()+40); return true; }
-    if(!JobUtil.approachShared(c,stand,1.0))return true;
+    if(platform==null) {
+     if(stand==null) {
+      // The buyer stand does not depend on the goods. Do not retry this blocked stall
+      // for every item, or stop before reaching another funded, stocked stall.
+      blockedBuyerStand=true;
+      break;
+     }
+     c.setActivity("kauft bei "+seller.getName().getString());
+     if(!JobUtil.approachShared(c,stand,1.0))return true;
+    } else {
+     if(stand==null || stand.distSqr(platform)>100)continue;
+     if(c.v().position().distanceToSqr(Vec3.atBottomCenterOf(stand))>1.0) {
+      var walkTarget=c.v().getBrain().getMemory(MemoryModuleType.WALK_TARGET);
+      if(walkTarget.isPresent() && walkTarget.get().getTarget().currentBlockPosition().equals(stand))return true;
+      var path=c.v().getNavigation().createPath(stand,0);
+      if(path==null || !path.canReach())continue;
+      c.v().getBrain().setMemory(MemoryModuleType.WALK_TARGET,new WalkTarget(stand,.55F,0));
+      return true;
+     }
+    }
     if(seller.position().distanceToSqr(c.v().position())>36)continue;
-    if(!purchase(c,seller,s,item,quantity,price)) continue;
+    if(!purchase(c,seller,s,item,quantity,price,funds,proceeds))continue;
     c.v().getLookControl().setLookAt(seller,30,30);seller.getLookControl().setLookAt(c.v(),30,30);
-    Anim.hold(c,item);JobUtil.swing(c.v());JobUtil.swing(seller);
-    c.st().cooldownUntil=c.now()+60;return true;
+    if(platform==null){Anim.hold(c,item);c.st().cooldownUntil=c.now()+60;}
+    JobUtil.swing(c.v());JobUtil.swing(seller);
+    return true;
    }
+  }
+  if(blockedBuyerStand) {
+   c.setActivity("wartet auf einen freien Platz am Markt");
+   c.st().cooldownUntil=Math.max(c.st().cooldownUntil,c.now()+40);
+   return true;
   }
   return false;
  }
  /** Atomic villager-to-villager purchase using the actual private inventories and owned stall chest. */
  static boolean purchase(Ctx c,Villager seller,MarketData.Shop shop,Item item,int quantity,int price) {
+  return purchase(c,seller,shop,item,quantity,price,wallet(c.level(),c.v()),wallet(c.level(),seller));
+ }
+ private static boolean purchase(Ctx c,Villager seller,MarketData.Shop shop,Item item,int quantity,int price,
+   List<Container> buyerFunds,List<Container> sellerFunds) {
   if(quantity<=0 || price<=0 || seller==c.v() || seller.getTradingPlayer()!=null) return false;
   Container shelf=stock(c.level(),shop); if(shelf==null) return false;
-  List<Container> buyerFunds=wallet(c.level(),c.v()), sellerFunds=wallet(c.level(),seller);
   if(count(buyerFunds,Items.EMERALD)<price || count(List.of(shelf),item)<quantity
     || !fits(c.v().getInventory(),new ItemStack(item,quantity))) return false;
   boolean sellerHasRoom=sellerFunds.stream().anyMatch(box->fits(box,new ItemStack(Items.EMERALD,price)));

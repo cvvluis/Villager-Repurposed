@@ -129,6 +129,8 @@ public final class WorkBlockChecks {
 				placed.remove(found);
 			}
 
+			passed += blockedPlacement(level, ref, chestPos, table, chest, resident);
+
 			// A resident with a valid JOB_SITE memory is never touched.
 			resident.setVillagerData(resident.getVillagerData().withProfession(BuiltInRegistries.VILLAGER_PROFESSION.getOrThrow(VillagerProfession.MASON)));
 			chest.clearContent();
@@ -147,6 +149,49 @@ public final class WorkBlockChecks {
 			chest.clearContent();
 			for (int i = 0; i < chestBefore.size(); i++) chest.setItem(i, chestBefore.get(i));
 			chest.setChanged();
+		}
+	}
+
+	private static int blockedPlacement(ServerLevel level, VillageRef ref, BlockPos center, BlockPos table,
+			Container chest, Villager resident) {
+		BlockPos destination = center.east(4), wall = center.east(5), feet = center.east(6);
+		Map<BlockPos, net.minecraft.world.level.block.state.BlockState> before = new java.util.LinkedHashMap<>();
+		chest.clearContent();
+		chest.setItem(0, new ItemStack(Items.LOOM));
+		try {
+			// Only the target is a legal site. Its worker is two blocks away behind a two-high wall.
+			for (int dx = -4; dx <= 4; dx++) for (int dz = -4; dz <= 4; dz++) {
+				if (Math.max(Math.abs(dx), Math.abs(dz)) < 2) continue;
+				BlockPos pos = center.offset(dx, 0, dz);
+				if (pos.equals(table) || pos.equals(destination)) continue;
+				before.put(pos, level.getBlockState(pos));
+				level.setBlock(pos, Blocks.STONE.defaultBlockState(), 2);
+				before.put(pos.above(), level.getBlockState(pos.above()));
+				level.setBlock(pos.above(), Blocks.STONE.defaultBlockState(), 2);
+			}
+			for (BlockPos pos : List.of(wall, wall.above())) {
+				before.put(pos, level.getBlockState(pos));
+				level.setBlock(pos, Blocks.STONE.defaultBlockState(), 2);
+			}
+			before.put(destination, level.getBlockState(destination));
+			resident.teleportTo(feet.getX() + 0.5, feet.getY(), feet.getZ() + 0.5);
+			resident.getBrain().eraseMemory(MemoryModuleType.WALK_TARGET);
+			JobState state = JobManager.state(resident);
+			state.clearTarget();
+			state.cooldownUntil = 0;
+			Ctx ctx = new Ctx(level, resident, state, resident.getAttachedOrCreate(VillagerPlus.MEMORY), ref, level.getGameTime());
+			int checks = check(!Workstation.ensure(ctx, Blocks.LOOM) && level.getBlockState(destination).isAir()
+				&& chest.getItem(0).is(Items.LOOM) && chest.getItem(0).getCount() == 1
+				&& !resident.getBrain().hasMemoryValue(MemoryModuleType.WALK_TARGET),
+				"a workstation is neither placed nor charged through a closed wall, and unreachable placement yields");
+			level.setBlock(wall, Blocks.AIR.defaultBlockState(), 2);
+			level.setBlock(wall.above(), Blocks.AIR.defaultBlockState(), 2);
+			checks += check(Workstation.ensure(ctx, Blocks.LOOM) && level.getBlockState(destination).is(Blocks.LOOM)
+				&& chest.getItem(0).isEmpty(), "opening the sight line lets the nearby worker place and pay for exactly one station");
+			return checks;
+		} finally {
+			before.forEach((pos, state) -> level.setBlock(pos, state, 2));
+			chest.clearContent();
 		}
 	}
 

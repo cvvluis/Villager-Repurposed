@@ -88,6 +88,26 @@ public final class HouseTemplateChecks {
 
             HouseTemplate template = HouseTemplate.capture(level, bed.offset(1, 1, 2), bed);
             require(template != null, "compact small home with a real door and bed is accepted as a village template");
+            var choices = new HouseTemplateSelectionCache();
+            BlockPos selectionBed = bed.offset(1, 1, 2);
+            long now = level.getGameTime();
+            HouseTemplate selected = choices.get(level, selectionBed, bed, now);
+            require(selected != null && choices.get(level, selectionBed, bed, now + 30) == selected,
+                "same live village source reuses its captured house");
+            require(choices.get(level, selectionBed, bed.west(10), now + 30) != selected,
+                "another village does not reuse an observation with a different orientation hint");
+            ServerLevel nether = level.getServer().getLevel(net.minecraft.world.level.Level.NETHER);
+            require(nether != null && !de.villagerplus.world.LoadedColumns.ready(nether, selectionBed)
+                    && choices.get(nether, selectionBed, bed, now + 30) == null
+                    && !de.villagerplus.world.LoadedColumns.ready(nether, selectionBed),
+                "same coordinates in an unloaded dimension neither reuse the house nor load terrain");
+            BlockState selectionBedState = level.getBlockState(selectionBed);
+            level.setBlock(selectionBed, selectionBedState.setValue(BedBlock.OCCUPIED, true), 2);
+            require(choices.get(level, selectionBed, bed, now + 31) == selected,
+                "simply occupying the same bed does not repeat the scan");
+            level.setBlock(selectionBed, selectionBedState, 2);
+            HouseTemplate refreshed = choices.get(level, selectionBed, bed, now + 1200);
+            require(refreshed != null && refreshed != selected, "old successful observation expires");
             require(template.sizeTier() == Architect.SizeTier.COMPACT,
                 "small single-storey source homes are classified as compact templates");
 			// Seven by nine is a common generated-house footprint and guards the home-spacing fallback.
@@ -471,7 +491,7 @@ public final class HouseTemplateChecks {
 			}).max().orElse(Integer.MAX_VALUE);
 			require(furthestStep <= broadEaves.half() + 1,
 				"two-block eaves and the decorated approach stay within the site's one-block margin");
-			return 29;
+			return 34;
         } finally {
             designBefore.forEach((pos, state) -> level.setBlock(pos, state, 3));
             before.forEach((pos, state) -> level.setBlock(pos, state, 3));

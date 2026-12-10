@@ -2,6 +2,10 @@ package de.villagerplus.job;
 
 import de.villagerplus.VillagerPlus;
 import de.villagerplus.VillagerMemory;
+import de.villagerplus.Config;
+import de.villagerplus.build.Blueprints;
+import de.villagerplus.build.Built;
+import de.villagerplus.village.ZonePolicy;
 import de.villagerplus.village.VillageRef;
 import java.util.HashMap;
 import java.util.List;
@@ -26,6 +30,8 @@ public final class SurfaceStoneChecks {
 	/** Flat platform around the bell with single stone blocks standing on it, and a walled pit no walker climbs out of. */
 	public static int run(ServerLevel level, VillageRef ref, BlockPos bell) {
 		Map<BlockPos, BlockState> before = new HashMap<>();
+		var savedZones = ref.bellEntity().getAttached(VillagerPlus.ZONES);
+		var savedBuildings = ref.bellEntity().getAttached(VillagerPlus.BUILDINGS);
 		Villager worker = null;
 		int checks = 0;
 		try {
@@ -68,6 +74,14 @@ public final class SurfaceStoneChecks {
 			if (start == null) throw new IllegalStateException("SURFACE STONE CHECK FAILED: fixture pillar has no stand");
 			worker.setPos(start.getX() + .5, start.getY(), start.getZ() + .5);
 			worker.setOnGround(true);
+			for (long salt = 1; salt <= 64; salt++) {
+				var id = new java.util.UUID(0x5355524641434553L, salt);
+				long seed = ResourceYield.extractionSeed(id, p2, 0);
+				if (ResourceYield.scale(List.of(new ItemStack(Items.COBBLESTONE)), 150, seed).getFirst().getCount() == 2) {
+					worker.setUUID(id);
+					break;
+				}
+			}
 			level.addFreshEntity(worker);
 			long now = level.getGameTime() + 1_000L;
 			JobState state = new JobState();
@@ -92,19 +106,59 @@ public final class SurfaceStoneChecks {
 
 			// Real tick: nearest stone first. The worker stands at its stand, so it breaks it at once.
 			Ctx extraction = ctx(level, worker, state, memory, ref, now);
-			for (int slot = 0; slot < worker.getInventory().getContainerSize(); slot++) {
-				worker.getInventory().setItem(slot, new ItemStack(Items.COBBLESTONE, 64));
-			}
+			fillInventory(worker);
 			int previousJobs = memory.jobsDone;
-			check(!SurfaceStone.tick(extraction) && level.getBlockState(p2).is(Blocks.STONE) && memory.jobsDone == previousJobs,
-				"a full worker leaves the exposed source and successful job count intact"); checks++;
+			check(!SurfaceStone.tick(extraction) && level.getBlockState(p2).is(Blocks.STONE) && memory.jobsDone == previousJobs
+				&& p2.equals(SurfaceStone.targetFor(worker.getUUID())),
+				"a full worker leaves the exposed source and caches the originally allowed quarry target"); checks++;
 			worker.getInventory().clearContent();
+			var depot = ref.chest(level);
+			int depotCobble = JobUtil.count(depot, stack -> stack.is(Items.COBBLESTONE));
+			var zone = new ZonePolicy.Zone("surface-stone-protection", "protected", p2.getX(), p2.getZ(), p2.getX(), p2.getZ());
+			var zones = new java.util.ArrayList<>(savedZones == null ? List.<ZonePolicy.Zone>of() : savedZones);
+			zones.add(zone);
+			ref.bellEntity().setAttached(VillagerPlus.ZONES, List.copyOf(zones));
+			check(ZonePolicy.blocksWork(ref, p2) && !SurfaceStone.tick(extraction)
+				&& SurfaceStone.targetFor(worker.getUUID()) == null
+				&& noExtraction(level, p2, worker, ref, depotCobble, previousJobs)
+				&& !SurfaceStone.candidatesForTest(extraction).contains(p2),
+				"a new valid Sperrzone releases the live cached target, excludes it from sampling and prevents all extraction effects"); checks++;
+			restoreProtection(ref, savedZones, savedBuildings);
+			fillInventory(worker);
+			check(!SurfaceStone.tick(extraction) && p2.equals(SurfaceStone.targetFor(worker.getUUID())),
+				"removing the zone allows the same natural cell to be selected again"); checks++;
+			worker.getInventory().clearContent();
+
+			var buildings = new java.util.ArrayList<>(savedBuildings == null ? List.<Built>of() : savedBuildings);
+			buildings.add(new Built(Blueprints.HOUSE, p2, 0, 0, List.of(), List.of()));
+			ref.bellEntity().setAttached(VillagerPlus.BUILDINGS, List.copyOf(buildings));
+			check(!SurfaceStone.tick(extraction) && SurfaceStone.targetFor(worker.getUUID()) == null
+				&& noExtraction(level, p2, worker, ref, depotCobble, previousJobs)
+				&& !SurfaceStone.candidatesForTest(extraction).contains(p2),
+				"a newly registered building keeps both cached transactions and new searches out of its plot"); checks++;
+			restoreProtection(ref, savedZones, savedBuildings);
+			fillInventory(worker);
+			check(!SurfaceStone.tick(extraction) && p2.equals(SurfaceStone.targetFor(worker.getUUID())),
+				"after the building claim is removed the same source can be selected"); checks++;
+			worker.getInventory().clearContent();
+
+			BlockPos playerBlock = p2.above(2);
+			var oldPlayerCell = level.getBlockState(playerBlock);
+			before.putIfAbsent(playerBlock, oldPlayerCell);
+			level.setBlock(playerBlock, Blocks.OAK_PLANKS.defaultBlockState(), 2);
+			check(!SurfaceStone.tick(extraction) && SurfaceStone.targetFor(worker.getUUID()) == null
+				&& noExtraction(level, p2, worker, ref, depotCobble, previousJobs),
+				"a new man-made block beside a cached source prevents extraction before any payment or drops"); checks++;
+			level.setBlock(playerBlock, oldPlayerCell, 2);
+
 			int expectedCobble = ResourceYield.scale(extraction, p2, List.of(new ItemStack(Items.COBBLESTONE)))
 				.stream().mapToInt(ItemStack::getCount).sum();
 			boolean busy = SurfaceStone.tick(extraction);
 			check(busy && level.getBlockState(p2).isAir()
-				&& JobUtil.count(worker.getInventory(), s -> s.is(Items.COBBLESTONE)) == expectedCobble,
-				"the quarry breaks the nearest exposed stone and hands out the same scaled batch after retry"); checks++;
+				&& JobUtil.count(worker.getInventory(), s -> s.is(Items.COBBLESTONE)) == expectedCobble
+				&& (Config.RESOURCE_YIELD_PERCENT != 150 || expectedCobble == 2) && memory.jobsDone == previousJobs + 1
+				&& JobUtil.count(ref.chest(level), s -> s.is(Items.COBBLESTONE)) == depotCobble,
+				"the now-legal source really breaks once and gives the same deterministic scaled yield (two at 150 percent)"); checks++;
 			check(state.cooldownUntil == now + SurfaceStone.HAND_COOLDOWN_TICKS,
 				"without a pickaxe the break is paced by the hand cooldown"); checks++;
 
@@ -136,9 +190,30 @@ public final class SurfaceStoneChecks {
 			return checks;
 		} finally {
 			if (worker != null) worker.discard();
+			restoreProtection(ref, savedZones, savedBuildings);
 			SurfaceStone.resetMemory();
 			for (Map.Entry<BlockPos, BlockState> entry : before.entrySet()) level.setBlock(entry.getKey(), entry.getValue(), 2);
 		}
+	}
+
+	private static boolean noExtraction(ServerLevel level, BlockPos pos, Villager worker, VillageRef ref, int depotCobble, int jobs) {
+		return level.getBlockState(pos).is(Blocks.STONE) && JobUtil.count(worker.getInventory(), s -> s.is(Items.COBBLESTONE)) == 0
+			&& JobUtil.count(ref.chest(level), s -> s.is(Items.COBBLESTONE)) == depotCobble
+			&& worker.getAttachedOrCreate(VillagerPlus.MEMORY).jobsDone == jobs;
+	}
+
+	private static void fillInventory(Villager worker) {
+		for (int slot = 0; slot < worker.getInventory().getContainerSize(); slot++) {
+			worker.getInventory().setItem(slot, new ItemStack(Items.COBBLESTONE, 64));
+		}
+	}
+
+	private static void restoreProtection(VillageRef ref, List<ZonePolicy.Zone> zones, List<Built> buildings) {
+		if (zones == null) ref.bellEntity().removeAttached(VillagerPlus.ZONES);
+		else ref.bellEntity().setAttached(VillagerPlus.ZONES, zones);
+		if (buildings == null) ref.bellEntity().removeAttached(VillagerPlus.BUILDINGS);
+		else ref.bellEntity().setAttached(VillagerPlus.BUILDINGS, buildings);
+		ref.dirty();
 	}
 
 	/** A resident who needs metal but carries no pickaxe takes one from the village toolshed instead of waiting for a tool nobody hands out. */

@@ -89,6 +89,13 @@ public final class CaravanSiteChecks {
     &&Math.pow(depotStand.getX()-depotFixture.getX(),2)+Math.pow(depotStand.getZ()-depotFixture.getZ(),2)>=25
     &&Math.pow(depotStand.getX()-depotFixture.getX(),2)+Math.pow(depotStand.getZ()-depotFixture.getZ(),2)<=49,
     "merchant arrival picks a clear ground stand five to seven horizontal blocks from the depot and skips chest tops");checks++;
+   trader.setPos(depotStand.getX()+.5,depotStand.getY(),depotStand.getZ()+.5);
+   check(Caravan.reachedDepotServiceStand(trader,depotFixture,depotStand),
+    "a trader standing on the selected five-to-seven block service stand can actually open the exchange");checks++;
+   trader.setPos(depotFixture.getX()+.5,depotFixture.getY(),depotFixture.getZ()+.5);
+   check(!Caravan.reachedDepotServiceStand(trader,depotFixture,depotStand),
+    "overlapping the chest is not the selected service stand and never opens an exchange");checks++;
+   trader.setPos(at.getX()+.5,at.getY(),at.getZ()+.5);
    check(!Caravan.hasSafeTraderStand(level,trader,blockEntityFloor.above()),
     "merchant footprint rejects a block entity used as its supporting floor");checks++;
    BlockPos buildingCell=depotStand.above();

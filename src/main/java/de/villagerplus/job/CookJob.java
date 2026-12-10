@@ -3,13 +3,12 @@ package de.villagerplus.job;
 import de.villagerplus.Config;
 import de.villagerplus.build.Blueprints;
 import de.villagerplus.village.Specials;
-import java.util.List;
+import java.util.ArrayList;
 import java.util.function.Predicate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.Container;
 import net.minecraft.world.item.ItemStack;
 
 /** Cook/Chef: uses food ingredients already stored in the village pantry to make meals. */
@@ -51,10 +50,9 @@ public final class CookJob implements Job {
 		ServerLevel level = c.level();
 		BlockPos kitchen = Specials.get(c.village(), Blueprints.KITCHEN);
 		BlockPos stationAnchor = kitchen == null ? origin : kitchen;
-		List<Container> pantries = Specials.containers(level, c.village(), Blueprints.GRANARY);
+		var pantries = Specials.locatedContainers(level, c.village(), Blueprints.GRANARY);
 		if (pantries.isEmpty()) return DelightKitchenCrafting.cookInOven(c) || SmithSmelting.cook(c);
-		BlockPos cookingPot = null;
-		BlockPos cuttingBoard = null;
+		DelightKitchenCrafting.Stations stations = null;
 		boolean farmersDelight = net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("farmersdelight");
 		if (farmersDelight) {
 			Identifier potId = Identifier.parse(Blueprints.FARMERS_DELIGHT_COOKING_POT);
@@ -63,17 +61,23 @@ public final class CookJob implements Job {
 			Identifier boardId = Identifier.parse(Blueprints.FARMERS_DELIGHT_CUTTING_BOARD);
 			var board = BuiltInRegistries.BLOCK.getOptional(boardId).orElse(null);
 			if (board != null && Workstation.ensure(c, board, stationAnchor)) return true;
-			cookingPot = DelightKitchenCrafting.findStation(level, stationAnchor, potId);
-			cuttingBoard = DelightKitchenCrafting.findStation(level, stationAnchor, boardId);
+			stations = DelightKitchenCrafting.findStations(level, stationAnchor, pot, board);
 		}
 		if (Workstation.ensure(c, net.minecraft.world.level.block.Blocks.FURNACE, stationAnchor)) return true;
-		for (Container box : pantries) {
+		var shortages = new ArrayList<KitchenVessels.Need>();
+		for (var pantry : pantries) {
+			var box = pantry.container();
 			// Cooking-pot recipes produce prepared dishes even when an addon's item name
 			// does not match the vanilla meal-name heuristic (for example, "bolognese").
-			if (farmersDelight && DelightKitchenCrafting.cookFromPot(c, box, cookingPot, Meals::isFood, 24)) return true;
-			if (farmersDelight && DelightKitchenCrafting.prepareOnBoard(c, box, cuttingBoard, 64)) return true;
+			if (stations != null && DelightKitchenCrafting.cookAtPots(c, box, stations.pots(), Meals::isFood, 24, null, need -> {
+				if (shortages.size() < 8 && (shortages.isEmpty() || !shortages.getLast().pantry().equals(pantry.pos()))) {
+					shortages.add(new KitchenVessels.Need(pantry.pos(), need.sample(), need.count()));
+				}
+			})) return true;
+			if (stations != null && DelightKitchenCrafting.prepareAtBoards(c, box, stations.boards(), 64, level.getRandom(), null)) return true;
 			if (RecipeCrafting.craft(c, box, origin, stack -> Meals.isPreparedFood(level, stack), 24)) return true;
 		}
-		return DelightKitchenCrafting.cookInOven(c) || SmithSmelting.cook(c);
+		if (DelightKitchenCrafting.cookInOven(c) || SmithSmelting.cook(c)) return true;
+		return KitchenVessels.resupply(c, shortages);
 	}
 }

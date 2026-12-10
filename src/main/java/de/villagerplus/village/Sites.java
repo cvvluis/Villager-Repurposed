@@ -89,7 +89,11 @@ public final class Sites {
 			lo = Math.min(lo, g);
 			hi = Math.max(hi, g);
 		}
-		int spread = hi - lo;
+		noteGroundRelief(lo, hi);
+	}
+
+	private static void noteGroundRelief(int low, int high) {
+		int spread = high - low;
 		SCAN_REJECT[spread <= 1 ? 11 : spread == 2 ? 12 : spread == 3 ? 13 : spread <= 5 ? 14 : 15]++;
 	}
 
@@ -298,15 +302,20 @@ public final class Sites {
 			int z = around.getZ() + (int) Math.round(Math.sin(angle) * radius);
 			long column = BlockPos.asLong(x, 0, z);
 			if (visitedColumns.contains(column) || !pageColumns.add(column)) continue;
-			BlockPos probe = new BlockPos(x, around.getY(), z);
-			if (!de.villagerplus.world.LoadedColumns.ready(level, probe)) { SCAN_REJECT[1]++; continue; }
+			Integer loadedHeight = de.villagerplus.world.LoadedColumns.height(level, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+			if (loadedHeight == null) { SCAN_REJECT[1]++; continue; }
 			visitedColumns.add(column);
 			SCAN_REJECT[0]++;
-			BlockPos candidate = new BlockPos(x, de.villagerplus.world.LoadedColumns.heightOrMinY(level, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z), z);
-			if (!villageLevel(referenceY, candidate.getY())) { SCAN_REJECT[2]++; continue; }
+			int height = loadedHeight;
+			// The initial elevation test must not reject a safe terrace solely because the heightmap sees its central trunk.
+			// This is read-only and provisional: the caller still verifies the actual root, canopy and plot before use.
+			if (clearableTrees && !villageLevel(referenceY, height)) height = groundHeight(level, x, height, z);
+			if (!villageLevel(referenceY, height)) { SCAN_REJECT[2]++; continue; }
+			BlockPos candidate = new BlockPos(x, height, z);
 			if (tolerant) {
 				int base = tolerantBase(level, candidate, minX, maxX, minZ, maxZ, headroom, maxRelief, clearableTrees);
 				if (base == Integer.MIN_VALUE) continue;
+				if (clearableTrees && !villageLevel(referenceY, base)) { SCAN_REJECT[2]++; continue; }
 				candidate = new BlockPos(x, base, z);
 			} else if (!okRect(level, candidate, minX, maxX, minZ, maxZ, headroom)) {
 				continue;
@@ -338,10 +347,10 @@ public final class Sites {
 			int z = around.getZ() + (int) Math.round(Math.sin(angle) * radius);
 			long column = BlockPos.asLong(x, 0, z);
 			if (visitedColumns.contains(column) || !pageColumns.add(column)) continue;
-			BlockPos probe = new BlockPos(x, around.getY(), z);
-			if (!de.villagerplus.world.LoadedColumns.ready(level, probe)) continue;
+			Integer loadedHeight = de.villagerplus.world.LoadedColumns.height(level, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+			if (loadedHeight == null) continue;
 			visitedColumns.add(column);
-			BlockPos candidate = new BlockPos(x, de.villagerplus.world.LoadedColumns.heightOrMinY(level, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z), z);
+			BlockPos candidate = new BlockPos(x, loadedHeight, z);
 			if (!villageLevel(referenceY, candidate.getY())) continue;
 			BlockPos anchor = resolveAnchor.apply(candidate);
 			if (anchor != null) return new SearchPage(anchor, i + 1, i + 1 >= total);
@@ -412,11 +421,12 @@ public final class Sites {
 			for (int dz = minZ - 1; dz <= maxZ + 1; dz++) {
 				int x = c.getX() + dx;
 				int z = c.getZ() + dz;
-				if (!de.villagerplus.world.LoadedColumns.ready(level, new BlockPos(x, c.getY(), z))) {
+				Integer loadedHeight = de.villagerplus.world.LoadedColumns.height(level, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+				if (loadedHeight == null) {
 					SCAN_REJECT[4]++;
 					return false;
 				}
-				int h = de.villagerplus.world.LoadedColumns.heightOrMinY(level, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+				int h = loadedHeight;
 				boolean inner = dx >= minX && dx <= maxX && dz >= minZ && dz <= maxZ;
 				if (!inner) {
 					if (h > c.getY() + 1) {
@@ -785,10 +795,11 @@ public final class Sites {
 				&& Math.abs(current.getY() - goal.getY()) <= 2) return true;
 			int currentDistance = distance.get(current.asLong());
 			if (currentDistance >= WALK_BACK_REACH) continue;
+			double currentFloorTop = floorTop(level, current);
 			for (Direction direction : Direction.Plane.HORIZONTAL) {
 				int x = current.getX() + direction.getStepX();
 				int z = current.getZ() + direction.getStepZ();
-				BlockPos next = walkStep(level, x, current.getY(), z, floorTop(level, current));
+				BlockPos next = walkStep(level, x, current.getY(), z, currentFloorTop);
 				if (next == null || distance.containsKey(next.asLong())) continue;
 				distance.put(next.asLong(), currentDistance + 1);
 				queue.addLast(next);
@@ -944,36 +955,49 @@ public final class Sites {
 		int w = maxX - minX + 1;
 		int d = maxZ - minZ + 1;
 		int[] heights = new int[w * d];
+		int low = Integer.MAX_VALUE, base = Integer.MIN_VALUE;
 		int n = 0;
 		for (int dx = minX; dx <= maxX; dx++) {
 			for (int dz = minZ; dz <= maxZ; dz++) {
 				int x = c.getX() + dx;
 				int z = c.getZ() + dz;
-				if (!de.villagerplus.world.LoadedColumns.ready(level, new BlockPos(x, c.getY(), z))) {
+				Integer surface = de.villagerplus.world.LoadedColumns.height(level, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+				if (surface == null) {
 					SCAN_REJECT[4]++;
 					return Integer.MIN_VALUE;
 				}
-				int surface = de.villagerplus.world.LoadedColumns.heightOrMinY(level, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
-				heights[n++] = clearableTrees ? groundHeight(level, x, surface, z) : surface;
+				int height = clearableTrees ? groundHeight(level, x, surface, z) : surface;
+				heights[n++] = height;
+				low = Math.min(low, height);
+				base = Math.max(base, height);
 			}
 		}
-		int[] sorted = heights.clone();
-		java.util.Arrays.sort(sorted);
-		// Bauhoehe = hoechster Punkt der Flaeche; nur ein Block darf aufgefuellt werden.
-		int base = sorted[sorted.length - 1];
-		if (base - sorted[0] > maxRelief) {
+		// Bauhoehe = hoechster Punkt der Flaeche; nur bis zur gewaehlten Toleranz wird aufgefuellt.
+		if (base - low > maxRelief) {
 			SCAN_REJECT[6]++;
-			classifyRelief(level, c, minX, maxX, minZ, maxZ);
+			if (clearableTrees) {
+				// The first pass already measured the soil beneath tree trunks.
+				noteGroundRelief(low, base);
+			} else {
+				// Keep the diagnostic's tree-adjusted spread without re-reading heightmaps.
+				int groundLow = Integer.MAX_VALUE, groundHigh = Integer.MIN_VALUE;
+				n = 0;
+				for (int dx = minX; dx <= maxX; dx++) {
+					for (int dz = minZ; dz <= maxZ; dz++) {
+						int ground = groundHeight(level, c.getX() + dx, heights[n++], c.getZ() + dz);
+						groundLow = Math.min(groundLow, ground);
+						groundHigh = Math.max(groundHigh, ground);
+					}
+				}
+				noteGroundRelief(groundLow, groundHigh);
+			}
 			return Integer.MIN_VALUE;
 		}
 		n = 0;
 		for (int dx = minX; dx <= maxX; dx++) {
 			for (int dz = minZ; dz <= maxZ; dz++) {
+				// Every loaded column is already within maxRelief of the maximum.
 				int h = heights[n++];
-				if (Math.abs(h - base) > maxRelief) {
-					SCAN_REJECT[6]++;
-					return Integer.MIN_VALUE;
-				}
 				int x = c.getX() + dx;
 				int z = c.getZ() + dz;
 				BlockPos ground = new BlockPos(x, h - 1, z);

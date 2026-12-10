@@ -22,6 +22,7 @@ import net.minecraft.world.level.block.LeavesBlock;
 public final class RoadClearingChecks {
  private RoadClearingChecks() { }
  public static int run(ServerLevel level,BlockPos at) {
+  int separationChecks=protectionSeams(level);
   level.getChunkAt(at);
   int groundY=level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,at.getX(),at.getZ())-1;
   at=new BlockPos(at.getX(),groundY+1,at.getZ());
@@ -126,12 +127,113 @@ public final class RoadClearingChecks {
    check(soft!=null&&soft.next()!=null&&soft.next().removal().is(Blocks.SHORT_GRASS),"wild vegetation becomes an animated removal task");checks++;
    level.setBlock(plant,Blocks.OAK_PLANKS.defaultBlockState(),3);
    check(!Roads.repairable(level,soft.next()),"changed target invalidates removal rather than breaking new construction");checks++;
-   return checks;
+   BlockPos snow=at.offset(38,0,10);
+   var thin=Blocks.SNOW.defaultBlockState();
+   var deep=thin.setValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS,2);
+   for(int dx=-5;dx<=5;dx++)for(int dz=-5;dz<=5;dz++) {
+    BlockPos feet=snow.offset(dx,0,dz);
+    level.setBlock(feet.below(),Blocks.GRASS_BLOCK.defaultBlockState(),3);
+    level.setBlock(feet.above(),Blocks.AIR.defaultBlockState(),3);
+    level.setBlock(feet,thin,3);
+   }
+   var snowy=RoadClearing.column(level,ref,snow.getX(),snow.getZ(),new HashMap<>(),"snow-covered");
+   check(snowy!=null&&snowy.next()!=null&&snowy.next().ground().equals(snow)
+     &&!snowy.next().worksite().equals(snow)&&level.getBlockState(snowy.next().worksite()).equals(thin)
+     &&RoadClearing.validTask(level,snowy.next()),
+    "a fully snow-covered ground admits a neighboring collision-free thin-snow stance without standing on the clearing target");checks++;
+   level.setBlock(snowy.next().worksite(),deep,3);
+   check(!RoadClearing.validTask(level,snowy.next())&&level.getBlockState(snow).equals(thin),
+    "deeper snow invalidates a chosen stance without mutating the clearing target");checks++;
+   for(int dx=-5;dx<=5;dx++)for(int dz=-5;dz<=5;dz++) {
+    BlockPos feet=snow.offset(dx,0,dz);
+    if(!feet.equals(snow))level.setBlock(feet,deep,3);
+   }
+   check(RoadClearing.column(level,ref,snow.getX(),snow.getZ(),new HashMap<>(),"deep-snow")==null,
+    "deep snow cannot substitute for a safe work stance");checks++;
+   level.setBlock(snow.east(),Blocks.BARREL.defaultBlockState(),3);
+   level.setBlock(snow.west(),thin,3);
+   check(RoadClearing.column(level,ref,snow.getX(),snow.getZ(),new HashMap<>(),"protected-snow")==null
+     &&level.getBlockState(snow.east()).is(Blocks.BARREL),
+    "a protected adjacent container still prevents road clearing");checks++;
+   return checks+separationChecks;
   } finally {
    if(v!=null){Anim.cancelBreaking(v);v.discard();}
    restore(level,before);
   }
  }
+ /** Exercise the real protection scan via the soft-obstacle validation, with no route-capture side effects. */
+ private static int protectionSeams(ServerLevel level) {
+  int y=level.getMaxY()-36;
+  return protectionSeam(level,new BlockPos(16,y,16),true)
+   +protectionSeam(level,new BlockPos(-16,y,-16),true)
+   +protectionSeam(level,new BlockPos(8,level.getMaxY()-3,8),false);
+ }
+ private static int protectionSeam(ServerLevel level,BlockPos root,boolean testWholeY) {
+  // All touched seam chunks are intentionally ready. This is not a missing-chunk fixture.
+  for(int x=(root.getX()-3)>>4;x<=(root.getX()+3)>>4;x++)
+   for(int z=(root.getZ()-3)>>4;z<=(root.getZ()+3)>>4;z++)
+    level.getChunkAt(new BlockPos(x<<4,root.getY(),z<<4));
+  int ceiling=Math.min(level.getMaxY(),root.getY()+33);
+  for(BlockPos pos:BlockPos.betweenClosed(root.offset(-3,-2,-3),new BlockPos(root.getX()+3,ceiling,root.getZ()+3))) {
+   check(de.villagerplus.world.LoadedColumns.ready(level,pos)&&level.getBlockState(pos).isAir()
+    &&level.getBlockEntity(pos)==null,"unused elevated protection seam fixture at "+pos);
+  }
+  BlockPos stand=root.east();
+  Map<BlockPos,BlockState> changed=new LinkedHashMap<>();
+  try {
+   seamPut(level,changed,stand.below(),Blocks.STONE.defaultBlockState());
+   var fern=Blocks.FERN.defaultBlockState();
+   seamPut(level,changed,root,fern);
+   var task=new Roads.Repair(root,Blocks.AIR.defaultBlockState(),stand,false,fern,null);
+   check(RoadClearing.validTask(level,task),"clean signed seam/upper build boundary should not protect fern at "+root);
+   int tests=1;
+   List<BlockPos> corners=testWholeY
+    ?List.of(root.offset(-2,-1,-2),root.offset(-2,32,2),root.offset(2,32,-2),root.offset(2,32,2))
+    :List.of(root.offset(2,1,-2));
+   for(BlockPos corner:corners) {
+    seamPut(level,changed,corner,Blocks.OAK_PLANKS.defaultBlockState());
+    check(!RoadClearing.validTask(level,task),"inclusive protection corner "+corner+" relative to "+root);
+    level.setBlock(corner,changed.get(corner),2);
+    tests++;
+   }
+   for(BlockPos outside:List.of(root.east(3),root.west(3),root.north(3),root.south(3),root.below(2))) {
+    seamPut(level,changed,outside,Blocks.OAK_PLANKS.defaultBlockState());
+    check(RoadClearing.validTask(level,task),"excluded protection edge "+outside+" relative to "+root);
+    level.setBlock(outside,changed.get(outside),2);
+    tests++;
+   }
+   if(testWholeY) {
+    BlockPos outside=root.above(33);
+    seamPut(level,changed,outside,Blocks.OAK_PLANKS.defaultBlockState());
+    check(RoadClearing.validTask(level,task),"just above inclusive protection ceiling "+outside);
+    level.setBlock(outside,changed.get(outside),2);
+    tests++;
+   }
+   BlockPos n=root.offset(-2,1,1);
+   for(var block:List.of(Blocks.BARREL,Blocks.FARMLAND,Blocks.OAK_FENCE,Blocks.OAK_STAIRS,Blocks.OAK_SLAB)) {
+    seamPut(level,changed,n,block.defaultBlockState());
+    check(!RoadClearing.validTask(level,task),"real "+block+" protects inside signed seam at "+n);
+    level.removeBlockEntity(n);
+    level.setBlock(n,changed.get(n),2);
+    tests++;
+   }
+   check(RoadClearing.validTask(level,task),"clearing protection is recomputed after fixture edits at "+root);
+   return tests+1;
+  } finally {
+   for(var entry:new java.util.ArrayList<>(changed.entrySet()).reversed()) {
+    level.removeBlockEntity(entry.getKey());
+    level.setBlock(entry.getKey(),entry.getValue(),2);
+    level.getPathTypeCache().invalidate(entry.getKey());
+   }
+  }
+ }
+ private static void seamPut(ServerLevel level,Map<BlockPos,BlockState> changed,BlockPos pos,BlockState state) {
+  var before=level.getBlockState(pos);
+  check(before.isAir()&&level.getBlockEntity(pos)==null,"protection seam never overwrites existing terrain at "+pos);
+  changed.putIfAbsent(pos,before);
+  check(level.setBlock(pos,state,2),"place physical protection seam block "+pos);
+ }
+
  private static Map<BlockPos,Cell> capture(ServerLevel level,BlockPos at,int y) {
   Map<BlockPos,Cell> before=new LinkedHashMap<>();
   for(int x=at.getX()-2;x<=at.getX()+45;x++)for(int z=at.getZ()-8;z<=at.getZ()+18;z++)

@@ -56,7 +56,7 @@ public final class CivicCenterChecks {
             int layoutChecks = checkBroadPlazaLayout(center);
             int details = decorateWithoutFountain(level, ref, center.offset(40, 0, 0));
             int compactCenter = checkCompactCenterAccessibility(level, ref, center.offset(0, 0, 30));
-            return 2 + expansionChecks + layoutChecks + details + compactCenter;
+            return 2 + expansionChecks + layoutChecks + details + compactCenter + checkSavedDepotResolution();
         } finally {
             ref.data().chest = originalChest;
             ref.data().extra.board = originalBoard;
@@ -70,6 +70,32 @@ public final class CivicCenterChecks {
                 }
             });
         }
+    }
+
+    /** Cold chunk readiness must not turn a remembered public depot into a replacement search. */
+    private static int checkSavedDepotResolution() {
+        BlockPos anchor = new BlockPos(15, 70, 0), mate = anchor.east();
+        var facing = net.minecraft.core.Direction.NORTH;
+        var left = net.minecraft.world.level.block.state.properties.ChestType.LEFT;
+        var right = net.minecraft.world.level.block.state.properties.ChestType.RIGHT;
+        var type = net.minecraft.world.level.block.ChestBlock.TYPE;
+        var chest = Blocks.CHEST.defaultBlockState().setValue(net.minecraft.world.level.block.ChestBlock.FACING, facing);
+        var visited = new ArrayList<BlockPos>();
+        require(Villages.centerChestChunkPending(anchor, p -> { visited.add(p); return null; })
+            && visited.equals(List.of(anchor)), "unloaded saved centre retains the anchor without probing a guessed neighbour");
+        visited.clear();
+        require(Villages.centerChestChunkPending(anchor, p -> { visited.add(p); return p.equals(anchor) ? chest.setValue(type,left) : null; })
+            && visited.equals(List.of(anchor,mate)), "only the connected unloaded half defers replacement");
+        require(Villages.centerChestChunkPending(mate, p -> p.equals(mate) ? chest.setValue(type,right) : null),
+            "stored right half also preserves its opposite unloaded connection");
+        require(!Villages.centerChestChunkPending(anchor, p -> Blocks.AIR.defaultBlockState()),
+            "a fully read missing anchor still permits regular centre recovery");
+        require(!Villages.centerChestChunkPending(anchor, p -> p.equals(anchor) ? chest.setValue(type,left) : Blocks.AIR.defaultBlockState()),
+            "a definitely broken linked half still permits regular centre recovery");
+        visited.clear();
+        require(!Villages.centerChestChunkPending(anchor, p -> { visited.add(p); return chest; })
+            && visited.equals(List.of(anchor)), "a loaded single chest does not check unrelated columns");
+        return 6;
     }
 
     /** G10: the central plaza/town-hall search leaves the prepared house expansion pad free (no chunk loads, saved state restored). */

@@ -4,6 +4,7 @@ import com.mojang.serialization.Codec;
 import com.mojang.serialization.codecs.RecordCodecBuilder;
 import de.villagerplus.VillagerPlus;
 import de.villagerplus.build.Blueprints;
+import de.villagerplus.job.Ctx;
 import de.villagerplus.job.JobManager;
 import de.villagerplus.job.JobState;
 import java.util.*;
@@ -463,7 +464,13 @@ public final class RailTransport {
                     return;
                 }
                 if (!trip.toOther()) {
-                    if (!state.visiting() || now < state.visitUntil()) return;
+                    if (!state.visiting()) return;
+                    if (now < state.visitUntil()) {
+                        if (now % 10 == 0 && state.visitUntil() - now > 40)
+                            Market.visitFromRail(new Ctx(level, rider, JobManager.state(rider),
+                                rider.getAttachedOrCreate(VillagerPlus.MEMORY), local, now), trip.otherRail());
+                        return;
+                    }
                     if (rider.distanceToSqr(cart) > 4) {
                         rider.getNavigation().moveTo(cart, .65);
                         rider.getBrain().setMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.WALK_TARGET,

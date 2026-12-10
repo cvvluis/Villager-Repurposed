@@ -217,7 +217,16 @@ public final class SmithAnvilChecks {
 			"B01 stages the actual loaded brewing stand recipe ingredients from communal stock");
 		var brewingInput = RecipeCrafting.inputFor(brewingRecipe, chest, level);
 		int brewingOutputCount = brewingInput == null ? 0 : brewingRecipe.assemble(brewingInput).getCount();
-		Villager smith = villager(level, nearTable.east(), spawned);
+		// This fixture sits high in the air; the radius-2+ placement ring does
+		// not prepare the stand between the table at chest-2 and the chest.
+		BlockPos craftStand = nearTable.east();
+		remember(level, oldBlocks, craftStand.below());
+		remember(level, oldBlocks, craftStand);
+		remember(level, oldBlocks, craftStand.above());
+		level.setBlock(craftStand.below(), Blocks.STONE.defaultBlockState(), 3);
+		level.setBlock(craftStand, Blocks.AIR.defaultBlockState(), 3);
+		level.setBlock(craftStand.above(), Blocks.AIR.defaultBlockState(), 3);
+		Villager smith = villager(level, craftStand, spawned);
 		JobState state = JobManager.state(smith);
 		var memory = smith.getAttachedOrCreate(VillagerPlus.MEMORY);
 		boolean progressed = false;

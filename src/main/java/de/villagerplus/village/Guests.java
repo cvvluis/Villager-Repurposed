@@ -25,6 +25,7 @@ import net.minecraft.world.entity.npc.villager.VillagerProfession;
 import net.minecraft.world.entity.npc.villager.VillagerType;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.block.entity.BellBlockEntity;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
 import net.minecraft.world.phys.AABB;
 
@@ -35,20 +36,30 @@ import net.minecraft.world.phys.AABB;
  */
 public final class Guests {
 	public static final String TAG = "vp_guest";
+	/** A blocked approach must not keep the destination occupied forever. */
+	static final long ARRIVAL_TIMEOUT_TICKS = 6000L;
 
 	static final class State {
 		final GlobalPos destination;
 		final BlockPos spawn;
 		final String home;
 		final Network.GuestOrigin origin;
+		private final long spawnedAt;
 		boolean arrived;
 		long leaveAt;
 
-		State(GlobalPos destination, BlockPos spawn, String home, Network.GuestOrigin origin) {
+		State(GlobalPos destination, BlockPos spawn, String home, Network.GuestOrigin origin, long spawnedAt) {
 			this.destination = destination;
 			this.spawn = spawn;
 			this.home = home;
 			this.origin = origin;
+			this.spawnedAt = spawnedAt;
+		}
+
+		boolean arrivalExpired(long now) {
+			if (arrived) return false;
+			long age = now - spawnedAt;
+			return now < spawnedAt || age < 0 || age >= ARRIVAL_TIMEOUT_TICKS;
 		}
 	}
 
@@ -133,7 +144,7 @@ public final class Guests {
 			guest.addTag(TAG);
 			guest.setCustomName(Component.literal("Gast aus " + town));
 			guest.setCustomNameVisible(false);
-			ACTIVE.put(guest.getUUID(), new State(destination, at, town, origin));
+			ACTIVE.put(guest.getUUID(), new State(destination, at, town, origin, level.getGameTime()));
 			spawned++;
 		}
 		if (spawned > 0) {
@@ -173,7 +184,7 @@ public final class Guests {
 			guest.addTag(TAG);
 			guest.setCustomName(Component.literal("Gast aus " + fromName));
 			guest.setCustomNameVisible(false);
-			ACTIVE.put(guest.getUUID(), new State(destination, at, fromName, origin));
+			ACTIVE.put(guest.getUUID(), new State(destination, at, fromName, origin, level.getGameTime()));
 			spawned++;
 		}
 		return spawned;
@@ -191,6 +202,12 @@ public final class Guests {
 			if (!s.destination.dimension().equals(level.dimension())) continue;
 			BlockPos bell = s.destination.pos();
 			Entity ent = level.getEntity(e.getKey());
+			if (s.arrivalExpired(now)) {
+				// Do not load an expired traveler. Any later loaded orphan is discarded by onLoad.
+				if (ent instanceof Villager guest && isGuest(guest)) guest.discard();
+				remove.add(e.getKey());
+				continue;
+			}
 			if (!(ent instanceof Villager guest) || !guest.isAlive()) {
 				if (ent == null && !de.villagerplus.world.LoadedColumns.ready(level, bell)) {
 					continue;
@@ -199,7 +216,7 @@ public final class Guests {
 				continue;
 			}
 			var be = de.villagerplus.world.LoadedColumns.ready(level, bell) ? level.getBlockEntity(bell) : null;
-			if (be == null) {
+			if (!(be instanceof BellBlockEntity)) {
 				continue;
 			}
 			VillageRef ref = new VillageRef(bell, be.getAttachedOrCreate(VillagerPlus.VILLAGE), be);
@@ -224,7 +241,12 @@ public final class Guests {
 	}
 
 	static boolean arrive(ServerLevel level, VillageRef ref, Villager guest, BlockPos goal, State state, long now) {
-		if (state.arrived || !guest.isAlive() || !isGuest(guest) || guest.blockPosition().distSqr(goal) > 64.0) return false;
+		if (state.arrived || state.arrivalExpired(now) || !guest.isAlive() || !isGuest(guest)
+			|| guest.blockPosition().distSqr(goal) > 64.0 || !state.destination.dimension().equals(level.dimension())
+			|| !state.destination.pos().equals(ref.bell()) || !(ref.bellEntity() instanceof BellBlockEntity)
+			|| !de.villagerplus.world.LoadedColumns.ready(level, ref.bell())
+			|| level.getBlockEntity(ref.bell()) != ref.bellEntity()) return false;
+		if (!goal.equals(java.util.Objects.requireNonNullElse(ref.chestPos(level), ref.bell()))) return false;
 		state.arrived = true;
 		state.leaveAt = now + 8000L;
 		Network.recordGuestContact(level, ref, state.origin);

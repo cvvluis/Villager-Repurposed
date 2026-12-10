@@ -5,12 +5,14 @@ import de.villagerplus.Config;
 import de.villagerplus.job.Ctx;
 import de.villagerplus.job.JobManager;
 import de.villagerplus.job.JobUtil;
+import de.villagerplus.net.SetZone;
 import de.villagerplus.village.Anchor;
 import de.villagerplus.village.Development;
 import de.villagerplus.village.VillageData;
 import de.villagerplus.village.VillageExtent;
 import de.villagerplus.village.VillageRef;
 import de.villagerplus.village.VillageStyle;
+import de.villagerplus.village.ZonePolicy;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -54,6 +56,7 @@ public final class WallConstructionChecks {
 		var buildings = ref.bellEntity().getAttached(VillagerPlus.BUILDINGS);
 		var demolition = ref.bellEntity().getAttached(VillagerPlus.DEMOLITION);
 		var construction = ref.bellEntity().getAttached(VillagerPlus.CONSTRUCTION);
+		var zones = ref.bellEntity().getAttached(VillagerPlus.ZONES);
 		var oldLager=d.extra.lager;var oldMore=new ArrayList<>(d.extra.lagerMore);var oldChests=new ArrayList<>(d.extra.lagerChests);
 		Container box=ref.chest(level);if(box==null)throw new IllegalStateException("WALL CHECK FAILED: missing fixture chest");
 		List<ItemStack> stock=new ArrayList<>();for(int i=0;i<box.getContainerSize();i++)stock.add(box.getItem(i).copy());
@@ -107,7 +110,18 @@ public final class WallConstructionChecks {
 			long now=level.getGameTime()+1;d.planType=Blueprints.WALL;d.planOrigin=Optional.of(ref.bell());d.planVariant=radius;d.planStep=cursor;d.planProgress=now;
 			d.wanted.clear();d.claimPlanBuilder(worker.getUUID());
 			Ctx c=new Ctx(level,worker,JobManager.state(worker),worker.getAttachedOrCreate(VillagerPlus.MEMORY),ref,now);
-			int cost=(int)(a.stream().filter(Wall.Cell::paid).count()+b.stream().filter(Wall.Cell::paid).count());
+			// Leave the fence as the only unmatched cell at these X/Z coordinates; otherwise a
+			// paid cell could trigger the zone check and hide an unpaid-cell regression.
+			Wall.Cell fence = a.stream().filter(cell -> !cell.paid() && cell.state().is(Blocks.OAK_FENCE)).findFirst().orElseThrow();
+			int zoneX = fence.pos().getX(), zoneZ = fence.pos().getZ();
+			for (Wall.Cell cell : a) {
+				if (cell.paid() && cell.pos().getX() == zoneX && cell.pos().getZ() == zoneZ) {
+					world.putIfAbsent(cell.pos(), level.getBlockState(cell.pos()));
+					level.setBlock(cell.pos(), cell.state(), FLAGS);
+				}
+			}
+			int cost = (int) java.util.stream.Stream.concat(a.stream(), b.stream()).filter(Wall.Cell::paid)
+				.filter(cell -> !Wall.matches(cell, level.getBlockState(cell.pos()))).count();
 			VillageRef assigned=de.villagerplus.village.Villages.find(level,worker);
 			check(d.planBuilder().filter(worker.getUUID()::equals).isPresent()&&assigned!=null&&assigned.bell().equals(ref.bell()),
 				"paid wall transaction fixture is bound to its assigned plan owner");passed++;
@@ -121,7 +135,42 @@ public final class WallConstructionChecks {
 			boolean ownerAway=de.villagerplus.village.Expedition.isAway(worker),ownerPassenger=de.villagerplus.village.RailTransport.isPassenger(worker);
 			boolean ownerHasShop=de.villagerplus.village.Market.shop(ref,worker.getUUID())!=null;
 			String assignedVillage=assigned==null?"null":assigned.bell().toShortString();
-			boolean tickResult=Builder.tick(c,true);
+			Map<BlockPos, BlockState> beforeProtection = new LinkedHashMap<>();
+			for (Wall.Cell cell : a) beforeProtection.put(cell.pos(), level.getBlockState(cell.pos()));
+			for (Wall.Cell cell : b) beforeProtection.put(cell.pos(), level.getBlockState(cell.pos()));
+			check(cost > 0 && !Wall.matches(fence, level.getBlockState(fence.pos())) && a.stream()
+				.filter(cell -> !cell.equals(fence) && cell.pos().getX() == zoneX && cell.pos().getZ() == zoneZ)
+				.allMatch(cell -> Wall.matches(cell, level.getBlockState(cell.pos()))),
+				"the saved wall column needs paid blocks outside the protected footprint and only an unpaid fence inside");passed++;
+			// A worker cannot build from a now protected standing area, even if the wall cells themselves are clear.
+			var tangent = in.getClockWise();
+			int tx = Math.abs(tangent.getStepX()) * 2, tz = Math.abs(tangent.getStepZ()) * 2;
+			SetZone protectStand = new SetZone(ref.bell(), standX - tx, standZ - tz, standX + tx, standZ + tz, "protected", false);
+			check(ZonePolicy.actionFailure(ref, protectStand) == null && ZonePolicy.apply(ref, protectStand),
+				"the live work-stand protection covers the preferred floor and bounded alternates");passed++;
+			var standZone = ref.bellEntity().getAttachedOrElse(VillagerPlus.ZONES, List.of()).getLast().id();
+			check(Builder.tick(c, true) && d.planStep == cursor
+				&& JobUtil.count(box, stack -> stack.is(Items.COBBLESTONE)) == 192
+				&& beforeProtection.entrySet().stream().allMatch(entry -> level.getBlockState(entry.getKey()).equals(entry.getValue())),
+				"an unavailable protected work stand leaves the resident, cursor and paid wall unchanged");passed++;
+			check(ZonePolicy.apply(ref, new SetZone(ref.bell(), standX, standZ, standX, standZ, standZone, true)),
+				"removing work-stand protection restores ordinary access");passed++;
+			// Execute the same saved order under an unpaid fence-specific live protection rule.
+			SetZone add = new SetZone(ref.bell(), zoneX, zoneZ, zoneX, zoneZ, "protected", false);
+			check(ZonePolicy.actionFailure(ref, add) == null && ZonePolicy.apply(ref, add) && ZonePolicy.blocksWork(ref, fence.pos()),
+				"the server accepts a new Sperrzone over the pending fence");passed++;
+			String fixtureZone = ref.bellEntity().getAttachedOrElse(VillagerPlus.ZONES, List.of()).getLast().id();
+			boolean waited = Builder.tick(c, true);
+			var blockedProject = d.buildProjects.stream().filter(project -> project.active() && project.type().equals(Blueprints.WALL)).findFirst();
+			check(waited && d.planStep == cursor && blockedProject.filter(project -> project.step() == cursor).isPresent()
+				&& d.wanted.isEmpty() && JobUtil.count(box, stack -> stack.is(Items.COBBLESTONE)) == 192
+				&& beforeProtection.entrySet().stream().allMatch(entry -> level.getBlockState(entry.getKey()).equals(entry.getValue())),
+				"an unmatched protected unpaid fence blocks both writes and charges, preserving the saved project cursor");passed++;
+			SetZone remove = new SetZone(ref.bell(), zoneX, zoneZ, zoneX, zoneZ, fixtureZone, true);
+			check(ZonePolicy.apply(ref, remove) && !ZonePolicy.blocksWork(ref, fence.pos()), "removing the Sperrzone frees the same wall footprint");passed++;
+			boolean tickResult=Builder.tick(new Ctx(level,worker,c.st(),c.mem(),ref,now+20),true);
+			check(d.buildProject(blockedProject.orElseThrow().origin()).filter(project -> project.step() == cursor+2).isPresent(),
+				"the same project resumes after the protection retry without resetting its cursor");passed++;
 			boolean firstFinished=Builder.columnIntact(level,ref.bell(),style,radius,cursor);
 			boolean secondFinished=Builder.columnIntact(level,ref.bell(),style,radius,cursor+1);
 			int remainingStone=JobUtil.count(box,s->s.is(Items.COBBLESTONE));
@@ -177,6 +226,7 @@ public final class WallConstructionChecks {
 			if(buildings==null)ref.bellEntity().removeAttached(VillagerPlus.BUILDINGS);else ref.bellEntity().setAttached(VillagerPlus.BUILDINGS,buildings);
 			if(demolition==null)ref.bellEntity().removeAttached(VillagerPlus.DEMOLITION);else ref.bellEntity().setAttached(VillagerPlus.DEMOLITION,demolition);
 			if(construction==null)ref.bellEntity().removeAttached(VillagerPlus.CONSTRUCTION);else ref.bellEntity().setAttached(VillagerPlus.CONSTRUCTION,construction);
+			if(zones==null)ref.bellEntity().removeAttached(VillagerPlus.ZONES);else ref.bellEntity().setAttached(VillagerPlus.ZONES,zones);
 			ref.dirty();
 		}
 	}
@@ -262,8 +312,8 @@ public final class WallConstructionChecks {
 			box.clearContent();for(int i=0;i<3;i++)box.setItem(i,new ItemStack(Items.COBBLESTONE,64));
 			long now=level.getGameTime()+200;
 			Ctx c=new Ctx(level,worker,JobManager.state(worker),worker.getAttachedOrCreate(VillagerPlus.MEMORY),ref,now);
-			var start=Builder.class.getDeclaredMethod("startWall",Ctx.class,VillageRef.class,Container.class,List.class);start.setAccessible(true);
-			check((boolean)start.invoke(null,c,ref,box,List.of(worker))&&ref.data().planType.equals(Blueprints.WALL)
+			var start=Builder.class.getDeclaredMethod("startWall",Ctx.class,VillageRef.class,Container.class);start.setAccessible(true);
+			check((boolean)start.invoke(null,c,ref,box)&&ref.data().planType.equals(Blueprints.WALL)
 				&&ref.data().planVariant==expandedRadius&&ref.data().planStep==0&&ref.data().wallBuilt,
 				"growth starts a persisted outer-ring cursor while the completed inner wall remains built");passed++;
 			// startWall writes only the legacy view (inside a real tick the project is persisted from it); let the next tick migrate it.
@@ -357,7 +407,7 @@ public final class WallConstructionChecks {
 
 			box.clearContent();for(int i=0;i<3;i++)box.setItem(i,new ItemStack(Items.COBBLESTONE,64));
 			long restartAt=now+1000;
-			check((boolean)start.invoke(null,new Ctx(level,worker,c.st(),c.mem(),ref,restartAt),ref,box,List.of(worker))
+			check((boolean)start.invoke(null,new Ctx(level,worker,c.st(),c.mem(),ref,restartAt),ref,box)
 				&&ref.data().planVariant==expandedRadius&&ref.data().planStep==0&&ref.data().wallBuilt,
 				"a cancelled growth plan restarts at the same outer radius without replacing the completed inner ring");passed++;
 			// startWall writes only the legacy view (inside a real tick the project is persisted from it); let the next tick migrate it.

@@ -270,10 +270,40 @@ public final class HouseholdMealChecks {
 					+ ", grant=" + diner.getAttached(VillagerPlus.CHEST_ACCESS) + ")");
 			level.setBlock(privateHomeChestPos.below(), Blocks.STONE.defaultBlockState(), 3);
 			level.setBlock(privateHomeChestPos, Blocks.CHEST.defaultBlockState(), 3);
+			var privateHomeBox = (net.minecraft.world.level.block.entity.ChestBlockEntity) level.getBlockEntity(privateHomeChestPos);
+			privateHomeBox.setItem(0, new ItemStack(Items.BREAD, 3));
 			memory.homeChest = java.util.Optional.of(privateHomeChestPos);
-			check(Routine.homeSpot(new Ctx(level, diner, JobManager.state(diner), memory, village, now + 1)).equals(authorizedChestPos),
+			var mealFixture = new Ctx(level, diner, JobManager.state(diner), memory, village, now + 1);
+			privateHomeBox.setAttached(VillagerPlus.OWNER, diner.getUUID());
+			check(authorizedChestPos.equals(Routine.homeSpot(mealFixture)),
 				"household meal routing prefers the explicitly authorized chest over a different private home chest");
+			diner.getInventory().clearContent();
+			memory.lastMeal = now - de.villagerplus.Config.HUNGER_AFTER;
+			Routine.run(eveningMealFixture(mealFixture), logDelivery(0), Phase.EVENING);
+			check(memory.lastMeal < now && privateHomeBox.getItem(0).getCount() == 3,
+				"reaching a different authorized chest cannot eat food from a distant, owned home chest");
+
+			diner.removeAttached(VillagerPlus.CHEST_ACCESS);
+			diner.setPos(home.getX() + 0.5, home.getY(), home.getZ() + 0.5);
+			privateHomeBox.setAttached(VillagerPlus.OWNER, secondPlayer.getUUID());
+			memory.homeBed = java.util.Optional.of(home);
+			check(home.equals(Routine.homeSpot(mealFixture)), "a stale foreign home chest pointer falls back to the bed");
+			diner.getInventory().setItem(0, new ItemStack(Items.EMERALD));
+			Routine.run(eveningMealFixture(mealFixture), logDelivery(0), Phase.EVENING);
+			check(memory.lastMeal < now && privateHomeBox.getItem(0).getCount() == 3
+				&& JobUtil.count(privateHomeBox, stack -> stack.is(Items.EMERALD)) == 0
+				&& JobUtil.count(diner.getInventory(), stack -> stack.is(Items.EMERALD)) == 1,
+				"a stale foreign home chest permits neither eating nor depositing personal items");
+
+			privateHomeBox.setAttached(VillagerPlus.OWNER, diner.getUUID());
+			check(privateHomeChestPos.equals(Routine.homeSpot(mealFixture)), "a loaded owned home chest is still a valid route");
+			diner.getInventory().clearContent();
+			Routine.run(eveningMealFixture(mealFixture), logDelivery(0), Phase.EVENING);
+			check(memory.lastMeal == mealFixture.now() && privateHomeBox.getItem(0).getCount() == 2,
+				"the evening routine still takes exactly one meal from a nearby owned single chest");
+			diner.setAttached(VillagerPlus.CHEST_ACCESS, access);
 			memory.homeChest = java.util.Optional.empty();
+			memory.homeBed = java.util.Optional.empty();
 			check(de.villagerplus.village.ChestAccess.CODEC.parse(JsonOps.INSTANCE,
 				de.villagerplus.village.ChestAccess.CODEC.encodeStart(JsonOps.INSTANCE, access).getOrThrow()).getOrThrow().equals(access),
 				"authorized chest and grantor persist through codec round trip");
@@ -458,6 +488,13 @@ public final class HouseholdMealChecks {
 			@Override public java.util.function.Predicate<ItemStack> produce() { return stack -> stack.is(Items.OAK_LOG); }
 			@Override public int keep() { return keep; }
 		};
+	}
+
+	private static Ctx eveningMealFixture(Ctx c) {
+		c.st().routinePhase = Phase.EVENING;
+		c.st().stage = 1;
+		c.st().clearTarget();
+		return c;
 	}
 
 	private static boolean hasWalkTarget(net.minecraft.world.entity.npc.villager.Villager villager) {

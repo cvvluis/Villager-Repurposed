@@ -38,6 +38,8 @@ public final class Blueprints {
 	public static final String KITCHEN = "kitchen";
 	/** Bahnhof (Spaetphase): Frachthalle mit Lagerkisten fuer den Schienenverkehr. */
 	public static final String STATION = "station";
+	/** Standalone paid lookout; not an economic milestone. */
+	public static final String WATCH_DECK = "watch_deck";
 
 	public static boolean special(String type) {
 		return type.equals(GRANARY) || type.equals(TOOLSHED) || type.equals(KITCHEN) || type.equals(STATION);
@@ -74,6 +76,7 @@ public final class Blueprints {
 			case TOWNHALL -> hall(style, c, dir);
 			case PEN -> pen(style, c, dir);
 			case DECOR -> decor(style, c, dir, variant);
+			case WATCH_DECK -> WatchDeckLayout.atCenter(null, c, dir).steps();
 			case STORAGE -> storage(style, c, dir);
 			case SCHOOL -> school(style, c, dir);
 			default -> List.of();
@@ -85,12 +88,13 @@ public final class Blueprints {
 			case HOUSE -> 2;
 			case FARM -> 3;
 			case TOWNHALL, PEN, STORAGE, SCHOOL, GRANARY, TOOLSHED, KITCHEN, STATION -> 4;
-			case DECOR -> 3;
+			case DECOR, WATCH_DECK -> 3;
 			default -> 1;
 		};
 	}
 
 	public static int headroom(String type) {
+		if (WATCH_DECK.equals(type)) return WatchDeckLayout.HEADROOM;
 		return type.equals(HOUSE) ? 6 : type.equals(TOWNHALL) ? 9 : type.equals(PEN) ? 3 : type.equals(DECOR) ? 7 : type.equals(STORAGE) || type.equals(SCHOOL) || special(type) ? 6 : 2;
 	}
 

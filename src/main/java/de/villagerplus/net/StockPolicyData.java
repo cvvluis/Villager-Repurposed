@@ -15,6 +15,12 @@ public record StockPolicyData(List<String> rows) implements CustomPacketPayload 
 	public static final StreamCodec<RegistryFriendlyByteBuf, StockPolicyData> CODEC = StreamCodec.composite(
 		ByteBufCodecs.STRING_UTF8.apply(ByteBufCodecs.list(256)), StockPolicyData::rows, StockPolicyData::new);
 
+	/** Legacy clients default an unset target to the physical count. New clients use the known usable count. */
+	public static String initialTarget(String[] row, java.util.Map<String, String> usable) {
+		if (!"-1".equals(row[3])) return row[3];
+		return "tools".equals(row[1]) ? usable.getOrDefault(row[0], row[2]) : row[2];
+	}
+
 	@Override
 	public CustomPacketPayload.Type<? extends CustomPacketPayload> type() {
 		return TYPE;

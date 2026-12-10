@@ -36,11 +36,11 @@ public final class WoodcuttingRestartChecks {
 	private static final String STAGE = "restart:woodcut:stage";
 	private static final String EXPECTED_LOGS = "restart:woodcut:expected_logs";
 	private static final String WAS_FORCED = "restart:woodcut:was_forced";
-	private static final int PARTIAL_STAGE = 4;
+	private static final int PARTIAL_STAGE = Woodcutting.UPPER_LOG_START_STAGE + 1;
 
 	private WoodcuttingRestartChecks() {}
 
-	/** Build a real oak tree, drive Woodcutting.tick to stage 4, and leave the entity/chunk for server restart. */
+	/** Build a real oak tree, drive Woodcutting.tick to the first actual upper-trunk stroke, and leave the entity/chunk for server restart. */
 	public static int prepare(ServerLevel level, BlockPos at) {
 		level.getChunkAt(at);
 		var oldBell = level.getBlockEntity(at);
@@ -112,6 +112,8 @@ public final class WoodcuttingRestartChecks {
 			ref.bellEntity().setAttached(VillagerPlus.ROADS, Map.copyOf(saved));
 			ref.dirty();
 			level.setChunkForced(at.getX() >> 4, at.getZ() >> 4, true);
+			// AutoTest stops the JVM after reporting the result; flush the restart fixture first.
+			level.getServer().saveEverything(true, true, true);
 			return calls + 4;
 		} catch (RuntimeException failure) {
 			if (worker != null) {
@@ -147,8 +149,10 @@ public final class WoodcuttingRestartChecks {
 		level.getChunkAt(workerPos);
 		Villager worker = level.getEntity(id) instanceof Villager found ? found : null;
 		if (worker == null) {
-			restoreChunkTicket(level, at, saved.getOrDefault(WAS_FORCED, 0L) == 1L);
-			throw new IllegalStateException("Woodcutting restart: the same UUID woodcut worker is present after restart");
+			// Block data loads synchronously, but entities in a remote saved chunk load on subsequent ticks.
+			// AutoTest retries the exact same UUID within its bounded readiness window; never spawn a replacement.
+			level.setChunkForced(workerPos.getX() >> 4, workerPos.getZ() >> 4, true);
+			return -1;
 		}
 
 		if (phase == 2) {
@@ -160,7 +164,7 @@ public final class WoodcuttingRestartChecks {
 				WoodcutterWork work = worker.getAttached(VillagerPlus.WOODCUTTER_WORK);
 				check(work != null && !work.removalPending() && work.pendingDrops().isEmpty(),
 					"repeat verify finds no pending output claim to replay");
-				return 2;
+				return 3;
 			} finally {
 				Anim.cancelBreaking(worker);
 				restoreChunkTicket(level, at, saved.getOrDefault(WAS_FORCED, 0L) == 1L);
@@ -174,7 +178,7 @@ public final class WoodcuttingRestartChecks {
 			WoodcutterWork work = worker.getAttached(VillagerPlus.WOODCUTTER_WORK);
 			check(work != null && work.root().orElseThrow().equals(root) && work.log().orElseThrow().equals(log)
 				&& work.stage() == saved.getOrDefault(STAGE, -1L) && !work.removalPending(),
-				"root, remaining target, and stage 4 attachment survive the real reload"); checks++;
+				"root, remaining target, and partial crack stage survive the real reload"); checks++;
 			check(Anim.breakingStage(worker) == -1 && level.getBlockState(root).is(Blocks.OAK_LOG)
 				&& level.getBlockState(log).is(Blocks.OAK_LOG) && logs(worker) == 0,
 				"transient cracks reset while all uncommitted blocks and inventory remain unchanged"); checks++;
@@ -220,6 +224,7 @@ public final class WoodcuttingRestartChecks {
 			complete.put(EXPECTED_LOGS, expectedLogs);
 			bell.setAttached(VillagerPlus.ROADS, Map.copyOf(complete));
 			bell.setChanged();
+			level.getServer().saveEverything(true, true, true);
 			return checks;
 		} finally {
 			Anim.cancelBreaking(worker);

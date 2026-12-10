@@ -44,6 +44,27 @@ final class TemplatePalette {
 		return Supply.substitute(source, style, biome);
 	}
 
+	/** The compact hall uses one timber in its NBT; height distinguishes walls from the full-block gable. */
+	static Block warehouseV3Material(BlockPos relative, Block source, Palette palette, Identifier biome) {
+		// Savannas borrow the desert hall's geometry, not its sandstone supply chain.
+		// Keep the full masonry shell, and use the exact paid cobblestone that local quarry workers support.
+		if (relative.getY() >= 0 && source == net.minecraft.world.level.block.Blocks.SANDSTONE && nativeSavanna(biome)) {
+			return net.minecraft.world.level.block.Blocks.COBBLESTONE;
+		}
+		if (relative.getY() >= 0 && source.defaultBlockState().is(BlockTags.PLANKS)) {
+			Block timber = relative.getY() >= 3 ? palette.roofFull() : palette.wall();
+			if (fullBlock(timber) && Supply.obtainable(timber)) return timber;
+		}
+		return material(relative, source, palette, biome, false);
+	}
+
+	private static boolean nativeSavanna(Identifier biome) {
+		return biome != null && biome.getNamespace().equals("minecraft") && switch (biome.getPath()) {
+			case "savanna", "savanna_plateau", "windswept_savanna" -> true;
+			default -> false;
+		};
+	}
+
 	private static Block role(BlockPos relative, Block source, Palette palette, Identifier biome, boolean tallHouse) {
 		var state = source.defaultBlockState();
 		if (state.is(BlockTags.LOGS)) {

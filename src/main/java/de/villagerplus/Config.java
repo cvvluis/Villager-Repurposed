@@ -60,6 +60,10 @@ public final class Config {
 	/** Raw job output in percent. Override with -Dvillagerplus.resourceYieldPercent=100..1000. */
 	public static final int RESOURCE_YIELD_PERCENT = Math.clamp(Integer.getInteger("villagerplus.resourceYieldPercent", 150), 100, 1000);
 
+	/** Wait for real stock before placing only the missing building material or established-field seed. Zero disables it. */
+	public static final int EMERGENCY_RESOURCE_WAIT_TICKS = Math.clamp(
+		Integer.getInteger("villagerplus.emergencyResourceWaitTicks", 2_400), 0, 24_000);
+
 	/** Bauer. */
 	public static final int FARM_RADIUS = 9;
 	public static final int FARM_DEPOSIT_THRESHOLD = 24;

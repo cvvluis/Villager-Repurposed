@@ -73,7 +73,7 @@ public final class RoadClearing {
    BlockPos p=top.above(dy);BlockState s=level.getBlockState(p);
    if(s.isAir())continue;
    if(!soft(s)||protectedArea(level,top.above()))return null;
-   BlockPos stand=stand(level,top);if(stand==null)return null;
+   BlockPos stand=stand(level,top,p,s.is(Blocks.SNOW));if(stand==null)return null;
    return new Column(top,new Roads.Repair(p,Blocks.AIR.defaultBlockState(),stand,false,s,null));
   }
   return new Column(top,null);
@@ -82,7 +82,7 @@ public final class RoadClearing {
  public static boolean validTask(ServerLevel level,Roads.Repair task) {
   BlockPos p=task.ground(),stand=task.worksite();
   if(!de.villagerplus.world.LoadedColumns.ready(level, p)||!de.villagerplus.world.LoadedColumns.ready(level, stand)||!level.getBlockState(p).equals(task.removal()))return false;
-  if(!safeStand(level,stand))return false;
+  if(stand.equals(p)||!safeStand(level,stand,task.removal().is(Blocks.SNOW)))return false;
   if(task.treeRoot()!=null) {
    BlockPos root=task.treeRoot();
    return p.getX()==root.getX()&&p.getZ()==root.getZ()&&p.getY()>=root.getY()&&p.getY()-root.getY()<=32
@@ -118,17 +118,24 @@ public final class RoadClearing {
   return null;
  }
  private static boolean protectedArea(ServerLevel level,BlockPos root){
-  for(BlockPos p:BlockPos.betweenClosed(root.offset(-2,-1,-2),root.offset(2,32,2))) {
-   if(!de.villagerplus.world.LoadedColumns.ready(level, p))return true;
+  BlockPos min=root.offset(-2,-1,-2),max=root.offset(2,32,2);
+  // Readiness depends only on X/Z. Preflight each distinct column chunk once;
+  // an unloaded overlap still protects the whole road corridor.
+  if(!de.villagerplus.world.LoadedColumns.readyRectangle(level,min.getX(),min.getZ(),max.getX(),max.getZ()))return true;
+  for(BlockPos p:BlockPos.betweenClosed(min,max)) {
    BlockState s=level.getBlockState(p);Block b=s.getBlock();
    if(s.hasBlockEntity()||s.is(Blocks.FARMLAND)||s.is(BlockTags.PLANKS)||b instanceof DoorBlock||b instanceof FenceBlock||b instanceof StairBlock||b instanceof SlabBlock||b instanceof BedBlock)return true;
   }
   return false;
  }
  private static BlockPos stand(ServerLevel level,BlockPos ground){
+  return stand(level,ground,null,false);
+ }
+ private static BlockPos stand(ServerLevel level,BlockPos ground,BlockPos target,boolean thinSnowAllowed){
   for(int r=0;r<=5;r++)for(int dx=-r;dx<=r;dx++)for(int dz=-r;dz<=r;dz++) {
    if(Math.max(Math.abs(dx),Math.abs(dz))!=r)continue;
-   BlockPos p=ground.offset(dx,1,dz);if(de.villagerplus.world.LoadedColumns.ready(level, p)&&safeStand(level,p))return p;
+   BlockPos p=ground.offset(dx,1,dz);
+   if(!p.equals(target)&&de.villagerplus.world.LoadedColumns.ready(level,p)&&safeStand(level,p,thinSnowAllowed))return p;
   }
   return null;
  }
@@ -145,8 +152,14 @@ public final class RoadClearing {
   }
   return null;
  }
- private static boolean safeStand(ServerLevel level,BlockPos p){return level.getBlockState(p).isAir()&&level.getBlockState(p.above()).isAir()
-  &&level.getBlockState(p.below()).getFluidState().isEmpty()&&level.getBlockState(p.below()).isFaceSturdy(level,p.below(),Direction.UP);}
+ private static boolean safeStand(ServerLevel level,BlockPos p){return safeStand(level,p,false);}
+ private static boolean safeStand(ServerLevel level,BlockPos p,boolean thinSnowAllowed){
+  BlockState feet=level.getBlockState(p),floor=level.getBlockState(p.below());
+  boolean clear=feet.isAir()||thinSnowAllowed&&feet.is(Blocks.SNOW)
+   &&feet.getValue(SnowLayerBlock.LAYERS)==1&&feet.getCollisionShape(level,p).isEmpty();
+  return clear&&level.getBlockState(p.above()).isAir()&&floor.getFluidState().isEmpty()
+   &&floor.isFaceSturdy(level,p.below(),Direction.UP);
+ }
 
  public static String diagnostic(ServerLevel level,BlockPos root,BlockPos top) {
   BlockPos ground=root.below();

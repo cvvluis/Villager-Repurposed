@@ -6,24 +6,41 @@ import de.villagerplus.build.Builder;
 import de.villagerplus.village.Lager;
 import de.villagerplus.village.VillageData;
 import de.villagerplus.village.VillageRef;
+import net.fabricmc.fabric.api.recipe.v1.ingredient.DefaultCustomIngredients;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.Direction;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.CompoundContainer;
 import net.minecraft.world.Container;
+import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.ItemStackTemplate;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.crafting.CraftingBookCategory;
+import net.minecraft.world.item.crafting.CraftingRecipe;
+import net.minecraft.world.item.crafting.Ingredient;
+import net.minecraft.world.item.crafting.Recipe;
+import net.minecraft.world.item.crafting.ShapelessRecipe;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.entity.BarrelBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.ChestType;
+import net.minecraft.world.level.storage.loot.BuiltInLootTables;
 
 /** Development checks for real recipe inputs transferred only from a village's public registered storage. */
 public final class WorkshopSupplyChecks {
@@ -64,6 +81,7 @@ public final class WorkshopSupplyChecks {
 			worker.getAttachedOrCreate(VillagerPlus.MEMORY), ref, level.getGameTime());
 		int passed = 0;
 		try {
+			passed += terminalReadGuards(level);
 			level.setBlock(publicPos.below(), Blocks.STONE.defaultBlockState(), 3);
 			level.setBlock(publicPos, Blocks.CHEST.defaultBlockState(), 3);
 			Container publicLager = HopperBlockEntity.getContainerAt(level, publicPos);
@@ -218,6 +236,7 @@ public final class WorkshopSupplyChecks {
 			check(fetchScans == 0, "20 lager recipe fetches do not scan the full recipe list (" + fetchScans + " scans)");
 			passed++;
 
+			passed += checkPhysicalWarehouseAliases(context, ref, lagerCenter, publicPos, publicLager);
 			checkCargoOwnerSelection(level, ref, context);
 			passed += 2;
 			return passed;
@@ -236,6 +255,79 @@ public final class WorkshopSupplyChecks {
 		}
 	}
 
+	private static int checkPhysicalWarehouseAliases(Ctx context, VillageRef ref, BlockPos lagerCenter,
+			BlockPos realWarehouse, Container warehouse) throws Exception {
+		ServerLevel level = context.level();
+		BlockPos left = ref.bell().west(8), right = left.east();
+		var world = new MapCellSnapshot(level, List.of(left, right));
+		var warehouseBefore = snapshot(warehouse);
+		var workerBefore = context.v().position();
+		try {
+			var chest = Blocks.CHEST.defaultBlockState().setValue(ChestBlock.FACING, Direction.NORTH);
+			level.setBlock(left, chest.setValue(ChestBlock.TYPE, ChestType.LEFT), 3);
+			level.setBlock(right, chest.setValue(ChestBlock.TYPE, ChestType.RIGHT), 3);
+			VillageData data = new VillageData();
+			data.chest = Optional.of(right);
+			data.extra.lager = Optional.of(lagerCenter);
+			data.extra.lagerChests.addAll(List.of(left, right, left, realWarehouse));
+			VillageRef isolated = new VillageRef(ref.bell(), data, ref.bellEntity());
+			Container communal = isolated.chest(level);
+			Container alias = Lager.publicContainerAt(level, left);
+			check(communal != null && alias != null && communal != alias && communal.getContainerSize() == 54,
+				"both chest halves resolve to distinct wrappers for the same real double chest");
+			for (int slot = 0; slot < communal.getContainerSize(); slot++)
+				communal.setItem(slot, new ItemStack(Items.COBBLESTONE, 64));
+			communal.setItem(0, new ItemStack(Items.DIRT));
+			for (int slot = 0; slot < warehouse.getContainerSize(); slot++)
+				warehouse.setItem(slot, new ItemStack(Items.COBBLESTONE, 64));
+			warehouse.setItem(0, new ItemStack(Items.OAK_PLANKS));
+
+			Container combined = Lager.combined(level, isolated);
+			check(combined != null && combined.getContainerSize() == 54 + warehouse.getContainerSize()
+				&& JobUtil.count(combined, stack -> stack.is(Items.DIRT)) == 1
+				&& Lager.warehouseSources(level, isolated).equals(List.of(warehouse)),
+				"combined storage counts the registered left/right central aliases only once and Workshop excludes them");
+			data.chest = Optional.empty();
+			check(Lager.combined(level, isolated) == null && Lager.constructionStock(level, isolated) != null,
+				"no central chest still means no combined account stock, while construction can reach registered warehouses");
+			data.chest = Optional.of(right);
+
+			var fullCommunal = snapshot(communal);
+			var fullWarehouse = snapshot(warehouse);
+			check(!Lager.freeSlot(communal, List.of(alias), stack -> false) && sameContents(communal, fullCommunal),
+				"free-slot defense rejects a separately resolved live wrapper of the same double chest");
+			data.wanted.add("minecraft:oak_planks#1");
+			context.v().setPos(net.minecraft.world.phys.Vec3.atBottomCenterOf(lagerCenter));
+			Ctx worker = new Ctx(level, context.v(), new JobState(), context.mem(), isolated, context.now());
+			Method fetch = Workshop.class.getDeclaredMethod("fetchFromLager", Ctx.class, VillageRef.class, Container.class);
+			fetch.setAccessible(true);
+			int jobs = context.mem().jobsDone;
+			check(!(Boolean) fetch.invoke(null, worker, isolated, communal) && context.mem().jobsDone == jobs
+				&& sameContents(communal, fullCommunal) && sameContents(warehouse, fullWarehouse),
+				"a full genuine warehouse cannot erase the least-needed partial stack through a central alias");
+
+			warehouse.setItem(1, ItemStack.EMPTY);
+			check((Boolean) fetch.invoke(null, worker, isolated, communal) && context.mem().jobsDone == jobs + 1
+				&& JobUtil.count(communal, stack -> stack.is(Items.OAK_PLANKS)) == 1
+				&& JobUtil.count(communal, stack -> stack.is(Items.DIRT)) == 0
+				&& JobUtil.count(warehouse, stack -> stack.is(Items.OAK_PLANKS)) == 0
+				&& JobUtil.count(warehouse, stack -> stack.is(Items.DIRT)) == 1,
+				"opening a real warehouse slot moves the exact dirt and plank stacks rather than deleting either");
+
+			communal.setItem(0, new ItemStack(Items.DIRT, 3));
+			warehouse.setItem(0, new ItemStack(Items.COBBLESTONE, 64));
+			warehouse.setItem(1, new ItemStack(Items.DIRT, 63));
+			check(!Lager.freeSlot(communal, List.of(alias, warehouse), stack -> !stack.is(Items.DIRT))
+				&& communal.getItem(0).getCount() == 2 && warehouse.getItem(1).getCount() == 64,
+				"a partial legitimate transfer conserves exact counts even when it cannot yet free a slot");
+			return 7;
+		} finally {
+			context.v().setPos(workerBefore);
+			restore(warehouse, warehouseBefore);
+			world.restore(level);
+		}
+	}
+
 	private static void checkCargoOwnerSelection(ServerLevel level, VillageRef ref, Ctx context) throws Exception {
 		VillageData data = new VillageData();
 		VillageRef isolated = new VillageRef(ref.bell(), data, ref.bellEntity());
@@ -250,6 +342,51 @@ public final class WorkshopSupplyChecks {
 		data.buildProjects.set(0, project(origin, missingOwner, List.of(cargoRow)));
 		check(selectProject(context, isolated, data) == null,
 			"a missing owner does not trigger reassignment while an item-carrying manifest is outstanding");
+	}
+
+	private static int terminalReadGuards(ServerLevel level) {
+		var common = new Recipe.CommonInfo(true);
+		var book = new CraftingRecipe.CraftingBookInfo(CraftingBookCategory.MISC, "");
+		var output = new ItemStackTemplate(Items.PAPER);
+		var plain = new ShapelessRecipe(common, book, output, List.of(Ingredient.of(Items.STICK)));
+		var left = new ChestBlockEntity(BlockPos.ZERO, Blocks.CHEST.defaultBlockState());
+		var barrel = new BarrelBlockEntity(BlockPos.ZERO.east(), Blocks.BARREL.defaultBlockState());
+		var second = new ChestBlockEntity(BlockPos.ZERO.west(), Blocks.CHEST.defaultBlockState());
+		var pair = new CompoundContainer(left, second);
+		var named = new ItemStack(Items.STICK, 2);
+		named.set(DataComponents.CUSTOM_NAME, Component.literal("terminal fixture"));
+		left.setItem(0, named);
+		check(!Workshop.terminalRecipeReadUnnecessary(3, plain, left)
+			&& Workshop.terminalRecipeReadUnnecessary(4, plain, left)
+			&& !Workshop.terminalRecipeReadUnnecessary(5, plain, left),
+			"the central recipe read is elided only in the live depth-4 invocation, whose child hits the depth cap");
+		check(Workshop.terminalRecipeReadUnnecessary(4, plain, pair)
+			&& Workshop.terminalRecipeReadUnnecessary(4, plain, barrel)
+			&& !Workshop.terminalRecipeReadUnnecessary(4, plain, new CompoundContainer(pair, barrel))
+			&& !Workshop.terminalRecipeReadUnnecessary(4, plain, new SimpleContainer(27)),
+			"only known physical vanilla leaves and a one-level vanilla pair have provably inert reads");
+		var plainMatch = RecipeCrafting.inputFor(plain, pair, level);
+		check(plainMatch != null && ItemStack.isSameItemSameComponents(named, plainMatch.getItem(0))
+			&& left.getItem(0) == named && named.getCount() == 2,
+			"an elided vanilla match only reads stock; the original stack and its components remain installed");
+		var shaped = level.recipeAccess().getRecipes().stream()
+			.filter(entry -> entry.id().identifier().toString().equals("minecraft:stick"))
+			.map(entry -> (CraftingRecipe) entry.value()).findFirst().orElseThrow();
+		check(Workshop.terminalRecipeReadUnnecessary(4, shaped, pair),
+			"an exact loaded vanilla shaped recipe also qualifies for the terminal guard");
+		var custom = new ShapelessRecipe(common, book, output, List.of(DefaultCustomIngredients.components(named)));
+		var derived = new ShapelessRecipe(common, book, output, List.of(Ingredient.of(Items.STICK))) { };
+		check(!Workshop.terminalRecipeReadUnnecessary(4, custom, pair)
+			&& RecipeCrafting.inputFor(custom, pair, level) != null
+			&& !Workshop.terminalRecipeReadUnnecessary(4, derived, pair),
+			"a Fabric predicate in an exact vanilla recipe, or a vanilla subclass, still uses the original probe");
+		second.setLootTable(BuiltInLootTables.SPAWN_BONUS_CHEST);
+		var derivedChest = new ChestBlockEntity(BlockPos.ZERO, Blocks.CHEST.defaultBlockState()) { };
+		check(!Workshop.terminalRecipeReadUnnecessary(4, plain, pair)
+			&& second.getLootTable() == BuiltInLootTables.SPAWN_BONUS_CHEST
+			&& !Workshop.terminalRecipeReadUnnecessary(4, plain, derivedChest),
+			"an unresolved opposite-half loot table and a custom physical subclass retain the full old read path");
+		return 6;
 	}
 
 	private static VillageData.BuildProject project(BlockPos origin, UUID owner, List<String> cargo) {

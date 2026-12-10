@@ -4,6 +4,7 @@ import de.villagerplus.VillagerPlus;
 import de.villagerplus.net.RequestStockPolicy;
 import de.villagerplus.net.SetStockPolicy;
 import de.villagerplus.net.StockPolicyData;
+import de.villagerplus.net.StockPolicyDataV2;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -32,7 +33,7 @@ import net.minecraft.world.level.block.state.properties.ChestType;
 public final class StockPolicy {
 	public static final int MAX_TARGET = 4096;
 	public static final int MAX_POLICIES = 256;
-	public static final int MAX_ROWS = 256;
+	public static final int MAX_ROWS = StockPolicyDataV2.MAX_ROWS;
 	public static final int UNLIMITED = -1;
 	private static final int MAX_ID_LENGTH = 255;
 	private static final int EQUIPMENT_REPLACEMENT_DAMAGE_LIMIT_PERCENT = 75;
@@ -48,6 +49,7 @@ public final class StockPolicy {
 		Items.APPLE, Items.BAKED_POTATO, Items.HAY_BLOCK, Items.EGG,
 		Items.OAK_LOG, Items.SPRUCE_LOG, Items.OAK_PLANKS, Items.COBBLESTONE, Items.STONE, Items.GLASS,
 		Items.BRICKS, Items.IRON_INGOT, Items.COPPER_INGOT, Items.COAL, Items.STICK, Items.RAIL,
+		Items.BUCKET, Items.BOWL, Items.GLASS_BOTTLE,
 		Items.WOODEN_PICKAXE, Items.STONE_PICKAXE, Items.IRON_PICKAXE, Items.IRON_AXE, Items.IRON_SHOVEL,
 		Items.IRON_HOE, Items.SHEARS, Items.SHIELD, Items.BOW, Items.CROSSBOW,
 		Items.GOLDEN_HOE, Items.DIAMOND_HOE, Items.NETHERITE_HOE);
@@ -64,11 +66,12 @@ public final class StockPolicy {
 		PayloadTypeRegistry.serverboundPlay().register(RequestStockPolicy.TYPE, RequestStockPolicy.CODEC);
 		PayloadTypeRegistry.serverboundPlay().register(SetStockPolicy.TYPE, SetStockPolicy.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(StockPolicyData.TYPE, StockPolicyData.CODEC);
+		PayloadTypeRegistry.clientboundPlay().register(StockPolicyDataV2.TYPE, StockPolicyDataV2.CODEC);
 		ServerPlayNetworking.registerGlobalReceiver(RequestStockPolicy.TYPE, (payload, context) -> {
 			ServerPlayer player = context.player();
 			if (!(player.level() instanceof ServerLevel level) || !validBoard(player, level, payload.board())) return;
 			VillageRef ref = Villages.villageNear(level, payload.board(), 96);
-			if (ref != null) ServerPlayNetworking.send(player, data(level, ref));
+			if (ref != null) sendData(player, level, ref);
 		});
 		ServerPlayNetworking.registerGlobalReceiver(SetStockPolicy.TYPE, (payload, context) -> {
 			ServerPlayer player = context.player();
@@ -89,8 +92,13 @@ public final class StockPolicy {
 			}
 			ref.bellEntity().setAttached(VillagerPlus.STOCK_POLICIES, Map.copyOf(policies));
 			ref.dirty();
-			ServerPlayNetworking.send(player, data(level, ref));
+			sendData(player, level, ref);
 		});
+	}
+
+	private static void sendData(ServerPlayer player, ServerLevel level, VillageRef ref) {
+		if (ServerPlayNetworking.canSend(player, StockPolicyDataV2.TYPE)) ServerPlayNetworking.send(player, dataV2(level, ref));
+		else ServerPlayNetworking.send(player, data(level, ref));
 	}
 
 	private static boolean validBoard(ServerPlayer player, ServerLevel level, net.minecraft.core.BlockPos board) {
@@ -104,8 +112,11 @@ public final class StockPolicy {
 		// Finished brick blocks are paid construction stock even though the builder
 		// does not use them as its generic local palette fallback.
 		// Wheat seeds are a paid input for the starter farm, so keep them in the Builder-accessible public stock.
-		if (item == Items.WHEAT_SEEDS || item == Items.BRICKS || item == Items.SCAFFOLDING || item == Items.CRAFTING_TABLE || item == Items.LANTERN
-			|| vanillaWorkstationOutput(item)) {
+		// Exact empty containers return from recipes and are reusable supply for fields, meals and brewing.
+		// School supplies must enter public storage without declaring these blocks local palette substitutes.
+		if (item == Items.PAPER || item == Items.BOOKSHELF || item == Items.LECTERN
+			|| item == Items.WHEAT_SEEDS || item == Items.BRICKS || item == Items.SCAFFOLDING || item == Items.CRAFTING_TABLE || item == Items.LANTERN
+			|| item == Items.BUCKET || item == Items.BOWL || item == Items.GLASS_BOTTLE || vanillaWorkstationOutput(item)) {
 			return Category.MATERIAL;
 		}
 		if (sample.isDamageableItem() || sample.is(ConventionalItemTags.TOOLS) || sample.is(ConventionalItemTags.ARMORS)
@@ -347,7 +358,8 @@ public final class StockPolicy {
 	private static boolean accepts(String depot, Item item) {
 		Category category = category(item);
 		return switch (depot) {
-			case de.villagerplus.build.Blueprints.GRANARY -> category == Category.FOOD;
+			case de.villagerplus.build.Blueprints.GRANARY -> category == Category.FOOD
+				|| item == Items.BOWL || item == Items.GLASS_BOTTLE; // Kitchen serving supplies also fit in the pantry.
 			case de.villagerplus.build.Blueprints.TOOLSHED -> category == Category.TOOLS || Specials.isRepairGood(new ItemStack(item));
 			case de.villagerplus.build.Blueprints.STORAGE, de.villagerplus.build.Blueprints.STATION ->
 				category == Category.MATERIAL || isRawSmeltingSupply(item);
@@ -509,8 +521,20 @@ public final class StockPolicy {
 	}
 
 	public static StockPolicyData data(ServerLevel level, VillageRef ref) {
+		return new StockPolicyData(List.copyOf(snapshot(level, ref, false).rows()));
+	}
+
+	public static StockPolicyDataV2 dataV2(ServerLevel level, VillageRef ref) {
+		var view = snapshot(level, ref, true);
+		return new StockPolicyDataV2(view.rows(), view.usableRows());
+	}
+
+	private record StockSnapshot(List<String> rows, List<String> usableRows) { }
+
+	private static StockSnapshot snapshot(ServerLevel level, VillageRef ref, boolean includeUsable) {
 		Map<String, Integer> saved = sanitized(ref);
 		Map<String, Integer> counts = new TreeMap<>();
+		Map<String, Integer> unavailableTools = new java.util.HashMap<>();
 		for (Container box : Balance.storage(level, ref)) {
 			if (box == null) continue;
 			for (int slot = 0; slot < box.getContainerSize(); slot++) {
@@ -518,6 +542,9 @@ public final class StockPolicy {
 				if (stack.isEmpty()) continue;
 				String id = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
 				counts.merge(id, stack.getCount(), (a, b) -> (int)Math.min(Integer.MAX_VALUE, (long)a + b));
+				if (includeUsable && stack.isDamageableItem() && category(stack.getItem()) == Category.TOOLS && !isServiceableEquipment(stack)) {
+					unavailableTools.merge(id, stack.getCount(), (a, b) -> (int)Math.min(Integer.MAX_VALUE, (long)a + b));
+				}
 			}
 		}
 		List<String> ids = new ArrayList<>(saved.keySet());
@@ -538,15 +565,23 @@ public final class StockPolicy {
 		// otherwise-empty space, so a village can set its first target before it owns the item.
 		ids.sort(Comparator.comparing((String id) -> !saved.containsKey(id))
 			.thenComparing(id -> !counts.containsKey(id)).thenComparing(id -> id));
-		List<String> rows = new ArrayList<>();
+		List<String> rows = new ArrayList<>(), usableRows = new ArrayList<>();
 		for (String raw : ids) {
 			if (rows.size() >= MAX_ROWS) break;
 			Identifier id = Identifier.tryParse(raw);
 			if (id == null) continue;
 			Item item = BuiltInRegistries.ITEM.getOptional(id).orElse(null);
 			if (item == null || item == Items.AIR) continue;
-			rows.add(raw + "|" + category(item).key() + "|" + counts.getOrDefault(raw, 0) + "|" + saved.getOrDefault(raw, UNLIMITED));
+			int communal = counts.getOrDefault(raw, 0);
+			int target = saved.getOrDefault(raw, UNLIMITED);
+			Category category = category(item);
+			rows.add(raw + "|" + category.key() + "|" + communal + "|" + target);
+			if (includeUsable && category == Category.TOOLS) {
+				int unavailable = unavailableTools.getOrDefault(raw, 0);
+				usableRows.add(raw + "|" + Math.max(0, communal - unavailable));
+			}
 		}
-		return new StockPolicyData(List.copyOf(rows));
+		// At most one usable-count entry for each included regular tool row: each list is independently bounded.
+		return new StockSnapshot(rows, usableRows);
 	}
 }

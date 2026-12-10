@@ -8,7 +8,9 @@
 # Environment: PYTHON (default python3), GRADLE_ARGS (extra gradle arguments), VP_SERVER_PORT (25565), VP_RCON_PORT (25575),
 #              VP_RCON_TIMEOUT (seconds, default 120 for cold terrain generation),
 #              VP_FORCELOAD="x1 z1 x2 z2;x1 z1 x2 z2" (default: taiga + jungle village of seed 4242),
-#              VP_CADENCE_PROBE=1 (dev-only VPCADENCE samples every 100 ticks)
+#              VP_CADENCE_PROBE=1 (dev-only VPCADENCE samples every 100 ticks),
+#              VP_PLAN_STALL_TICKS=2400 (optional: save and stop after this many sprint ticks without plan progress),
+#              VP_GRADLE_RUNNER=./gradlew (shell wrapper used to start the local dev server)
 # Prerequisites: JDK 25 on JAVA_HOME, run/eula.txt containing eula=true (YOUR decision, see tools/cloud/README.md).
 # Run it in the background and read the log: a run of 10 sprints takes about 5-10 minutes.
 set -euo pipefail
@@ -18,6 +20,8 @@ label="${1:?usage: natural-run.sh <label> [sprints] [ticks] [continue-tag]}"
 sprints="${2:-10}"
 ticks="${3:-2400}"
 cont="${4:-}"
+plan_stall_ticks="${VP_PLAN_STALL_TICKS:-0}"
+[[ "$sprints" =~ ^[1-9][0-9]*$ && "$ticks" =~ ^[1-9][0-9]*$ && "$plan_stall_ticks" =~ ^(0|[1-9][0-9]*)$ ]]   || { echo "sprints and ticks must be positive integers; VP_PLAN_STALL_TICKS must be zero or a positive integer" >&2; exit 2; }
 py="${PYTHON:-python3}"
 port="${VP_SERVER_PORT:-25565}"
 rport="${VP_RCON_PORT:-25575}"
@@ -63,11 +67,12 @@ trap cleanup EXIT
 
 sed -e "s/@LEVEL@/$label/" -e "s/@SEED@/4242/" -e "s/@PORT@/$port/g" -e "s/@RPORT@/$rport/" \
   tools/cloud/server.properties.template > run/server.properties
+printf 'server-ip=127.0.0.1\n' >> run/server.properties
 
 echo "NATURAL $label (log $log)"
 # GRADLE_ARGS (optional, word-split on purpose), e.g. GRADLE_ARGS="-I /path/to/init.gradle"
 # shellcheck disable=SC2086
-./gradlew ${GRADLE_ARGS:-} runServer --no-daemon --console=plain > "$log" 2> "$log.err" &
+bash "${VP_GRADLE_RUNNER:-./gradlew}" ${GRADLE_ARGS:-} runServer --no-daemon --console=plain > "$log" 2> "$log.err" &
 server_pid=$!
 
 # wait for the server (up to 10 minutes: first start downloads and decompiles Minecraft)
@@ -80,8 +85,37 @@ grep -q 'Done (' "$log" || { echo "server did not start in time" >&2; exit 1; }
 
 IFS=';' read -ra areas <<< "$forceload"
 for area in "${areas[@]}"; do "$py" tools/rcon.py "forceload add $area" >/dev/null; done
-"$py" tools/rcon.py 'weather clear' 'time set 1000' 'time query gametime'
+if [[ -z "$cont" ]]; then "$py" tools/rcon.py 'weather clear' 'time set 1000' 'time query gametime'
+else "$py" tools/rcon.py 'time query gametime'
+fi
 
+# Compare plan cursors, not unrelated villager jobs or owner changes. An unavailable snapshot is not a stall.
+plan_fingerprint() {
+  local snapshot="$1"
+  [[ "$snapshot" == *"VP090 G02 supply status"* ]] || return 1
+  { printf '%s\n' "$snapshot" | grep -oE 'active loaded plans=[0-9]+|\(step [0-9]+(/[0-9]+)?|parallel step=[0-9]+(/[0-9]+)?' || true; } | sort
+}
+
+# Ground or tree preparation can physically progress while the placement cursor stays at zero.
+# Builder emits this line only after an actual block removal (first block and then bounded intervals).
+clearing_events() {
+  grep -c -E 'wird geraeumt: [0-9]+ Naturbloecke entfernt' "$log" || true
+}
+
+# If active owners are observed only in a scheduled pause, do not charge it against a work stall.
+# With no reported owner phase keep the conservative bound rather than waiting indefinitely.
+plan_work_observed() {
+  local snapshot="$1"
+  [[ "$snapshot" != *"timePhase="* || "$snapshot" == *"timePhase=Arbeit"* ]]
+}
+
+plan_idle_ticks=0
+last_plan_fp=""
+if [[ "$plan_stall_ticks" -gt 0 ]]; then
+  initial_snapshot="$("$py" tools/rcon.py 'vptest090 g02status' 2>/dev/null || true)"
+  last_plan_fp="$(plan_fingerprint "$initial_snapshot" || true)"
+  last_plan_fp="${last_plan_fp:+$last_plan_fp/0/$(clearing_events)}"
+fi
 same=0; last_fp=""
 for ((i = 0; i < sprints; i++)); do
   kill -0 "$server_pid" 2>/dev/null || { echo "server exited during the run" >&2; exit 1; }
@@ -99,10 +133,28 @@ for ((i = 0; i < sprints; i++)); do
   if [[ -n "${VP_STATUS_DUMP:-}" ]]; then
     { echo "=== SPRINT $((i + 1)) $("$py" tools/rcon.py 'time query gametime' 2>/dev/null | tr -d '\r\n')"; printf '%s\n' "$status_out"; } >> "$log.status"
   fi
-  jobs="$(printf '%s\n' "$status_out" | grep -o 'Arbeiten [0-9]*' | awk '{s+=$2} END {print s+0}')"
+  jobs="$(printf '%s\n' "$status_out" | { grep -o 'Arbeiten [0-9]*' || true; } | awk '{s+=$2} END {print s+0}')"
   plans="$(grep -c -E 'Bauplan [a-z_]+ (gestartet|fertiggestellt)' "$log" || true)"
   fp="$jobs/$plans"
   echo "HEARTBEAT sprint $((i + 1))/$sprints jobs=$jobs plans_events=$plans finished=$(grep -c 'fertiggestellt' "$log" || true)"
+  if [[ "$plan_stall_ticks" -gt 0 ]]; then
+    snapshot="$("$py" tools/rcon.py 'vptest090 g02status' 2>/dev/null || true)"
+    plan_fp="$(plan_fingerprint "$snapshot" || true)"
+    plan_fp="${plan_fp:+$plan_fp/$plans/$(clearing_events)}"
+    if [[ -n "$plan_fp" && "$plan_fp" == "$last_plan_fp" ]]; then
+      if plan_work_observed "$snapshot"; then
+        plan_idle_ticks=$((plan_idle_ticks + ticks))
+      fi
+    else
+      plan_idle_ticks=0
+    fi
+    last_plan_fp="$plan_fp"
+    if [[ "$plan_idle_ticks" -ge "$plan_stall_ticks" ]]; then
+      echo "PLAN STALL: no placement, verified site clearing, or plan-event change for $plan_idle_ticks observed work-window ticks; saving before more investigation."
+      printf '%s\n' "$snapshot" > "$log.stall"
+      break
+    fi
+  fi
   if [[ "$fp" == "${last_fp:-}" ]]; then same=$((same + 1)); else same=0; fi
   last_fp="$fp"
   if [[ "${VP_STALL_SPRINTS:-5}" -gt 0 && "$same" -ge "${VP_STALL_SPRINTS:-5}" ]]; then

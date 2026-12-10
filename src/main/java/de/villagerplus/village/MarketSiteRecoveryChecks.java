@@ -5,6 +5,8 @@ import de.villagerplus.VillagerPlus;
 import de.villagerplus.build.Palette;
 import de.villagerplus.job.Ctx;
 import de.villagerplus.job.JobState;
+import de.villagerplus.job.JobUtil;
+import de.villagerplus.net.SetZone;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -296,6 +298,8 @@ public final class MarketSiteRecoveryChecks {
 				&& Network.treasuryEmeralds(ref) == terraceTreasuryBefore,
 				"one high-side cut removes only its verified natural block, stores every dirt drop, and charges no money");
 
+			checks += paidStallProtection(level, ref, owner, moved, palette, before, now);
+
 			BlockPos roadPlaza = ref.bell().east(30);
 			BlockPos roadSite = new BlockPos(ref.bell().getX() + 15, anchor.getY(), ref.bell().getZ());
 			level.getChunkAt(roadSite);
@@ -320,6 +324,92 @@ public final class MarketSiteRecoveryChecks {
 			else ref.bellEntity().setAttached(VillagerPlus.ROADS, originalRoads);
 			ref.dirty();
 		}
+	}
+
+	private static int paidStallProtection(ServerLevel level, VillageRef ref, Villager owner, MarketData.Shop site,
+			Palette palette, Map<BlockPos, Cell> before, long now) {
+		prepareFlatMarketSite(level, site.origin(), before);
+		var staff = owner.getUUID();
+		MarketData.Shop started = new MarketData.Shop(staff, site.origin(), site.facing(), site.kind(), -1, 0,
+			now, site.palette(), false, 0, true);
+		Market.save(ref, new MarketData(Optional.empty(), List.of(started), now + 1_200L, 7));
+		var steps = Market.hut(started, palette);
+		var first = steps.get(0);
+		var second = steps.get(1);
+		if (first.free() || second.free() || first.item() != second.item()
+			|| first.pos().getX() == second.pos().getX() && first.pos().getZ() == second.pos().getZ())
+			throw new IllegalStateException("Market protection fixture needs two distinct paid foundation columns");
+		for (var step : List.of(first, second)) level.setBlock(step.pos(), Blocks.DIRT.defaultBlockState(), 3);
+		BlockPos stand = Market.counter(started);
+		owner.setPos(stand.getX() + 0.5, stand.getY(), stand.getZ() + 0.5);
+		List<Container> stores = Balance.storage(level, ref);
+		Container stock = stores.getFirst();
+		stock.setItem(0, new ItemStack(first.item(), 8));
+		stock.setChanged();
+		long treasury = Network.treasuryEmeralds(ref);
+		List<ItemStack> wallet = snapshotInventory(owner.getInventory());
+		var memory = owner.getAttachedOrCreate(VillagerPlus.MEMORY);
+		int jobs = memory.jobsDone;
+		int beforeFirst = publicUnits(stores, first.item());
+		Ctx context = new Ctx(level, owner, new JobState(), memory, ref, now + 200L);
+		int checks = check(0, Market.work(context) && Market.shop(ref, staff).progress() == 1
+			&& level.getBlockState(first.pos()).equals(first.make().apply(net.minecraft.world.level.block.Block.byItem(first.item())))
+			&& publicUnits(stores, first.item()) == beforeFirst - first.cost(),
+			"a real paid first foundation step produces a partially built stall");
+
+		List<ZonePolicy.Zone> prior = ref.bellEntity().getAttached(VillagerPlus.ZONES);
+		BlockPos protectedPos = second.pos();
+		List<StorageSnapshot> paidStock = snapshotStorage(level, stores);
+		try {
+			checks = check(checks, ZonePolicy.apply(ref, new SetZone(ref.bell(), protectedPos.getX(), protectedPos.getZ(),
+				protectedPos.getX(), protectedPos.getZ(), "protected", false)) && ZonePolicy.blocksWork(ref, protectedPos),
+				"the live Sperrzone covers only the still-pending foundation column");
+			boolean worked = Market.work(new Ctx(level, owner, new JobState(), memory, ref, now + 400L));
+			MarketData.Shop stopped = Market.shop(ref, staff);
+			checks = check(checks, !worked && stopped.progress() == 1 && stopped.opened() == 0
+				&& level.getBlockState(protectedPos).is(Blocks.DIRT) && memory.jobsDone == jobs + 1
+				&& sameStorage(paidStock, snapshotStorage(level, stores)) && sameInventory(wallet, snapshotInventory(owner.getInventory()))
+				&& Network.treasuryEmeralds(ref) == treasury, "late protected terrain stops construction without debit, progress, opening or rent");
+		} finally {
+			if (prior == null) ref.bellEntity().removeAttached(VillagerPlus.ZONES);
+			else ref.bellEntity().setAttached(VillagerPlus.ZONES, prior);
+			ref.dirty();
+		}
+		checks = check(checks, Market.work(new Ctx(level, owner, new JobState(), memory, ref, now + 600L))
+			&& Market.shop(ref, staff).progress() == 2 && Market.shop(ref, staff).opened() == 0
+			&& level.getBlockState(protectedPos).equals(second.make().apply(net.minecraft.world.level.block.Block.byItem(second.item())))
+			&& publicUnits(stores, second.item()) == beforeFirst - first.cost() - second.cost()
+			&& memory.jobsDone == jobs + 2 && Network.treasuryEmeralds(ref) == treasury,
+			"removing just the Sperrzone resumes exactly one paid step and charges no rent");
+		BlockPos chestPos = Market.stockPos(started);
+		var finalStep = steps.getLast();
+		MarketData.Shop finalCursor = Market.shop(ref, staff).progress(steps.size()-1, now + 700L, false);
+		Market.save(ref, new MarketData(Optional.empty(), List.of(finalCursor), now + 1_200L, 7));
+		var desired = finalStep.make().apply(net.minecraft.world.level.block.Block.byItem(finalStep.item()));
+		level.setBlock(chestPos, desired, 3);
+		var foreign = (net.minecraft.world.level.block.entity.ChestBlockEntity) level.getBlockEntity(chestPos);
+		var unrelated = UUID.randomUUID();
+		foreign.setAttached(VillagerPlus.OWNER, unrelated);
+		foreign.setItem(0, new ItemStack(Items.DIAMOND));
+		stock.setItem(0, new ItemStack(Items.CHEST, 2));
+		stock.setChanged();
+		checks = check(checks, !Market.work(new Ctx(level, owner, new JobState(), memory, ref, now + 800L))
+			&& Market.shop(ref, staff).opened() == 0 && Market.shop(ref, staff).progress() == steps.size()-1
+			&& unrelated.equals(foreign.getAttached(VillagerPlus.OWNER)) && foreign.getItem(0).is(Items.DIAMOND)
+			&& stock.getItem(0).getCount() == 2, "an exact-looking foreign chest cannot be adopted or charged as the stock chest");
+		foreign.clearContent();
+		level.setBlock(chestPos, Blocks.AIR.defaultBlockState(), 3);
+		checks = check(checks, Market.work(new Ctx(level, owner, new JobState(), memory, ref, now + 900L))
+			&& Market.shop(ref, staff).opened() > 0 && Market.shop(ref, staff).progress() == steps.size()
+			&& Market.stock(level, Market.shop(ref, staff)) != null && stock.getItem(0).getCount() == 1
+			&& Network.treasuryEmeralds(ref) == treasury, "only an actually paid single owned stock chest opens the stall");
+
+		return checks;
+	}
+
+	private static int publicUnits(List<Container> stores, net.minecraft.world.item.Item item) {
+		return stores.stream().mapToInt(store -> JobUtil.count(store, stack -> stack.is(item)
+			&& stack.getComponents().equals(new ItemStack(item).getComponents()))).sum();
 	}
 
 	private static void prepareFlatMarketSite(ServerLevel level, BlockPos center, Map<BlockPos, Cell> before) {

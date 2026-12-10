@@ -11,6 +11,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import de.villagerplus.world.LoadedColumns;
+import de.villagerplus.world.PlacedNaturalLogs;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
@@ -400,6 +402,10 @@ public final class Woodcutting {
 			return false;
 		}
 		if (base != null && !de.villagerplus.world.LoadedColumns.ready(level, base)) return true;
+		if (base != null && PlacedNaturalLogs.protectedLog(level, base)) {
+			abandonProtectedTree(c, work);
+			return true;
+		}
 		if (planWoodDemand && base != null && !matchesRequestedLog(level.getBlockState(base).getBlock(), demandedLogs)) {
 			// A saved cursor can outlive its original construction request. Preserve a replant location,
 			// but do not keep harvesting a species the active plan cannot use.
@@ -485,6 +491,7 @@ public final class Woodcutting {
 				st.clearTarget();
 				st.woodCheckAt = c.now() + 20;
 			}
+			if (planWoodDemand && !reservedCanopyWork && base.equals(st.target)) noteOrdinaryTimberRoute(c, base);
 			return true;
 		}
 		List<BlockPos> logs = connectedLogs(level, base);
@@ -681,14 +688,15 @@ public final class Woodcutting {
 	static BlockPos findTree(Ctx c, boolean restrictToPlan, Set<String> demandedLogs) {
 		walkBackBudget = WALKBACK_BFS_PER_CALL;
 		BlockPos street = c.village() == null ? null : de.villagerplus.build.Builder.villageReturn(c.level(), c.village().bell());
-		if (!restrictToPlan) return findTree(c, false, demandedLogs, searchRadius(false), false, street);
+		OrdinaryTreeClaims claims = ordinaryTreeClaims(c.level(), c.v(), c.now());
+		if (!restrictToPlan) return findTree(c, false, demandedLogs, searchRadius(false), false, street, claims);
 		// Plan wood, ring by ring around the village chest (the stock the wood is delivered to): inside one ring the strict
 		// village footprint comes first and only then the building-protected pass; a farther ring is only searched when the
 		// nearer one holds nothing. Without the inner ring a lone strict tree 70 blocks away beat a relaxed tree 10 blocks from the chest.
 		BlockPos tree = null;
 		for (int ring : PLAN_RINGS) {
-			tree = findTree(c, true, demandedLogs, ring, false, street);
-			if (tree == null) tree = findTree(c, true, demandedLogs, ring, true, street);
+			tree = findTree(c, true, demandedLogs, ring, false, street, claims);
+			if (tree == null) tree = findTree(c, true, demandedLogs, ring, true, street, claims);
 			if (tree != null) break;
 		}
 		return tree;
@@ -703,7 +711,8 @@ public final class Woodcutting {
 
 	private record TreeCandidate(BlockPos root, int d2) { }
 
-	private static BlockPos findTree(Ctx c, boolean restrictToPlan, Set<String> demandedLogs, int radius, boolean relaxed, BlockPos street) {
+	private static BlockPos findTree(Ctx c, boolean restrictToPlan, Set<String> demandedLogs, int radius, boolean relaxed,
+			BlockPos street, OrdinaryTreeClaims claims) {
 		ServerLevel level = c.level();
 		// Plan wood is measured from the village chest (where it is delivered); the free cycle stays around the worker.
 		BlockPos chestAnchor = restrictToPlan && c.village() != null ? c.village().chestPos(level) : null;
@@ -719,10 +728,9 @@ public final class Woodcutting {
 				int d2 = dx * dx + dz * dz;
 				int x = center.getX() + dx;
 				int z = center.getZ() + dz;
-				if (!de.villagerplus.world.LoadedColumns.readyChunk(level, x >> 4, z >> 4)) {
-					continue;
-				}
-				int y = de.villagerplus.world.LoadedColumns.heightOrMinY(level, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z) - 1;
+				Integer height = de.villagerplus.world.LoadedColumns.height(level, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+				if (height == null) continue;
+				int y = height - 1;
 				if (Math.abs(y - center.getY()) > 24 || !level.getBlockState(pos.set(x, y, z)).is(BlockTags.OVERWORLD_NATURAL_LOGS)) {
 					continue;
 				}
@@ -743,12 +751,80 @@ public final class Woodcutting {
 		candidates.sort(Comparator.comparingInt(TreeCandidate::d2));
 		for (TreeCandidate candidate : candidates) {
 			BlockPos root = candidate.root();
-			if (!isHarvestableTree(level, root)) continue;
-			if (claimedByOther(level, c.v(), root)) continue;
+			if (!isWoodcutterTree(level, root)) continue;
+			if (claims.blocksWoodcutter(root)) continue;
 			int verdict = street == null ? WALKBACK_SAFE : walkBack(level, street, root, level.getGameTime());
 			if (verdict == WALKBACK_SAFE) return root;
 		}
 		return null;
+	}
+
+	// Remote claims cover active travel, never old persistent roots alone.
+	static final long TIMBER_ROUTE_CLAIM_TICKS = 160L;
+
+	private static void noteOrdinaryTimberRoute(Ctx c, BlockPos root) {
+		var villager = c.v();
+		BlockPos waypoint = JobUtil.currentReachableLongWaypoint(villager, root, c.now());
+		if (waypoint == null) return;
+		var profession = villager.getVillagerData();
+		double distance = villager.position().distanceTo(net.minecraft.world.phys.Vec3.atBottomCenterOf(root));
+		var prior = c.st().timberRouteClaim;
+		boolean same = prior != null && prior.level() == c.level() && root.equals(prior.root());
+		if (!same || (c.now() >= prior.progressedAt() && distance <= prior.closest() - 1.0)) {
+			c.st().timberRouteClaim = new JobState.TimberRouteClaim(c.level(), root.immutable(), waypoint,
+				profession, distance, c.now());
+		} else if (c.now() >= prior.progressedAt() && c.now() - prior.progressedAt() < TIMBER_ROUTE_CLAIM_TICKS
+				&& profession == prior.professionState() && !waypoint.equals(prior.waypoint())) {
+			// A legitimate next waypoint can keep the old grace, but only measured forward progress renews it.
+			c.st().timberRouteClaim = new JobState.TimberRouteClaim(c.level(), root.immutable(), waypoint,
+				profession, prior.closest(), prior.progressedAt());
+		}
+	}
+
+	private static boolean freshTimberRouteClaim(ServerLevel level, net.minecraft.world.entity.npc.villager.Villager worker,
+			BlockPos root, long now) {
+		JobState state = JobManager.stateIfKnown(worker);
+		var claim = state == null ? null : state.timberRouteClaim;
+		if (claim == null || claim.level() != level || !root.equals(claim.root())
+				|| !root.equals(state.target) || claim.professionState() != worker.getVillagerData()
+				|| now < claim.progressedAt() || now - claim.progressedAt() >= TIMBER_ROUTE_CLAIM_TICKS
+				|| worker.isBaby() || worker.isSleeping() || worker.isTrading()) return false;
+		var walk = worker.getBrain().getMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.WALK_TARGET).orElse(null);
+		return walk != null && claim.waypoint().equals(walk.getTarget().currentBlockPosition());
+	}
+
+	/** Separate existing local envelopes; same fresh remote evidence is shared by both ordinary selectors. */
+	public static final class OrdinaryTreeClaims {
+		private final Set<Long> nearBuilder = new HashSet<>(), nearWoodcutter = new HashSet<>(), remote = new HashSet<>();
+
+		private OrdinaryTreeClaims() { }
+
+		public boolean blocksBuilder(BlockPos root) {
+			return nearBuilder.contains(root.asLong()) || remote.contains(root.asLong());
+		}
+
+		boolean blocksWoodcutter(BlockPos root) {
+			return nearWoodcutter.contains(root.asLong()) || remote.contains(root.asLong());
+		}
+	}
+
+	public static OrdinaryTreeClaims ordinaryTreeClaims(ServerLevel level,
+			net.minecraft.world.entity.npc.villager.Villager worker, long now) {
+		OrdinaryTreeClaims result = new OrdinaryTreeClaims();
+		// Cache only entity membership, never attachment contents: another resident can select this same tick.
+		for (var other : de.villagerplus.village.Villages.loadedVillagerView(level)) {
+			if (other == worker || !other.isAlive() || other.level() != level) continue;
+			var work = other.getAttached(de.villagerplus.VillagerPlus.WOODCUTTER_WORK);
+			BlockPos root = work == null ? null : work.root().orElse(null);
+			if (root == null) continue;
+			var cell = new net.minecraft.world.phys.AABB(root);
+			var body = other.getBoundingBox();
+			long pos = root.asLong();
+			if (body.intersects(cell.inflate(4))) result.nearBuilder.add(pos);
+			if (body.intersects(cell.inflate(48))) result.nearWoodcutter.add(pos);
+			if (!result.nearBuilder.contains(pos) && freshTimberRouteClaim(level, other, root, now)) result.remote.add(pos);
+		}
+		return result;
 	}
 
 	/** True when another resident's woodcutter cursor already holds this tree (two workers on one trunk only waste each other's time). */
@@ -908,8 +984,9 @@ public final class Woodcutting {
 		int gx = stand.getX() + (int) Math.round(dx * factor), gz = stand.getZ() + (int) Math.round(dz * factor);
 		for (int ox = -2; ox <= 2; ox++) for (int oz = -2; oz <= 2; oz++) {
 			int x = gx + ox, z = gz + oz;
-			if (!de.villagerplus.world.LoadedColumns.readyChunk(level, x >> 4, z >> 4)) continue;
-			BlockPos feet = new BlockPos(x, de.villagerplus.world.LoadedColumns.heightOrMinY(level, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z), z);
+			Integer height = de.villagerplus.world.LoadedColumns.height(level, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+			if (height == null) continue;
+			BlockPos feet = new BlockPos(x, height, z);
 			if (standableCell(level, feet)) return feet;
 		}
 		return null;
@@ -1016,8 +1093,9 @@ public final class Woodcutting {
 					long column = BlockPos.asLong(x, 0, z);
 					if (!checkedColumns.add(column)) continue;
 					if (++inspected > RESERVED_CANOPY_SEARCH_COLUMNS) return best;
-					if (!de.villagerplus.world.LoadedColumns.readyChunk(level, x >> 4, z >> 4)) continue;
-					int y = de.villagerplus.world.LoadedColumns.heightOrMinY(level, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z) - 1;
+					Integer height = de.villagerplus.world.LoadedColumns.height(level, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+					if (height == null) continue;
+					int y = height - 1;
 					if (Math.abs(y - worker.getY()) > 64 || !level.getBlockState(new BlockPos(x, y, z)).is(BlockTags.OVERWORLD_NATURAL_LOGS)) continue;
 					int baseY = y;
 					while (y - baseY < 48 && level.getBlockState(new BlockPos(x, baseY - 1, z)).is(BlockTags.LOGS)) baseY--;
@@ -1027,7 +1105,7 @@ public final class Woodcutting {
 					if (!smallSafeCanopy(level, ref, root, logs)) continue;
 					if (parcel.road() && !leavesOverRoad(level, root, logs, parcel.roadCell())) continue;
 					double distance = root.distSqr(worker);
-					if (distance < bestDistance) {
+					if (distance < bestDistance && !claimedByOther(level, c.v(), root)) {
 						best = root.immutable();
 						bestDistance = distance;
 					}
@@ -1080,7 +1158,7 @@ public final class Woodcutting {
 	}
 
 	private static boolean smallSafeCanopy(ServerLevel level, VillageRef ref, BlockPos root, List<BlockPos> logs) {
-		if (!reservedCanopySizeAllowed(logs.size(), canopyHeight(root, logs)) || !isHarvestableTree(level, root)) return false;
+		if (!reservedCanopySizeAllowed(logs.size(), canopyHeight(root, logs)) || !isWoodcutterTree(level, root)) return false;
 		int topY = logs.stream().mapToInt(BlockPos::getY).max().orElse(root.getY());
 		if (level.getPoiManager().getInRange(point -> point.is(PoiTypes.HOME) || point.is(PoiTypes.MEETING), root, 8,
 				PoiManager.Occupancy.ANY).findAny().isPresent()) return false;
@@ -1209,6 +1287,11 @@ public final class Woodcutting {
 			&& rootSoil(level.getBlockState(base.below())) && hasCanopy(level, base) && !hasBuiltWoodNearby(level, base);
 	}
 
+	// Other professions may still use the existing geometric check; this provenance only governs timber harvesting.
+	static boolean isWoodcutterTree(ServerLevel level, BlockPos base) {
+		return PlacedNaturalLogs.unmarkedNaturalLog(level, base) && isHarvestableTree(level, base);
+	}
+
 	/** Logs beside a built wooden feature are decorative/structural and remain protected. */
 	private static boolean hasBuiltWoodNearby(ServerLevel level, BlockPos base) {
 		for (BlockPos pos : BlockPos.betweenClosed(base.offset(-2, -1, -2), base.offset(2, 12, 2))) {
@@ -1225,7 +1308,7 @@ public final class Woodcutting {
 	}
 
 	/** Alle zusammenhaengenden Staemme ab dem Fuss, hoechste zuerst. */
-	private static List<BlockPos> connectedLogs(ServerLevel level, BlockPos base) {
+	static List<BlockPos> connectedLogs(ServerLevel level, BlockPos base) {
 		Set<Long> seen = new HashSet<>();
 		ArrayDeque<BlockPos> queue = new ArrayDeque<>();
 		List<BlockPos> out = new ArrayList<>();
@@ -1233,7 +1316,7 @@ public final class Woodcutting {
 		seen.add(base.asLong());
 		while (!queue.isEmpty() && out.size() < MAX_LOGS) {
 			BlockPos p = queue.poll();
-			if (!level.getBlockState(p).is(BlockTags.OVERWORLD_NATURAL_LOGS)) {
+			if (!PlacedNaturalLogs.unmarkedNaturalLog(level, p)) {
 				continue;
 			}
 			out.add(p);
@@ -1241,7 +1324,7 @@ public final class Woodcutting {
 				for (int dy = 0; dy <= 1; dy++) {
 					for (int dz = -1; dz <= 1; dz++) {
 						BlockPos n = p.offset(dx, dy, dz);
-						if (level.getBlockState(n).is(BlockTags.OVERWORLD_NATURAL_LOGS) && seen.add(n.asLong())) {
+						if (seen.add(n.asLong()) && PlacedNaturalLogs.unmarkedNaturalLog(level, n)) {
 							queue.add(n);
 						}
 					}
@@ -1269,10 +1352,26 @@ public final class Woodcutting {
 		return namespace + ":" + path;
 	}
 
+	private static void abandonProtectedTree(Ctx c, WoodcutterWork work) {
+		Anim.cancelBreaking(c.v());
+		setWork(c, work.abandonTree());
+		c.st().clearTarget();
+		c.st().woodCheckAt = c.now() + 40;
+	}
+
 	private static boolean finishPendingRemoval(Ctx c, WoodcutterWork work) {
 		ServerLevel level = c.level();
 		BlockPos log = work.log().orElse(null);
-		if (log != null && !de.villagerplus.world.LoadedColumns.ready(level, log)) return true;
+		if (log != null && !LoadedColumns.ready(level, log)) return true;
+		BlockPos root = work.root().orElse(null);
+		boolean placedLog = log != null && PlacedNaturalLogs.protectedLog(level, log);
+		if (!work.removalConfirmed()) {
+			if (root != null && !LoadedColumns.ready(level, root)) return true;
+			if (placedLog || (root != null && PlacedNaturalLogs.protectedLog(level, root))) {
+				abandonProtectedTree(c, work);
+				return true;
+			}
+		}
 		boolean matchingLog = log != null && level.getBlockState(log).is(BlockTags.OVERWORLD_NATURAL_LOGS)
 			&& BuiltInRegistries.BLOCK.getKey(level.getBlockState(log).getBlock()).toString().equals(work.pendingBlock());
 		if (!work.removalConfirmed() && matchingLog) {
@@ -1285,11 +1384,16 @@ public final class Woodcutting {
 			c.setActivity("wartet auf freien Inventarplatz für den gefällten Stamm");
 			return true;
 		}
-		if (!work.removalConfirmed() && work.root().filter(root -> hasBuiltWoodNearby(level, root)).isPresent()) {
+		if (!work.removalConfirmed() && root != null && hasBuiltWoodNearby(level, root)) {
 			setWork(c, work.abandonTree());
 			return true;
 		}
 		if (!work.removalConfirmed() && matchingLog) {
+			// Someone may have replaced an intervening trunk with a protected log between the crack and removal ticks.
+			if (root != null && !connectedLogs(level, root).contains(log)) {
+				abandonProtectedTree(c, work);
+				return true;
+			}
 			BlockState felled = level.getBlockState(log);
 			if (!level.setBlock(log, Blocks.AIR.defaultBlockState(), 3)) return true;
 			setWork(c, work.confirmRemoval());

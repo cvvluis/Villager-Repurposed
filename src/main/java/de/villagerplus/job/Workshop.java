@@ -1,5 +1,6 @@
 package de.villagerplus.job;
 
+import de.villagerplus.mixin.CompoundContainerAccessorMixin;
 import de.villagerplus.village.RecipeIndex;
 
 import de.villagerplus.village.VillageData;
@@ -15,6 +16,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.Container;
+import net.minecraft.world.CompoundContainer;
 import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -22,7 +24,12 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.item.crafting.CraftingInput;
 import net.minecraft.world.item.crafting.CraftingRecipe;
 import net.minecraft.world.item.crafting.RecipeHolder;
+import net.minecraft.world.item.crafting.ShapedRecipe;
+import net.minecraft.world.item.crafting.ShapelessRecipe;
+import net.minecraft.world.level.block.entity.BarrelBlockEntity;
+import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
+import net.minecraft.world.level.block.entity.RandomizableContainerBlockEntity;
 
 /**
  * Werkstatt: Wenn dem Dorf fuer einen Bau ein bestimmtes Material fehlt ({@code VillageData.wanted}), versucht der
@@ -31,6 +38,7 @@ import net.minecraft.world.level.block.entity.HopperBlockEntity;
  * Nicht herstellbares (Bruchstein, Sandstein ...) muss abgebaut werden ({@link Mining}).
  */
 public final class Workshop {
+	private static final int MAX_LAGER_RECIPE_CHAIN_DEPTH = 4;
 	private Workshop() {
 	}
 
@@ -67,16 +75,21 @@ public final class Workshop {
 		return false;
 	}
 
+	public static boolean hasPlanAnvilOre(Ctx c, Container stock) {
+		return c.village() != null && SmithSmelting.hasPlanAnvilInput(c.level(), c.village(), stock);
+	}
+
 	/** true = beschaeftigt. */
 	public static boolean tick(Ctx c) {
 		VillageRef ref = c.village();
 		if (ref == null) return false;
+		if (ref.data().wanted.isEmpty() && WallFunding.work(c, ref)) return true;
 		BlockPos chest = JobUtil.chest(c);
 		Container box = chest == null ? null : JobUtil.box(c);
 		if (box == null) {
 			return false;
 		}
-		if (ref.data().wanted.isEmpty()) return SmithSmelting.workPlanStone(c, ref, box);
+		if (ref.data().wanted.isEmpty()) return SmithSmelting.workPlanMaterials(c, ref, box);
 		// Whole search below is recipe-heavy and pure in (chest, wanted, plan); skip it while nothing changed.
 		int fingerprint = (JobState.fingerprint(box) * 31 + ref.data().wanted.hashCode()) * 31 + (ref.data().hasPlan() ? 1 : 0);
 		if (c.st().knownNoWork("workshop", fingerprint, c.now())) return false;
@@ -102,7 +115,7 @@ public final class Workshop {
 				return true;
 			}
 		}
-		if (ref.data().hasPlan() && SmithSmelting.workPlanStone(c, ref, box)) {
+		if (ref.data().hasPlan() && SmithSmelting.workPlanMaterials(c, ref, box)) {
 			return true;
 		}
 		for (String entry : new ArrayList<>(ref.data().wanted)) {
@@ -138,10 +151,9 @@ public final class Workshop {
 
 	private static boolean fetchRecipeInputsFromLager(Ctx c, VillageRef ref, Container chest, Item target,
 		int depth, java.util.Set<Item> visited) {
-		if (depth > 4 || !visited.add(target)) return false;
+		if (depth > MAX_LAGER_RECIPE_CHAIN_DEPTH || !visited.add(target)) return false;
 		if (ref.data().extra.lager.isEmpty()) return false;
-		List<Container> stores = de.villagerplus.village.Lager.containers(c.level(), ref.data()).stream()
-			.filter(store -> store != chest).distinct().toList();
+		List<Container> stores = de.villagerplus.village.Lager.warehouseSources(c.level(), ref);
 		if (stores.isEmpty()) return false;
 		Container combined = de.villagerplus.village.Lager.combined(c.level(), ref);
 		if (combined == null) return false;
@@ -227,12 +239,39 @@ public final class Workshop {
 					CraftingRecipe candidate = candidateHolder.value();
 					ItemStack preview = RecipeCrafting.preview(candidate);
 					if (preview == null || preview.isEmpty() || preview.is(target) || !needed.test(preview)) continue;
+					if (terminalRecipeReadUnnecessary(depth, candidate, chest)) continue;
 					if (RecipeCrafting.inputFor(candidate, chest, c.level()) != null) continue;
 					if (fetchRecipeInputsFromLager(c, ref, chest, preview.getItem(), depth + 1, visited)) return true;
 				}
 			}
 		}
 		return false;
+	}
+
+	/** The next recursive call would return at its depth guard, regardless of this probe's result. */
+	static boolean terminalRecipeReadUnnecessary(int depth, CraftingRecipe candidate, Container chest) {
+		if (depth != MAX_LAGER_RECIPE_CHAIN_DEPTH
+				|| (candidate.getClass() != ShapedRecipe.class && candidate.getClass() != ShapelessRecipe.class)) return false;
+		if (!lootFreeVanillaLeaf(chest)) {
+			// A real double chest is two physical leaves. Opaque wrappers and deeper trees stay on the old path.
+			if (chest == null || chest.getClass() != CompoundContainer.class
+					|| !(chest instanceof CompoundContainerAccessorMixin pair)
+					|| !lootFreeVanillaLeaf(pair.villagerplus$getContainer1())
+					|| !lootFreeVanillaLeaf(pair.villagerplus$getContainer2())) return false;
+		}
+		// Exact vanilla recipe classes can still carry mod-provided predicates through Fabric.
+		var ingredients = candidate.placementInfo().ingredients();
+		for (int i = 0; i < ingredients.size(); i++) {
+			if (ingredients.get(i).getCustomIngredient() != null) return false;
+		}
+		return true;
+	}
+
+	private static boolean lootFreeVanillaLeaf(Container box) {
+		if (box == null) return false;
+		Class<?> type = box.getClass();
+		return (type == ChestBlockEntity.class || type == BarrelBlockEntity.class)
+			&& ((RandomizableContainerBlockEntity) box).getLootTable() == null;
 	}
 
 	private static int targetDemand(VillageRef ref, Item target) {
@@ -302,7 +341,7 @@ public final class Workshop {
 		if (d.extra.lager.isEmpty()) {
 			return false;
 		}
-		List<Container> lagers = de.villagerplus.village.Lager.containers(c.level(), d);
+		List<Container> lagers = de.villagerplus.village.Lager.warehouseSources(c.level(), ref);
 		Container allStock = de.villagerplus.village.Lager.combined(c.level(), ref);
 		boolean planStoneChain = PlanStoneSupply.needsFurnace(c.level(), d, allStock == null ? box : allStock);
 		for (String entry : new ArrayList<>(d.wanted)) {
@@ -344,7 +383,7 @@ public final class Workshop {
 				return true;
 			}
 			// Dorfkiste voll: erst einen Platz frei raeumen (unwichtige Ware ins Lager), nichts wird weggeworfen.
-			if (!de.villagerplus.village.Lager.freeSlot(c.level(), d, box, s -> {
+			if (!de.villagerplus.village.Lager.freeSlot(box, lagers, s -> {
 				String id = BuiltInRegistries.ITEM.getKey(s.getItem()).toString();
 				return d.wanted.stream().anyMatch(w -> w.startsWith(id + "#")) || s.is(Items.EMERALD) || de.villagerplus.build.Builder.planNeeds(d, s);
 			})) {

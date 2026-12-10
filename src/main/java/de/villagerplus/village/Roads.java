@@ -1214,8 +1214,7 @@ public final class Roads {
 
  /** Dev/autotest probe for station boarding cursor selection on a paved route. */
  public static int stationRailStartForCheck(ServerLevel level,BlockPos a,BlockPos b,BlockPos station,Map<String,Long> state,String routeKey) {
-  int length=RoadRoute.length(state,routeKey,a,b);
-  return findStationRailStart(level,a,b,station,length/2+1,length,state,routeKey);
+  return findStationRailStart(level,a,b,station,RoadRoute.decodePoints(state,routeKey,a,b));
  }
 
  public static final int METROPOLIS=90;
@@ -1351,24 +1350,33 @@ public final class Roads {
   return selected;
  }
 
- private static int findStationRailStart(ServerLevel level,BlockPos a,BlockPos b,BlockPos station,int last,int total,
-                                         Map<String,Long> state,String routeKey) {
-  int selected=-1;double distance=24*24;
+ static int findStationRailStart(ServerLevel level,BlockPos a,BlockPos b,BlockPos station,RoadRoute.PointSequence route) {
+  int total=route.length(),last=total/2+1;
+  int selected=-1,modernFallback=-1;
+  double distance=24*24,fallbackDistance=24*24;
+  boolean modern=route.modern();
   for(int cursor=0;cursor<=last;cursor++) {
-   BlockPos point=RoadRoute.point(state,routeKey,a,b,cursor);
-   if(!de.villagerplus.world.LoadedColumns.ready(level, point))continue;
+   BlockPos point=route.point(cursor);
+   double candidate=station.distSqr(point);
+   boolean preferredDistance=candidate<distance;
+   boolean fallbackDistanceMet=modern&&candidate<=fallbackDistance;
+   if((!preferredDistance&&!fallbackDistanceMet)||!de.villagerplus.world.LoadedColumns.ready(level, point))continue;
    RailSite site=findRailSite(level,point.getX(),point.getZ(),a.getY());
    if(site==null)continue;
+   // On a stored detour, compare actual route points rather than reusing a straight-line index.
+   // Preserve the fallback's inclusive radius and later-cursor tie, but only for loaded usable cells.
+   if(fallbackDistanceMet){modernFallback=cursor;fallbackDistance=candidate;}
+   if(!preferredDistance)continue;
    BlockState footing=level.getBlockState(site.support());
    BlockState rail=level.getBlockState(site.rail());
    if(!(railRoad(footing)||rail.getBlock() instanceof net.minecraft.world.level.block.BaseRailBlock))continue;
-   double candidate=station.distSqr(point);
-   if(candidate<distance){selected=cursor;distance=candidate;}
+   selected=cursor;distance=candidate;
   }
+  if(modern)return selected>=0?selected:modernFallback;
   if(selected<0) {
    int fallback=stationStartCursor(a,b,station,last,total);
    if(fallback>=0) {
-    BlockPos point=RoadRoute.point(state,routeKey,a,b,fallback);
+    BlockPos point=route.point(fallback);
     if(de.villagerplus.world.LoadedColumns.ready(level, point)&&findRailSite(level,point.getX(),point.getZ(),a.getY())!=null)selected=fallback;
    }
   }
@@ -1399,28 +1407,30 @@ public final class Roads {
 	   &&entity.getAttached(VillagerPlus.VILLAGE)==ref.data();
 	 }
 
-	static boolean railReady(ServerLevel level,VillageRef ref) {
-	  if(!validRailVillage(level,ref))return false;
-	  int population=Villages.residents(level,ref,de.villagerplus.Config.VILLAGE_RADIUS,v->v.isAlive()).size();
-	  if(population<RAIL_POP||!RailResources.hasCentralStorage(level,ref)||!railProgressReady(level,ref))return false;
-	  // Each endpoint needs its own public iron, gold, and redstone reserve; rails are paid for per segment.
-	  return RailResources.hasMetallurgyStock(level,ref);
-	 }
+	static boolean railReady(ServerLevel level, VillageRef ref) {
+		return railReadinessBlocker(level, ref) == null;
+	}
 
-	/** The builder's full civic sequence is the local civilization-progress gate for rail. */
-	private static boolean railProgressReady(ServerLevel level,VillageRef ref) {
-	  String[] depots={de.villagerplus.build.Blueprints.GRANARY,de.villagerplus.build.Blueprints.TOOLSHED,
-	   de.villagerplus.build.Blueprints.STATION};
-	  for(String type:depots) {
-	   BlockPos origin=Specials.get(ref,type);
-	   if(origin==null||!de.villagerplus.world.LoadedColumns.ready(level, origin)||!RailResources.hasDepot(level,ref,type))return false;
-	  }
-	  if(!Specials.has(ref,de.villagerplus.build.Blueprints.KITCHEN))return false;
-	  BlockPos kitchen=Specials.get(ref,de.villagerplus.build.Blueprints.KITCHEN);
-	  if(kitchen==null||!de.villagerplus.world.LoadedColumns.ready(level, kitchen))return false;
-	  BlockPos school=ref.data().extra.school.orElse(null);
-	  return school!=null&&de.villagerplus.world.LoadedColumns.ready(level, school);
-	 }
+	/** The first failed runtime prerequisite; shared by the scheduler and board so the display cannot drift. */
+	static String railReadinessBlocker(ServerLevel level, VillageRef ref) {
+		if (!validRailVillage(level, ref)) return "Glocke nicht geladen";
+		int population = Villages.residents(level, ref, Config.VILLAGE_RADIUS, v -> v.isAlive()).size();
+		if (population < RAIL_POP) return population + "/" + RAIL_POP + " Bewohner";
+		if (!RailResources.hasCentralStorage(level, ref)) return "Dorfkiste oder öffentliches Lager fehlt";
+		String[] types = {de.villagerplus.build.Blueprints.GRANARY, de.villagerplus.build.Blueprints.TOOLSHED,
+			de.villagerplus.build.Blueprints.STATION};
+		String[] labels = {"Kornspeicher", "Werkzeugkammer", "Bahnhof"};
+		for (int i = 0; i < types.length; i++) {
+			BlockPos origin = Specials.get(ref, types[i]);
+			if (origin == null || !de.villagerplus.world.LoadedColumns.ready(level, origin)
+				|| !RailResources.hasDepot(level, ref, types[i])) return labels[i] + " nicht nutzbar";
+		}
+		BlockPos kitchen = Specials.get(ref, de.villagerplus.build.Blueprints.KITCHEN);
+		if (kitchen == null || !de.villagerplus.world.LoadedColumns.ready(level, kitchen)) return "Küche nicht nutzbar";
+		BlockPos school = ref.data().extra.school.orElse(null);
+		if (school == null || !de.villagerplus.world.LoadedColumns.ready(level, school)) return "Schule nicht nutzbar";
+		return RailResources.hasMetallurgyStock(level, ref) ? null : "Eisen, Gold oder Redstone fehlt";
+	}
 
  /** A rail piece (or the station platform) the village tick found affordable and that a road builder must now place. */
  public record RailWork(BlockPos peer,BlockPos site,boolean powered,boolean support) { }
@@ -1444,7 +1454,7 @@ public final class Roads {
   return true;
  }
 
- /** Pending physical rail job saved by the village tick (key "rail&lt;peer&gt;:work"), or null. Never loads chunks. */
+ /** Pending physical rail job still authorized for both live endpoints, or null. Never loads chunks. */
  public static RailWork pendingRailWork(ServerLevel level,VillageRef ref) {
   if(ref==null||ref.bellEntity()==null)return null;
   Map<String,Long> state=ref.bellEntity().getAttachedOrElse(VillagerPlus.ROADS,Map.of());
@@ -1455,6 +1465,13 @@ public final class Roads {
    if(site==null)continue;
    BlockPos pos=BlockPos.of(site);
    if(!de.villagerplus.world.LoadedColumns.ready(level,pos))continue;
+   // A saved queue entry is not authority to fetch material. Keep it intact while a peer is
+   // unavailable, but recheck both endpoints before giving it to a worker.
+   BlockPos peerBell=link.bell();
+   if(!de.villagerplus.world.LoadedColumns.ready(level,peerBell)
+    ||!(level.getBlockEntity(peerBell) instanceof net.minecraft.world.level.block.entity.BellBlockEntity bell))continue;
+   VillageData peerData=bell.getAttached(VillagerPlus.VILLAGE);
+   if(peerData==null||!railProjectReady(level,ref,new VillageRef(peerBell,peerData,bell)))continue;
    long kind=state.getOrDefault(key+":workKind",0L);
    return new RailWork(link.bell(),pos,(kind&1L)!=0,(kind&2L)!=0);
   }
@@ -1493,12 +1510,13 @@ public final class Roads {
   String routeKey=Network.dim(level)+b.asLong();
   String otherKey=Network.dim(level)+a.asLong();
   if(!RoadRoute.ensureWithRetry(level,a,b,state,routeKey,otherState,otherKey,level.getGameTime(),state.getOrDefault(key,0L)>0))return;
-  int length=RoadRoute.length(state,routeKey,a,b);if(length==0)return;
+  RoadRoute.PointSequence points=RoadRoute.decodePoints(state,routeKey,a,b);
+  int length=points.length();if(length==0)return;
   int last=length/2+1;
   int cursor=cursorFor(state,key,a,b);
   BlockPos station=Specials.get(ref,de.villagerplus.build.Blueprints.STATION);
   if(station==null)return;
-  int stationStart=findStationRailStart(level,a,b,station,last,length,state,routeKey);
+  int stationStart=findStationRailStart(level,a,b,station,points);
   if(stationStart<0)return;
   if(cursor<stationStart)cursor=stationStart;
   for(int count=0;cursor<=last&&count<budget;cursor++,count++){

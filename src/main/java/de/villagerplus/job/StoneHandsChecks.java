@@ -276,8 +276,10 @@ public final class StoneHandsChecks {
 			s1.idleSince = now - 100L;
 			check(!StoneHands.work(ctx(level, w1, s1, ref, now)), "a resident idle for less than the claim threshold does not become a hand"); checks++;
 			s1.idleSince = now - 1000L;
-			check(StoneHands.work(ctx(level, w1, s1, ref, now)) && StoneHands.claimed(w1.getUUID(), now)
-				&& level.getBlockState(p1).isAir() && JobUtil.count(w1.getInventory(), s -> s.is(Items.COBBLESTONE)) == 1,
+			Ctx firstHand = ctx(level, w1, s1, ref, now);
+			int expectedHandStone = expectedSurfaceDrop(firstHand, p1);
+			check(StoneHands.work(firstHand) && StoneHands.claimed(w1.getUUID(), now)
+				&& level.getBlockState(p1).isAir() && JobUtil.count(w1.getInventory(), s -> s.is(Items.COBBLESTONE)) == expectedHandStone,
 				"an idle resident breaks exposed stone for the waiting plan and keeps his claim"); checks++;
 			check(!Mining.holdLoadUnderground(ctx(level, w1, s1, ref, now), 80), "a resident on the surface never holds a load back: only the gallery does"); checks++;
 			s2.idleSince = now - 1000L;
@@ -353,8 +355,10 @@ public final class StoneHandsChecks {
 			m.setVillagerData(m.getVillagerData().withProfession(level.registryAccess(), mason).withLevel(2));
 			var method = MasonJob.class.getDeclaredMethod("mine", Ctx.class);
 			method.setAccessible(true);
-			boolean busy = (boolean) method.invoke(new MasonJob(), ctx(level, m, new JobState(), ref, now + 30));
-			check(busy && level.getBlockState(p2).isAir() && JobUtil.count(m.getInventory(), s -> s.is(Items.COBBLESTONE)) == 1,
+			Ctx masonContext = ctx(level, m, new JobState(), ref, now + 30);
+			int expectedMasonStone = expectedSurfaceDrop(masonContext, p2);
+			boolean busy = (boolean) method.invoke(new MasonJob(), masonContext);
+			check(busy && level.getBlockState(p2).isAir() && JobUtil.count(m.getInventory(), s -> s.is(Items.COBBLESTONE)) == expectedMasonStone,
 				"a mason without a mine quarries exposed stone for the waiting plan"); checks++;
 
 			// 6. End to end through the real per-villager scheduler (needs a work period on the overworld clock and clear weather):
@@ -379,14 +383,16 @@ public final class StoneHandsChecks {
 				JobState libState = JobManager.state(lib);
 				libState.nextHousing = Long.MAX_VALUE;
 				boolean worked = false;
+				int expectedLibrarianStone = 0;
 				for (int attempt = 0; attempt < 16 && !worked; attempt++) {
 					libState.idleSince = level.getGameTime() - 1000L;
 					libState.cooldownUntil = 0L;
 					libState.mineCheckAt = 0L;
+					expectedLibrarianStone = expectedSurfaceDrop(ctx(level, lib, libState, ref, level.getGameTime()), p4);
 					JobManager.tickForDevelopment(level, lib);
 					worked = level.getBlockState(p4).isAir();
 				}
-				check(worked && JobUtil.count(lib.getInventory(), s -> s.is(Items.COBBLESTONE)) == 1,
+				check(worked && JobUtil.count(lib.getInventory(), s -> s.is(Items.COBBLESTONE)) == expectedLibrarianStone,
 					"the scheduler offers an idle librarian the stone work: he broke the stone (activity '" + libState.activity + "')"); checks++;
 				// Negative: without a shortage the same resident stays idle.
 				data.buildProjects.clear();
@@ -628,6 +634,11 @@ public final class StoneHandsChecks {
 	private static boolean isCore(BlockPos bell, BlockPos pos) {
 		int dx = pos.getX() - bell.getX(), dy = pos.getY() - bell.getY(), dz = pos.getZ() - bell.getZ();
 		return dz == 0 && ((dx == 0 && dy >= -1 && dy <= 0) || (dx == 3 && dy >= -1 && dy <= 0));
+	}
+
+	private static int expectedSurfaceDrop(Ctx c, BlockPos source) {
+		return ResourceYield.scale(c, source, List.of(new ItemStack(Items.COBBLESTONE))).stream()
+			.mapToInt(ItemStack::getCount).sum();
 	}
 
 	private static Ctx ctx(ServerLevel level, Villager v, JobState state, VillageRef ref, long now) {

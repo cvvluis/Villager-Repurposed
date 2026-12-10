@@ -1,17 +1,30 @@
 package de.villagerplus.job;
 
 import de.villagerplus.build.Blueprints;
+import de.villagerplus.build.Builder;
+import de.villagerplus.build.ConstructionSite;
+import de.villagerplus.VillagerPlus;
+import de.villagerplus.village.ZonePolicy;
+import de.villagerplus.village.Lager;
+import de.villagerplus.world.LoadedColumns;
 import de.villagerplus.village.RecipeIndex;
 import de.villagerplus.village.Specials;
 import de.villagerplus.village.VillageData;
 import de.villagerplus.village.VillageRef;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.Level;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.LinkedHashSet;
+import java.util.WeakHashMap;
 import java.util.Map;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.world.entity.ai.memory.MemoryModuleType;
+import net.minecraft.world.entity.ai.memory.WalkTarget;
+import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.ItemTags;
 import net.minecraft.world.CompoundContainer;
@@ -23,6 +36,12 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.crafting.CraftingRecipe;
 import net.minecraft.world.item.crafting.SingleRecipeInput;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
 
 /** Plan-only quantities for the loaded-recipe cobblestone to cracked-brick chain. */
@@ -264,6 +283,120 @@ public final class PlanStoneSupply {
 		return crafted;
 	}
 
+	/** Use the real required mining tier, not just the presence of a pickaxe or the loot table output. */
+	private static boolean usableMetalPickaxe(ItemStack stack) {
+		return usablePickaxe(stack) && !BuildHaul.isMarkedCargo(stack)
+			&& stack.isCorrectToolForDrops(Blocks.IRON_ORE.defaultBlockState())
+			&& stack.isCorrectToolForDrops(Blocks.DEEPSLATE_IRON_ORE.defaultBlockState());
+	}
+
+	static ItemStack metalMiningPickaxe(Container inventory) {
+		for (int slot = 0; slot < inventory.getContainerSize(); slot++) {
+			ItemStack tool = inventory.getItem(slot);
+			if (usableMetalPickaxe(tool)) return tool;
+		}
+		return ItemStack.EMPTY;
+	}
+
+	/** A metal worker may already carry a wooden pick; that does not block obtaining a paid iron-capable one. */
+	static boolean supplyMetalMiningPickaxe(Ctx c, Container stock) {
+		if (c == null || c.village() == null || stock == null) return false;
+		Container inventory = c.v().getInventory();
+		if (!metalMiningPickaxe(inventory).isEmpty()) return false;
+		StoredTool stored = storedTool(c.level(), c.village(), PlanStoneSupply::usableMetalPickaxe);
+		if (stored != null) {
+			c.setActivity("holt eine für Eisenerz geeignete Spitzhacke aus der Werkzeugkammer");
+			if (!JobUtil.approachLong(c, stored.origin(), 8.0)) return true;
+			if (!metalMiningPickaxe(inventory).isEmpty()) return false;
+			ItemStack available = stored.container().getItem(stored.slot());
+			if (!usableMetalPickaxe(available)) return false;
+			ItemStack before = available.copy();
+			SimpleContainer preview = copy(inventory);
+			if (!HopperBlockEntity.addItem(null, preview, before.copyWithCount(1), null).isEmpty()) return false;
+			ItemStack paid = stored.container().removeItem(stored.slot(), 1);
+			if (paid.getCount() != 1 || !ItemStack.isSameItemSameComponents(before, paid)) {
+				stored.container().setItem(stored.slot(), before);
+				stored.container().setChanged();
+				return false;
+			}
+			stored.container().setChanged();
+			applyToolTransaction(inventory, preview);
+			c.st().cooldownUntil = c.now() + 40;
+		} else {
+			// Different eligibility and ingredient set than the ordinary stone/wood supply. Keep the
+			// negative probe on the worker, including real capacity and recipe reload generation.
+			int signature = 31 * JobState.fingerprint(stock) + JobState.fingerprint(inventory);
+			if (c.st().knownNoWork("metal-mining-pickaxe", signature, c.now())) return false;
+			if (!craftMetalPickaxe(c.level(), stock, inventory)) {
+				c.st().rememberNoWork("metal-mining-pickaxe", signature, c.now());
+				return false;
+			}
+			c.st().forgetNoWork("metal-mining-pickaxe");
+			c.setActivity("fertigt eine Steinspitzhacke für Eisenerz aus Dorfmaterial");
+			c.st().cooldownUntil = c.now() + 80;
+		}
+		c.mem().jobsDone++;
+		Anim.hold(c, metalMiningPickaxe(inventory).getItem());
+		return true;
+	}
+
+	/** The loaded stone recipe (and, if needed, its real sticks) is paid as one transaction. */
+	static boolean craftMetalPickaxe(ServerLevel level, Container stock, Container inventory) {
+		if (level == null || stock == null || inventory == null || stock == inventory || !metalMiningPickaxe(inventory).isEmpty()) return false;
+		SimpleContainer paidStock = copy(stock), paidInventory = copy(inventory);
+		if (!craftMetalToolStep(level, paidStock, paidInventory, Items.STONE_PICKAXE, PlanStoneSupply::usableMetalPickaxe)) {
+			int sticks = JobUtil.count(new CompoundContainer(inventory, stock), stack -> stack.is(Items.STICK) && !BuildHaul.isMarkedCargo(stack));
+			if (sticks >= 2 || !craftMetalToolStep(level, paidStock, paidInventory, Items.STICK, stack -> stack.is(Items.STICK))
+				|| !craftMetalToolStep(level, paidStock, paidInventory, Items.STONE_PICKAXE, PlanStoneSupply::usableMetalPickaxe)) return false;
+		}
+		applyToolTransaction(stock, paidStock);
+		applyToolTransaction(inventory, paidInventory);
+		return true;
+	}
+
+	private static boolean craftMetalToolStep(ServerLevel level, Container stock, Container inventory, Item item,
+			java.util.function.Predicate<ItemStack> usable) {
+		SimpleContainer available = copy(new CompoundContainer(inventory, stock));
+		for (int slot = 0; slot < available.getContainerSize(); slot++) {
+			if (BuildHaul.isMarkedCargo(available.getItem(slot))) available.setItem(slot, ItemStack.EMPTY);
+		}
+		for (var holder : RecipeIndex.producing(item)) {
+			CraftingRecipe recipe = holder.value();
+			CraftingInput input = RecipeCrafting.inputFor(recipe, available, level);
+			if (input == null || !recipe.matches(input, level)) continue;
+			ItemStack result = recipe.assemble(input);
+			if (!result.is(item) || !usable.test(result) || (item != Items.STICK && result.getCount() != 1)) continue;
+			SimpleContainer stockPreview = copy(stock), inventoryPreview = copy(inventory);
+			boolean paid = true;
+			for (ItemStack cost : costs(input)) {
+				java.util.function.Predicate<ItemStack> match = stack -> !BuildHaul.isMarkedCargo(stack)
+					&& ItemStack.isSameItemSameComponents(stack, cost);
+				int fromStock = cost.getCount() - JobUtil.take(inventoryPreview, match, cost.getCount());
+				if (fromStock > 0 && JobUtil.take(stockPreview, match, fromStock) != fromStock) {
+					paid = false;
+					break;
+				}
+			}
+			List<ItemStack> output = new ArrayList<>(recipe.getRemainingItems(input));
+			output.add(result);
+			for (ItemStack stack : output) {
+				if (paid && !stack.isEmpty() && !HopperBlockEntity.addItem(null, inventoryPreview, stack.copy(), null).isEmpty()) paid = false;
+			}
+			if (!paid) continue;
+			applyToolTransaction(stock, stockPreview);
+			applyToolTransaction(inventory, inventoryPreview);
+			return true;
+		}
+		return false;
+	}
+
+	private static void applyToolTransaction(Container target, Container updated) {
+		for (int slot = 0; slot < target.getContainerSize(); slot++) {
+			if (!ItemStack.matches(target.getItem(slot), updated.getItem(slot))) target.setItem(slot, updated.getItem(slot).copy());
+		}
+		target.setChanged();
+	}
+
 	/** Public-stock shovel crafting is retried only when its ingredients changed (same idea as {@link #PICKAXE_CRAFT_PROBES}). */
 	private static final java.util.Map<Long, PickaxeCraftProbe> SHOVEL_CRAFT_PROBES = new java.util.HashMap<>();
 
@@ -275,45 +408,34 @@ public final class PlanStoneSupply {
 	 * from real public stock (planks or cobblestone plus sticks). Returns true while busy fetching or crafting.
 	 */
 	public static boolean supplyPlanShovel(Ctx c, Container stock) {
-		if (c == null || c.village() == null || stock == null
-			|| JobUtil.count(c.v().getInventory(), stack -> stack.is(ItemTags.SHOVELS) && usableTool(stack)) > 0) return false;
-		StoredTool stored = storedTool(c.level(), c.village(), stack -> stack.is(ItemTags.SHOVELS) && usableTool(stack));
-		if (stored != null) {
-			c.setActivity("holt eine Schaufel aus der Werkzeugkammer für den Hausbauplatz");
-			if (!JobUtil.approachLong(c, stored.origin(), 8.0)) return true;
-			ItemStack available = stored.container().getItem(stored.slot());
-			if (!available.is(ItemTags.SHOVELS) || !usableTool(available)) return false;
-			SimpleContainer preview = copy(c.v().getInventory());
-			if (!HopperBlockEntity.addItem(null, preview, available.copyWithCount(1), null).isEmpty()) return false;
-			ItemStack paid = stored.container().removeItem(stored.slot(), 1);
-			if (paid.isEmpty()) return false;
-			stored.container().setChanged();
-			ItemStack left = HopperBlockEntity.addItem(null, c.v().getInventory(), paid, null);
-			if (!left.isEmpty()) {
-				HopperBlockEntity.addItem(null, stored.container(), left, null);
-				return false;
-			}
-			c.st().cooldownUntil = c.now() + 40;
-			c.mem().jobsDone++;
-			Anim.hold(c, paid.getItem());
-			return true;
-		}
+		return supplyPlanShovel(c, stock, null, null);
+	}
+
+	/** Only the ordinary WAITING_FOR_TOOL branch can bind a fresh exact pickup to a live plan. */
+	public static boolean supplyPlanShovel(Ctx c, Container stock, BlockPos origin, BlockPos obstacle) {
+		if (c == null || c.village() == null || stock == null || hasShovel(c)) return false;
+		var intent = origin == null ? null : shovelIntent(c, origin, obstacle);
+		if (!BuildHaul.carrying(c.v()) && fetchStoredShovel(c, intent, false)) return true;
 		long bell = c.village().bell().asLong();
 		long signature = pickaxeIngredientSignature(stock, c.v().getInventory());
+		// In the log-only bootstrap path, additions/removals to carried stock invalidate the negative recipe probe.
+		signature = 31L * signature + JobState.fingerprint(c.v().getInventory());
 		PickaxeCraftProbe cached = SHOVEL_CRAFT_PROBES.get(bell);
 		if (cached != null && cached.signature() == signature && c.now() < cached.validUntil() && !cached.craftable()) return false;
 		boolean crafted = craftPlanShovel(c.level(), stock, c.v().getInventory());
 		SHOVEL_CRAFT_PROBES.put(bell, new PickaxeCraftProbe(signature, c.now() + PICKAXE_PROBE_TTL, crafted));
 		if (!crafted) return false;
-		c.setActivity("fertigt eine Schaufel aus Dorfmaterial für den Hausbauplatz");
 		c.st().cooldownUntil = c.now() + 80;
 		c.mem().jobsDone++;
-		ItemStack made = c.v().getInventory().getItem(0);
 		for (int slot = 0; slot < c.v().getInventory().getContainerSize(); slot++) {
 			ItemStack held = c.v().getInventory().getItem(slot);
-			if (held.is(ItemTags.SHOVELS)) { made = held; break; }
+			if (held.is(ItemTags.SHOVELS)) {
+				c.setActivity("fertigt eine Schaufel aus Dorfmaterial für den Hausbauplatz");
+				Anim.hold(c, held.getItem());
+				return true;
+			}
 		}
-		Anim.hold(c, made.isEmpty() ? Items.WOODEN_SHOVEL : made.getItem());
+		c.setActivity("fertigt Holzteile für die Schaufel am Hausbauplatz");
 		return true;
 	}
 
@@ -338,13 +460,36 @@ public final class PlanStoneSupply {
 
 	/** A real loaded wooden/stone shovel recipe, paid from the worker's carried items and public village stock. */
 	static boolean craftPlanShovel(ServerLevel level, Container stock, Container inventory) {
-		return craftPlanTool(level, stock, inventory, ItemTags.SHOVELS, Items.WOODEN_SHOVEL, Items.STONE_SHOVEL);
+		if (craftPlanTool(level, stock, inventory, ItemTags.SHOVELS, Items.WOODEN_SHOVEL, Items.STONE_SHOVEL)) return true;
+		if (level == null || stock == null || inventory == null) return false;
+		Container available = new CompoundContainer(inventory, stock);
+		int planks = JobUtil.count(available, s -> s.is(ItemTags.PLANKS) && !BuildHaul.isMarkedCargo(s));
+		int sticks = JobUtil.count(available, s -> s.is(Items.STICK) && !BuildHaul.isMarkedCargo(s));
+		// A single carried log can bootstrap the plank-and-stick chain. Do not spend public or already marked freight.
+		if (planks >= (sticks >= 2 ? 1 : 3)) return false;
+		var outputs = net.minecraft.world.item.crafting.Ingredient.of(net.minecraft.core.registries.BuiltInRegistries.ITEM.getOrThrow(ItemTags.PLANKS));
+		for (int slot = 0; slot < inventory.getContainerSize(); slot++) {
+			ItemStack log = inventory.getItem(slot);
+			if (log.isEmpty() || !log.is(ItemTags.LOGS) || BuildHaul.isMarkedCargo(log)) continue;
+			CraftingInput grid = CraftingInput.of(1, 1, List.of(log.copyWithCount(1)));
+			for (var holder : RecipeIndex.producing(outputs)) {
+				CraftingRecipe recipe = holder.value();
+				if (!recipe.matches(grid, level)) continue;
+				ItemStack output = recipe.assemble(grid);
+				if (!output.is(ItemTags.PLANKS) || output.getCount() < 3) continue;
+				if (RecipeCrafting.commit(inventory, grid, output, recipe.getRemainingItems(grid))) return true;
+			}
+		}
+		return false;
 	}
 
 	private static boolean craftPlanTool(ServerLevel level, Container stock, Container inventory,
 			net.minecraft.tags.TagKey<Item> family, Item wooden, Item stone) {
 		if (level == null || stock == null || inventory == null) return false;
-		Container available = new CompoundContainer(inventory, stock);
+		SimpleContainer available = copy(new CompoundContainer(inventory, stock));
+		for (int slot = 0; slot < available.getContainerSize(); slot++) {
+			if (BuildHaul.isMarkedCargo(available.getItem(slot))) available.setItem(slot, ItemStack.EMPTY);
+		}
 		// Last resort: no sticks anywhere but planks in stock -> craft sticks first, the tool follows on the next call.
 		boolean noSticks = JobUtil.count(available, stack -> stack.is(Items.STICK)) < 2;
 		for (Item target : noSticks ? new Item[] {wooden, stone, Items.STICK}
@@ -397,6 +542,252 @@ public final class PlanStoneSupply {
 			}
 		}
 		return false;
+	}
+
+	/** Do not create a new fetch or craft here: the saved site has not been reached this dispatch. */
+	public static boolean resumePlanShovel(Ctx c, BlockPos origin) {
+		var fetch = SHOVEL_FETCHES.get(c.v());
+		if (fetch == null || fetch.intent == null || !fetch.intent.origin().equals(origin)) return false;
+		var intent = shovelIntent(c, origin, fetch.intent.obstacle());
+		if (intent == null || !fetch.intent.matches(intent) || hasShovel(c)) {
+			SHOVEL_FETCHES.remove(c.v());
+			return false;
+		}
+		if (BuildHaul.carrying(c.v())) return false; // do not invert an already paid reserved delivery
+		return fetchStoredShovel(c, intent, true);
+	}
+
+	private static boolean hasShovel(Ctx c) {
+		return JobUtil.count(c.v().getInventory(), PlanStoneSupply::shovel) > 0;
+	}
+
+	private record ShovelIntent(BlockPos origin, String type, int dir, int variant, BlockPos obstacle, BlockState state,
+			ConstructionSite construction, List<ZonePolicy.Zone> zones) {
+		boolean matches(ShovelIntent other) {
+			return other != null && construction == other.construction && equals(other);
+		}
+	}
+
+	private static ShovelIntent shovelIntent(Ctx c, BlockPos origin, BlockPos obstacle) {
+		var ref = c.village();
+		if (ref == null || obstacle == null || !LoadedColumns.ready(c.level(), ref.bell())
+			|| c.level().getBlockEntity(ref.bell()) != ref.bellEntity()
+			|| !LoadedColumns.ready(c.level(), origin) || !LoadedColumns.ready(c.level(), obstacle)
+			|| ZonePolicy.blocksWork(ref, obstacle)) return null;
+		var d = ref.data();
+		if (!(Blueprints.HOUSE.equals(d.planType) || Blueprints.SCHOOL.equals(d.planType)
+			|| Blueprints.STORAGE.equals(d.planType) || Blueprints.special(d.planType))) return null;
+		if (d.planStep != 0 || !d.planOrigin.filter(origin::equals).isPresent()
+			|| !d.planBuilder().filter(c.v().getUUID()::equals).isPresent()) return null;
+		var project = d.buildProject(origin).orElse(null);
+		if (project == null || !project.active() || project.repair() || project.step() != 0
+			|| !project.type().equals(d.planType) || project.variant() != d.planVariant || project.dir() != d.planDir
+			|| !project.owner().filter(c.v().getUUID()::equals).isPresent()) return null;
+		var construction = project.construction().orElse(null);
+		// Changing/recreating the construction record, a zone edit, or a changed obstacle requires the normal
+		// on-site preflight again. These guards do not repeat the expensive clearance/footprint scan en route.
+		if (construction == null) return null;
+		return new ShovelIntent(origin.immutable(), d.planType, d.planDir, d.planVariant, obstacle.immutable(),
+			c.level().getBlockState(obstacle), construction,
+			List.copyOf(ref.bellEntity().getAttachedOrElse(VillagerPlus.ZONES, List.of())));
+	}
+
+	/** An explicitly aborted origin cannot later resume even if the same geometry is planned anew. */
+	public static void forgetPlanShovel(VillageRef ref, BlockPos origin) {
+		SHOVEL_FETCHES.entrySet().removeIf(entry -> {
+			var fetch = entry.getValue();
+			var worker = entry.getKey();
+			return worker != null && worker.level() == ref.bellEntity().getLevel() && fetch.intent != null
+				&& fetch.bell.equals(ref.bell()) && fetch.intent.origin().equals(origin);
+		});
+	}
+
+	// A lease belongs to this resident instance and exact public toolshed; never hold a borrowed Container across ticks.
+	private static final long SHOVEL_NO_ROUTE_RETRY = 160L;
+	private static final long SHOVEL_NO_PROGRESS = 160L;
+	private static final double SHOVEL_REACH = 3.0;
+	private static final Map<Villager, ShovelFetch> SHOVEL_FETCHES = new WeakHashMap<>();
+
+	private static final class ShovelFetch {
+		final BlockPos bell, toolshed, chest, stand;
+		final WeakReference<BlockEntity> entity;
+		final int slot;
+		ShovelIntent intent;
+		long progressAt, retryAt;
+		double nearest;
+		final java.util.Set<Long> visited = new java.util.HashSet<>();
+		ShovelFetch(BlockPos bell, BlockPos toolshed, BlockPos chest, BlockPos stand, BlockEntity entity, int slot,
+				long now, double nearest) {
+			this.bell=bell; this.toolshed=toolshed; this.chest=chest; this.stand=stand; this.entity=new WeakReference<>(entity); this.slot=slot;
+			this.progressAt=now; this.nearest=nearest;
+		}
+	}
+
+	private static boolean shovel(ItemStack stack) {
+		return stack.is(ItemTags.SHOVELS) && usableTool(stack);
+	}
+
+	private static boolean fetchStoredShovel(Ctx c, ShovelIntent intent, boolean resumeOnly) {
+		var level=c.level();
+		var ref=c.village();
+		BlockPos toolshed=Specials.get(ref, Blueprints.TOOLSHED);
+		var fetch=SHOVEL_FETCHES.get(c.v());
+		if (toolshed==null || !LoadedColumns.ready(level, toolshed)) {
+			SHOVEL_FETCHES.remove(c.v());
+			return false;
+		}
+		if (fetch != null && (!fetch.bell.equals(ref.bell()) || !fetch.toolshed.equals(toolshed))) {
+			SHOVEL_FETCHES.remove(c.v());
+			fetch=null;
+		}
+		if (fetch != null && fetch.chest != null && (fetch.intent == null ? intent != null : !fetch.intent.matches(intent))) {
+			SHOVEL_FETCHES.remove(c.v());
+			fetch = null;
+		}
+		if (fetch != null && fetch.chest == null) {
+			if (resumeOnly || c.now() < fetch.retryAt) return false;
+			fetch=null;
+		}
+		if (fetch == null) {
+			if (resumeOnly) return false;
+			fetch=selectStoredShovel(c, toolshed);
+			if (fetch == null) return failShovelFetch(c, toolshed, null);
+			fetch.intent = intent;
+			SHOVEL_FETCHES.put(c.v(), fetch);
+		}
+		var chest=fetch.chest;
+		Container stock=Lager.publicStorageContainerAt(level, chest);
+		if (stock==null || level.getBlockEntity(chest)!=fetch.entity.get() || fetch.slot>=stock.getContainerSize()
+			|| !shovel(stock.getItem(fetch.slot)) || !shovelStand(c, chest, fetch.stand)) {
+			return failShovelFetch(c, toolshed, fetch);
+		}
+		var inv=c.v().getInventory();
+		if (canReachShovel(c, chest, c.v().position(), c.v().getEyePosition()) && shovelStand(c, chest, c.v().blockPosition())) {
+			// Revalidation above uses the actual canonical nonprivate chest and slot, including both halves.
+			ItemStack available=stock.getItem(fetch.slot);
+			SimpleContainer preview=copy(inv);
+			if (!HopperBlockEntity.addItem(null, preview, available.copyWithCount(1), null).isEmpty()) {
+				return failShovelFetch(c, toolshed, fetch);
+			}
+			ItemStack paid=stock.removeItem(fetch.slot, 1);
+			if (paid.isEmpty()) return failShovelFetch(c, toolshed, fetch);
+			ItemStack left=HopperBlockEntity.addItem(null, inv, paid, null);
+			if (!left.isEmpty()) {
+				HopperBlockEntity.addItem(null, stock, left, null);
+				stock.setChanged();
+				return failShovelFetch(c, toolshed, fetch);
+			}
+			stock.setChanged();
+			SHOVEL_FETCHES.remove(c.v());
+			c.st().cooldownUntil=c.now()+40;
+			c.mem().jobsDone++;
+			Anim.hold(c, paid.getItem());
+			c.setActivity("holt eine Schaufel aus der Werkzeugkammer für den Hausbauplatz");
+			return true;
+		}
+		double distance=c.v().position().distanceTo(Vec3.atBottomCenterOf(fetch.stand));
+		BlockPos feet=c.v().blockPosition();
+		// New cells count as progress on a real detour; revisiting the same two cells cannot hold the job forever.
+		if (distance < fetch.nearest-.4 || fetch.visited.size()<128 && fetch.visited.add(feet.asLong())) {
+			fetch.nearest=Math.min(fetch.nearest,distance);
+			fetch.progressAt=c.now();
+		}
+		if (c.now()-fetch.progressAt>=SHOVEL_NO_PROGRESS) return failShovelFetch(c, toolshed, fetch);
+		c.setActivity("holt eine Schaufel aus der Werkzeugkammer für den Hausbauplatz");
+		// In the final cell vanilla may finish the walk just outside strict chest reach.
+		// Only nudge naturally inside this already verified safe stand; the payment check remains exact.
+		if (feet.equals(fetch.stand) && distance > .04 && distance <= .4 && c.v().onGround()) {
+			var center = Vec3.atBottomCenterOf(fetch.stand);
+			var space = c.v().getBoundingBox().move(center.subtract(c.v().position())).inflate(.05);
+			if (c.level().getEntitiesOfClass(net.minecraft.world.entity.LivingEntity.class, space,
+					other -> other.isAlive() && other != c.v()).isEmpty()) {
+				c.v().getMoveControl().setWantedPosition(center.x, center.y, center.z, .4);
+			}
+			return true;
+		}
+		JobUtil.approachShared(c, fetch.stand, .4);
+		var brain=c.v().getBrain();
+		var walk=brain.getMemory(MemoryModuleType.WALK_TARGET);
+		if (walk.isPresent() && fetch.stand.equals(walk.get().getTarget().currentBlockPosition())) {
+			brain.setMemory(MemoryModuleType.WALK_TARGET,new WalkTarget(fetch.stand,walk.get().getSpeedModifier(),0));
+		}
+		return true;
+	}
+
+	private static boolean failShovelFetch(Ctx c, BlockPos toolshed, ShovelFetch fetch) {
+		if (fetch!=null && fetch.stand.equals(c.st().target)) {
+			var brain=c.v().getBrain();
+			var walk=brain.getMemory(MemoryModuleType.WALK_TARGET);
+			if (walk.isPresent() && fetch.stand.equals(walk.get().getTarget().currentBlockPosition())) {
+				brain.eraseMemory(MemoryModuleType.WALK_TARGET);
+				c.v().getNavigation().stop();
+			}
+			c.st().clearTarget();
+		}
+		var noRoute=new ShovelFetch(c.village().bell(),toolshed,null,null,null,-1,c.now(),0);
+		noRoute.retryAt=c.now()+SHOVEL_NO_ROUTE_RETRY;
+		SHOVEL_FETCHES.put(c.v(),noRoute);
+		return false; // allow the unchanged paid recipe path now
+	}
+
+	private static ShovelFetch selectStoredShovel(Ctx c, BlockPos toolshed) {
+		for (var depot:Specials.locatedContainers(c.level(),c.village(),Blueprints.TOOLSHED)) {
+			var chest=depot.pos();
+			for (int slot=0;slot<depot.container().getContainerSize();slot++) {
+				if (!shovel(depot.container().getItem(slot))) continue;
+				var candidates=new LinkedHashSet<BlockPos>();
+				BlockPos feet=c.v().blockPosition();
+				if (shovelStand(c,chest,feet)) candidates.add(feet);
+				for (int dy=-1;dy<=1;dy++) for(int dx=-2;dx<=2;dx++) for(int dz=-2;dz<=2;dz++) {
+					BlockPos stand=chest.offset(dx,dy,dz);
+					if (shovelStand(c,chest,stand)) candidates.add(stand);
+				}
+				BlockPos stand=null;
+				if (candidates.contains(feet) && canReachShovel(c,chest,c.v().position(),c.v().getEyePosition())) {
+					stand=feet;
+				} else if (!candidates.isEmpty()) {
+					var path=Builder.workPathToStands(c,chest,candidates);
+					if (path!=null && path.canReach() && path.getEndNode()!=null && candidates.contains(path.getTarget())
+						&& path.getTarget().equals(path.getEndNode().asBlockPos()) && shovelPathLoaded(c.level(),path)) {
+						stand=path.getTarget();
+						JobUtil.cacheReachableRoute(c,stand,path);
+					}
+				}
+				// The old behavior inspected only the first stocked slot; keep the same bounded search scope.
+				if (stand==null) return null;
+				var result=new ShovelFetch(c.village().bell(),toolshed,chest,stand,c.level().getBlockEntity(chest),slot,
+					c.now(),c.v().position().distanceTo(Vec3.atBottomCenterOf(stand)));
+				result.visited.add(feet.asLong());
+				return result;
+			}
+		}
+		return null;
+	}
+
+	private static boolean shovelPathLoaded(ServerLevel level, net.minecraft.world.level.pathfinder.Path path) {
+		for (int i=0;i<path.getNodeCount();i++) if (!LoadedColumns.ready(level,path.getNodePos(i))) return false;
+		return true;
+	}
+
+	private static boolean shovelStand(Ctx c, BlockPos chest, BlockPos feet) {
+		var level=c.level();
+		var body=LoadedColumns.state(level,feet);
+		var head=LoadedColumns.state(level,feet.above());
+		var floor=LoadedColumns.state(level,feet.below());
+		if (body==null || head==null || floor==null || !body.getFluidState().isEmpty()
+			|| !head.getFluidState().isEmpty() || !floor.getFluidState().isEmpty()
+			|| !body.getCollisionShape(level,feet).isEmpty() || !head.getCollisionShape(level,feet.above()).isEmpty()
+			|| !(floor.isFaceSturdy(level,feet.below(),Direction.UP) || floor.is(Blocks.DIRT_PATH))) return false;
+		Vec3 pos=Vec3.atBottomCenterOf(feet);
+		return canReachShovel(c,chest,pos,pos.add(0,c.v().getEyeHeight(),0));
+	}
+
+	private static boolean canReachShovel(Ctx c, BlockPos chest, Vec3 feet, Vec3 eyes) {
+		if (feet.distanceToSqr(Vec3.atBottomCenterOf(chest))>SHOVEL_REACH*SHOVEL_REACH) return false;
+		BlockPos eye=BlockPos.containing(eyes);
+		if (!LoadedColumns.readyRectangle(c.level(), eye.getX(),eye.getZ(),chest.getX(),chest.getZ())) return false;
+		var hit=c.level().clip(new ClipContext(eyes,Vec3.atCenterOf(chest),ClipContext.Block.COLLIDER,ClipContext.Fluid.NONE,c.v()));
+		return hit.getType()==HitResult.Type.BLOCK && hit.getBlockPos().equals(chest);
 	}
 
 	private record StoredTool(Container container, int slot, BlockPos origin) { }
@@ -537,6 +928,12 @@ public final class PlanStoneSupply {
 		return true;
 	}
 
+	/** One brick recipe worth of real inputs; respect both the current reserve and live claimed output. */
+	static int planStoneBatchLimit(ServerLevel level, VillageData data, Container stock) {
+		int missing = Math.max(0, stoneTarget(data, stock) - plannedCount(level, data, stock, Items.STONE));
+		return Math.min(4, Math.min(missing, availableCobble(data, stock)));
+	}
+
 	private static int stoneTarget(VillageData data, Container stock) {
 		int brickBatches = divideRoundUp(Math.max(0, brickTarget(data, stock) - count(stock, Items.STONE_BRICKS)), 4);
 		return saturatingAdd(wanted(data, Items.STONE), brickBatches * 4);
@@ -589,7 +986,11 @@ public final class PlanStoneSupply {
 	}
 
 	private static int claimedOutput(ServerLevel level, VillageData data, Item item) {
-		if (level == null || data == null || !data.hasPlan() || data.chest.isEmpty() || item == null) return 0;
+		return data == null || !data.hasPlan() ? 0 : physicalClaimedOutput(level, data, item);
+	}
+
+	static int physicalClaimedOutput(ServerLevel level, VillageData data, Item item) {
+		if (level == null || data == null || data.chest.isEmpty() || item == null) return 0;
 		BlockPos depot = data.chest.get();
 		int total = 0;
 		for (BlockPos pos : BlockPos.betweenClosed(depot.offset(-8, -2, -8), depot.offset(8, 4, 8))) {
@@ -600,15 +1001,17 @@ public final class PlanStoneSupply {
 			if (claim == null || claim.isEmpty() || !claim.is(item)) continue;
 			ItemStack input = furnace.getItem(0);
 			ItemStack output = furnace.getItem(2);
-			// Only count a claim while its real input or matching output still anchors it to this furnace.
-			if (input.isEmpty() && output.isEmpty()) continue;
 			if (!output.isEmpty() && !ItemStack.isSameItemSameComponents(output, claim)) continue;
+			long physical = output.getCount();
 			if (!input.isEmpty()) {
-				var recipe = SmithSmelting.matchingRecipe(level, input, net.minecraft.world.item.crafting.RecipeType.SMELTING);
-				if (recipe == null || !ItemStack.isSameItemSameComponents(
-					recipe.assemble(new net.minecraft.world.item.crafting.SingleRecipeInput(input)), claim)) continue;
+				var unit = input.copyWithCount(1);
+				var recipe = SmithSmelting.matchingRecipe(level, unit, net.minecraft.world.item.crafting.RecipeType.SMELTING);
+				if (recipe == null) continue;
+				var product = recipe.assemble(new net.minecraft.world.item.crafting.SingleRecipeInput(unit));
+				if (!ItemStack.isSameItemSameComponents(product, claim)) continue;
+				physical += (long) product.getCount() * input.getCount();
 			}
-			total = (int) Math.min(Integer.MAX_VALUE, (long) total + claim.getCount());
+			total = (int) Math.min(Integer.MAX_VALUE, (long) total + Math.min(claim.getCount(), physical));
 		}
 		return total;
 	}

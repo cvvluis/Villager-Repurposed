@@ -1,12 +1,17 @@
 package de.villagerplus.job;
 
+import de.villagerplus.VillagerPlus;
+import de.villagerplus.village.ChestAccess;
+import de.villagerplus.world.LoadedColumns;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.Container;
 import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
+import net.minecraft.world.level.block.state.properties.ChestType;
 import net.minecraft.world.phys.AABB;
 import java.util.UUID;
 import java.util.ArrayList;
@@ -379,30 +384,29 @@ public final class Routine {
   value = (value ^ (value >>> 27)) * 0x94D049BB133111EBL;
   return value ^ (value >>> 31);
  }
+	private static final double HOME_MEAL_REACH = 3.5;
+
 	private static Container homeBox(Ctx c) {
-		Container authorized = de.villagerplus.village.ChestAccess.container(c.level(), c.v());
-		if (authorized != null) return authorized;
-		return privateHomeBox(c);
+		Container authorized = ChestAccess.container(c.level(), c.v());
+		return authorized != null ? authorized : privateHomeBox(c, c.mem().homeChest.orElse(null));
 	}
 
-	private static Container privateHomeBox(Ctx c) {
-		if (c.mem().homeChest.isPresent() && c.level().getBlockState(c.mem().homeChest.get()).getBlock() instanceof ChestBlock) {
-			return HopperBlockEntity.getContainerAt(c.level(), c.mem().homeChest.get());
-		}
-		return null;
+	/** Remembered coordinates alone do not authorize a replacement chest or an attached second half. */
+	private static Container privateHomeBox(Ctx c, BlockPos pos) {
+		if (!LoadedColumns.ready(c.level(), pos)) return null;
+		var state = c.level().getBlockState(pos);
+		if (!(state.getBlock() instanceof ChestBlock) || state.getValue(ChestBlock.TYPE) != ChestType.SINGLE) return null;
+		if (!(c.level().getBlockEntity(pos) instanceof ChestBlockEntity chest)
+			|| !c.v().getUUID().equals(chest.getAttached(VillagerPlus.OWNER))) return null;
+		return chest;
 	}
 
-static BlockPos homeSpot(Ctx c) {
-		// An explicitly granted chest is the resident's chosen food source. Route to it
-		// even when housing has also recorded an automatically assigned private chest;
-		// Meals.eat only reads the authorized chest while the villager is close to it.
-		var access = c.v().getAttached(de.villagerplus.VillagerPlus.CHEST_ACCESS);
-		if (access != null && de.villagerplus.village.ChestAccess.container(c.level(), c.v()) != null) return access.chest().pos();
-		if (c.mem().homeChest.isPresent() && c.level().getBlockState(c.mem().homeChest.get()).getBlock() instanceof ChestBlock
-			&& HopperBlockEntity.getContainerAt(c.level(), c.mem().homeChest.get()) != null) {
-			return c.mem().homeChest.get();
-		}
-		return c.mem().homeBed.orElse(null);
+	static BlockPos homeSpot(Ctx c) {
+		// Prefer a current explicit grant as the food destination. The meal must still be taken locally.
+		var access = c.v().getAttached(VillagerPlus.CHEST_ACCESS);
+		if (access != null && ChestAccess.container(c.level(), c.v()) != null) return access.chest().pos();
+		BlockPos home = c.mem().homeChest.orElse(null);
+		return privateHomeBox(c, home) != null ? home : c.mem().homeBed.orElse(null);
 	}
 
 	/** Essen zu Hause aus dem eigenen Vorrat. true = noch unterwegs. */
@@ -413,16 +417,19 @@ static BlockPos homeSpot(Ctx c) {
 			return false;
 		}
 		c.setActivity(label);
-		if (!JobUtil.approach(c, spot, 3.5)) {
-			return true;
-		}
-		var access = c.v().getAttached(de.villagerplus.VillagerPlus.CHEST_ACCESS);
-		boolean assignedIsPrivateHome = access != null && c.mem().homeChest.isPresent()
+		if (!JobUtil.approach(c, spot, HOME_MEAL_REACH)) return true;
+
+		var access = c.v().getAttached(VillagerPlus.CHEST_ACCESS);
+		BlockPos home = c.mem().homeChest.orElse(null);
+		boolean assignedIsPrivateHome = home != null && access != null
 			&& access.chest().dimension().equals(c.level().dimension())
-			&& access.chest().pos().equals(c.mem().homeChest.get());
-		if (Meals.eat(c, assignedIsPrivateHome ? null : privateHomeBox(c))) {
-			c.st().cooldownUntil = c.now() + 60;
-		}
+			&& access.chest().pos().equals(home) && ChestAccess.container(c.level(), c.v()) != null;
+		// The approach may have reached a different, explicitly granted chest. Only offer private
+		// stock when it is itself in reach. A usable grant to the very same chest goes through Meals.
+		Container nearbyHome = !assignedIsPrivateHome && home != null
+			&& c.v().position().distanceToSqr(net.minecraft.world.phys.Vec3.atBottomCenterOf(home)) <= HOME_MEAL_REACH * HOME_MEAL_REACH
+				? privateHomeBox(c, home) : null;
+		if (Meals.eat(c, nearbyHome)) c.st().cooldownUntil = c.now() + 60;
 		return false;
 	}
 

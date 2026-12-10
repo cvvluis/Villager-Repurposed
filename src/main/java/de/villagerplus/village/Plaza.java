@@ -1004,6 +1004,8 @@ public final class Plaza {
   nudgeEntitiesFromFootprint(level, c, PLAZA_RADIUS + 2);
   Palette p=Palette.detect(level,ref.bell(),hint,c.asLong(),c);
   Set<Long> roadGrounds=savedRoadGrounds(level,ref);
+  BlockPos old=ref.data().chest.orElse(null), chest=relocateChest(level, ref, c);
+  boolean relocated=moveStarterDepot(level, ref, chest);
   for(int x=-PLAZA_RADIUS;x<=PLAZA_RADIUS;x++) for(int z=-PLAZA_RADIUS;z<=PLAZA_RADIUS;z++) {
    if(Math.abs(x)+Math.abs(z)>PLAZA_DIAMOND_RADIUS) continue;
    BlockPos floor=c.offset(x,-1,z);
@@ -1024,7 +1026,12 @@ public final class Plaza {
    }
   }
   // Kompakter Brunnen in Palettenoptik (ohne Schrein-Dach).
-  for(int x=-2;x<=2;x++) for(int z=-2;z<=2;z++) level.setBlock(c.offset(x,0,z),p.base().defaultBlockState(),3);
+  for(int x=-2;x<=2;x++) for(int z=-2;z<=2;z++) {
+   BlockPos cell=c.offset(x,0,z);
+   // The relocated depot occupies two shrine-edge cells. A rejected destination stays untouched.
+   if (cell.equals(chest) || cell.equals(chest.east())) continue;
+   level.setBlock(cell,p.base().defaultBlockState(),3);
+  }
   level.setBlock(c,Blocks.WATER.defaultBlockState(),3);
   level.setBlock(c.above(),Blocks.LANTERN.defaultBlockState(),3);
   for(Direction dir:Direction.Plane.HORIZONTAL) {
@@ -1042,15 +1049,6 @@ public final class Plaza {
     level.setBlock(stairPos,stair.defaultBlockState().setValue(StairBlock.FACING,dir.getOpposite()),3);
    }
   }
-  BlockPos old=ref.chestPos(level), chest=relocateChest(level, ref, c);
-  var oldBox=old!=null&&old.equals(chest)?null:ref.chest(level);
-  if(oldBox==null && old!=null) {
-   var prior=Lager.publicContainerAt(level,old);
-   if(prior!=null) oldBox=prior;
-  }
-  transferChestContents(level, ref, old, chest, oldBox);
-  retireStarterChest(level, ref, old, chest);
-  ref.data().chest=Optional.of(chest);
   BlockPos board=placeBoardAndFlagpole(level, ref, c, p, true);
   buildImmediateCivicDecor(level, ref, c, p, roadGrounds);
   MarketData m=Market.of(ref); Market.save(ref,new MarketData(Optional.of(c),m.shops(),m.nextPlan(),m.sales()));
@@ -1244,34 +1242,68 @@ public final class Plaza {
   return chest.immutable();
  }
 
- private static void transferChestContents(ServerLevel level, VillageRef ref, BlockPos old, BlockPos chest, Container oldBox) {
-  if (old == null || old.equals(chest) || oldBox == null) return;
-  ensureChestPair(level, chest);
-  var box = net.minecraft.world.level.block.entity.HopperBlockEntity.getContainerAt(level, chest);
-  if (box == null) return;
-  for (int i = 0; i < oldBox.getContainerSize() && i < box.getContainerSize(); i++) {
-   if (!oldBox.getItem(i).isEmpty()) box.setItem(i, oldBox.getItem(i).copy());
+ /** Move only an exact public chest or reciprocal pair into a demonstrably empty new pair. */
+ static boolean moveStarterDepot(ServerLevel level, VillageRef ref, BlockPos target) {
+  BlockPos old=ref.data().chest.orElse(null);
+  BlockPos canonical=Lager.canonicalStoragePosition(level,old);
+  if (canonical==null || !plainDepotHalf(level,canonical)) return false;
+  BlockState sourceState=level.getBlockState(canonical);
+  BlockPos second=sourceState.getValue(ChestBlock.TYPE)==ChestType.SINGLE ? null
+   : canonical.relative(ChestBlock.getConnectedDirection(sourceState));
+  if (second!=null&&!plainDepotHalf(level,second)) return false;
+  Container source=Lager.publicStorageContainerAt(level,canonical);
+  BlockPos right=target.east();
+  if (source==null || !emptyDepotDestination(level,target) || !emptyDepotDestination(level,right)) return false;
+  BlockState chest=Blocks.CHEST.defaultBlockState().setValue(ChestBlock.FACING,Direction.NORTH);
+  BlockState leftState=chest.setValue(ChestBlock.TYPE,ChestType.LEFT), rightState=chest.setValue(ChestBlock.TYPE,ChestType.RIGHT);
+  if (!level.setBlock(target,leftState,3)) return false;
+  if (!level.setBlock(right,rightState,3)) {
+   discardNewDepotHalf(level,target,leftState);
+   return false;
   }
-  oldBox.clearContent();
- }
-
- private static void ensureChestPair(ServerLevel level, BlockPos left) {
-  var state = Blocks.CHEST.defaultBlockState().setValue(ChestBlock.FACING, Direction.NORTH);
-  level.setBlock(left, state.setValue(ChestBlock.TYPE, ChestType.LEFT), 3);
-  level.setBlock(left.east(), state.setValue(ChestBlock.TYPE, ChestType.RIGHT), 3);
- }
-
- private static void retireStarterChest(ServerLevel level, VillageRef ref, BlockPos old, BlockPos chest) {
-  if (old == null || old.equals(chest)) return;
-  for (Direction face : Direction.Plane.HORIZONTAL) {
-   BlockPos part = old;
-   BlockState s = level.getBlockState(part);
-   if (s.getBlock() instanceof ChestBlock) {
-    level.setBlock(part, Blocks.AIR.defaultBlockState(), 3);
-    BlockPos other = part.relative(ChestBlock.getConnectedDirection(s));
-    if (level.getBlockState(other).getBlock() instanceof ChestBlock) level.setBlock(other, Blocks.AIR.defaultBlockState(), 3);
+  Container destination=target.equals(Lager.canonicalStoragePosition(level,target))
+   ? Lager.publicStorageContainerAt(level,target) : null;
+  if (destination==null || destination.getContainerSize()!=54 || source.getContainerSize()>destination.getContainerSize()
+    || !destination.isEmpty() || !plainDepotHalf(level,target) || !plainDepotHalf(level,right)) {
+   discardNewDepotHalf(level,right,rightState);
+   discardNewDepotHalf(level,target,leftState);
+   return false;
+  }
+  for (int i=0;i<source.getContainerSize();i++) destination.setItem(i,source.getItem(i).copy());
+  for (int i=0;i<source.getContainerSize();i++) {
+   ItemStack before=source.getItem(i),after=destination.getItem(i);
+   if (before.getCount()!=after.getCount() || !ItemStack.isSameItemSameComponents(before,after)) {
+    destination.clearContent();
+    discardNewDepotHalf(level,right,rightState);
+    discardNewDepotHalf(level,target,leftState);
+    return false;
    }
   }
-  Villages.compactWheat(level, ref);
+  destination.setChanged();
+  source.clearContent();
+  source.setChanged();
+  level.setBlock(canonical,Blocks.AIR.defaultBlockState(),3);
+  if (second!=null) level.setBlock(second,Blocks.AIR.defaultBlockState(),3);
+  ref.data().chest=Optional.of(target.immutable());
+  ref.dirty();
+  return true;
+ }
+
+ private static boolean emptyDepotDestination(ServerLevel level,BlockPos pos) {
+  BlockState state=de.villagerplus.world.LoadedColumns.state(level,pos);
+  return state!=null && state.isAir() && level.getBlockEntity(pos)==null;
+ }
+
+ private static boolean plainDepotHalf(ServerLevel level,BlockPos pos) {
+  return level.getBlockEntity(pos) instanceof net.minecraft.world.level.block.entity.ChestBlockEntity chest
+   && Ownership.ownerAt(level,pos)==null && !chest.isLocked() && chest.getLootTable()==null
+   && chest.getLootTableSeed()==0L && !chest.hasCustomName();
+ }
+
+ private static void discardNewDepotHalf(ServerLevel level,BlockPos pos,BlockState created) {
+  BlockState actual=level.getBlockState(pos);
+  if (actual.getBlock()==created.getBlock() && actual.getValue(ChestBlock.FACING)==created.getValue(ChestBlock.FACING)
+   && plainDepotHalf(level,pos) && level.getBlockEntity(pos) instanceof Container box && box.isEmpty())
+   level.setBlock(pos,Blocks.AIR.defaultBlockState(),3);
  }
 }

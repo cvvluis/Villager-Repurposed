@@ -372,7 +372,134 @@ public final class RecipeCraftingChecks {
 			check(!noRoom && sameContents(blockedOutput, blockedBefore),
 				"a smithing result that cannot be inserted leaves all three exact inputs untouched"); passed++;
 		}
-		return passed;
+		return passed + blockedCraftStockRoute(level) + planPlankPublicDepotFaces(level);
+	}
+
+	private static int blockedCraftStockRoute(ServerLevel level) {
+		var origin = new net.minecraft.core.BlockPos(17016, 280, 17016);
+		var blocks = new java.util.LinkedHashMap<net.minecraft.core.BlockPos, net.minecraft.world.level.block.state.BlockState>();
+		var stone = net.minecraft.world.level.block.Blocks.STONE.defaultBlockState();
+		var air = net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
+		net.minecraft.world.entity.npc.villager.Villager worker = null;
+		try {
+			for (int x = -5; x <= 5; x++) for (int z = -5; z <= 5; z++) for (int y = -1; y <= 4; y++) {
+				var pos = origin.offset(x, y, z);
+				level.getChunkAt(pos);
+				blocks.put(pos, level.getBlockState(pos));
+				boolean sealed = x == 0 && z == 0 || Math.max(Math.abs(x), Math.abs(z)) == 1;
+				level.setBlock(pos, y == -1 || sealed && y <= 3 ? stone : air, 3);
+			}
+			level.setBlock(origin, net.minecraft.world.level.block.Blocks.CHEST.defaultBlockState(), 3);
+			worker = net.minecraft.world.entity.EntityTypes.VILLAGER.spawn(level, origin.east(2),
+				net.minecraft.world.entity.EntitySpawnReason.COMMAND);
+			if (worker == null) throw new IllegalStateException("Could not spawn recipe-route villager");
+			worker.setNoAi(true);
+			worker.teleportTo(origin.getX() + 2.5, origin.getY(), origin.getZ() + 0.5);
+			var stock = new SimpleContainer(9);
+			stock.setItem(0, new ItemStack(Items.BIRCH_LOG));
+			var mem = new VillagerMemory();
+			var blocked = new Ctx(level, worker, new JobState(), mem, null, level.getGameTime());
+			check(!RecipeCrafting.craftCraftingOutput(blocked, stock, origin, Items.BIRCH_PLANKS, 4)
+				&& stock.getItem(0).is(Items.BIRCH_LOG) && mem.jobsDone == 0,
+				"sealed crafting stock is not remotely used or falsely reported as busy even within 3 blocks");
+
+			level.setBlock(origin.east(), air, 3);
+			level.setBlock(origin.east().above(), air, 3);
+			worker.teleportTo(origin.getX() + 4.5, origin.getY(), origin.getZ() + 0.5);
+			var walking = new Ctx(level, worker, new JobState(), mem, null, level.getGameTime());
+			check(RecipeCrafting.craftCraftingOutput(walking, stock, origin, Items.BIRCH_PLANKS, 4)
+				&& walking.st().target != null && !walking.st().target.equals(origin)
+				&& stock.getItem(0).is(Items.BIRCH_LOG) && mem.jobsDone == 0,
+				"a reachable alternative stand starts a walk and does not commit the recipe early");
+			worker.teleportTo(origin.getX() + 2.5, origin.getY(), origin.getZ() + 0.5);
+			check(RecipeCrafting.craftCraftingOutput(walking, stock, origin, Items.BIRCH_PLANKS, 4)
+				&& JobUtil.count(stock, s -> s.is(Items.BIRCH_LOG)) == 0
+				&& JobUtil.count(stock, s -> s.is(Items.BIRCH_PLANKS)) == 4 && mem.jobsDone == 1,
+				"reaching a visible stand beside the stock commits exactly one loaded recipe");
+			return 3;
+		} finally {
+			if (worker != null) worker.discard();
+			blocks.forEach((pos, before) -> level.setBlock(pos, before, 3));
+		}
+	}
+
+	private static int planPlankPublicDepotFaces(ServerLevel level) {
+		var left = new net.minecraft.core.BlockPos(17024, 280, 17024);
+		var right = left.east();
+		var bell = left.north(3);
+		var blocks = new java.util.LinkedHashMap<net.minecraft.core.BlockPos, net.minecraft.world.level.block.state.BlockState>();
+		var stone = net.minecraft.world.level.block.Blocks.STONE.defaultBlockState();
+		var air = net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
+		var chest = net.minecraft.world.level.block.Blocks.CHEST.defaultBlockState().setValue(
+			net.minecraft.world.level.block.ChestBlock.FACING, net.minecraft.core.Direction.NORTH);
+		net.minecraft.world.entity.npc.villager.Villager worker = null;
+		try {
+			for (int x = -2; x <= 4; x++) for (int z = -4; z <= 2; z++) for (int y = -2; y <= 2; y++) {
+				var p = left.offset(x, y, z);
+				level.getChunkAt(p);
+				blocks.put(p, level.getBlockState(p));
+				level.setBlock(p, y == -2 || y == -1 && !p.above().equals(right.east()) ? stone : air, 3);
+			}
+			var leftState = chest.setValue(net.minecraft.world.level.block.ChestBlock.TYPE,
+				net.minecraft.world.level.block.state.properties.ChestType.LEFT);
+			var rightState = chest.setValue(net.minecraft.world.level.block.ChestBlock.TYPE,
+				net.minecraft.world.level.block.state.properties.ChestType.RIGHT);
+			level.setBlock(left, leftState, 2 | 16 | 32);
+			level.setBlock(right, rightState, 2 | 16 | 32);
+			level.setBlock(bell, net.minecraft.world.level.block.Blocks.BELL.defaultBlockState(), 3);
+			var data = new de.villagerplus.village.VillageData();
+			var ref = new de.villagerplus.village.VillageRef(bell, data,
+				(net.minecraft.world.level.block.entity.BellBlockEntity) level.getBlockEntity(bell));
+			data.chest = Optional.of(left);
+			data.planOrigin = Optional.of(left.south(9));
+			data.planType = "storage";
+			data.wanted.add("minecraft:birch_planks#4");
+			worker = net.minecraft.world.entity.EntityTypes.VILLAGER.spawn(level, right.east(),
+				net.minecraft.world.entity.EntitySpawnReason.COMMAND);
+			if (worker == null) throw new IllegalStateException("Could not spawn plan-plank depot villager");
+			worker.setNoAi(true);
+			worker.teleportTo(right.getX() + 1.5, right.getY() - 1, right.getZ() + 0.5);
+			var mem = new VillagerMemory();
+			var c = new Ctx(level, worker, new JobState(), mem, ref, level.getGameTime());
+			var stock = ref.chest(level);
+			check(stock != null && RecipeCrafting.planPlankDepotFaces(c, left, stock).equals(List.of(left, right)),
+				"the live registered depot exposes two contacts for the exact public pair");
+			check(RecipeCrafting.planPlankDepotFaces(c, left, new net.minecraft.world.CompoundContainer(
+					new SimpleContainer(27), new SimpleContainer(27))).isEmpty(),
+				"an unrelated equal-sized compound inventory does not acquire a second interaction face");
+			level.getBlockEntity(right).setAttached(de.villagerplus.VillagerPlus.OWNER, worker.getUUID());
+			check(RecipeCrafting.planPlankDepotFaces(c, left, stock).isEmpty(),
+				"a privately owned mate cannot be used as a public crafting contact");
+			level.getBlockEntity(right).removeAttached(de.villagerplus.VillagerPlus.OWNER);
+			((net.minecraft.world.Container) level.getBlockEntity(left)).setItem(0, new ItemStack(Items.BIRCH_LOG));
+			check(RecipeCrafting.approachCraftStock(c, left) != RecipeCrafting.CraftApproach.READY
+				&& RecipeCrafting.craft(c, stock, left, stack -> stack.is(Items.BIRCH_PLANKS), 4)
+				&& JobUtil.count(stock, stack -> stack.is(Items.BIRCH_LOG)) == 0
+				&& JobUtil.count(stock, stack -> stack.is(Items.BIRCH_PLANKS)) == 4 && mem.jobsDone == 1,
+				"standing at the visible mate pays one actual log and produces four boards, without using the obstructed anchor");
+			stock.clearContent();
+			stock.setItem(0, new ItemStack(Items.ACACIA_PLANKS, 12));
+			stock.setItem(1, new ItemStack(Items.ACACIA_SLAB, 4));
+			data.wanted.clear();
+			data.wanted.add("minecraft:barrel#2");
+			data.planType = "granary";
+			var otherPlan = new Ctx(level, worker, new JobState(), mem, ref, level.getGameTime());
+			RecipeCrafting.craft(otherPlan, stock, left, stack -> stack.is(Items.BARREL), 2);
+			check(JobUtil.count(stock, stack -> stack.is(Items.BARREL)) == 0
+				&& JobUtil.count(stock, stack -> stack.is(Items.ACACIA_PLANKS)) == 12 && mem.jobsDone == 1,
+				"an unrelated plan barrel request cannot use the mate-only depot contact");
+			data.planType = "storage";
+			var warehousePlan = new Ctx(level, worker, new JobState(), mem, ref, level.getGameTime());
+			check(RecipeCrafting.craft(warehousePlan, stock, left, stack -> stack.is(Items.BARREL), 2)
+				&& JobUtil.count(stock, stack -> stack.is(Items.ACACIA_PLANKS)) == 0
+				&& JobUtil.count(stock, stack -> stack.is(Items.ACACIA_SLAB)) == 0
+				&& JobUtil.count(stock, stack -> stack.is(Items.BARREL)) == 2 && mem.jobsDone == 2,
+				"warehouse plan barrels paid by two actual recipes via the authorized double-depot mate");
+			return 6;
+		} finally {
+			if (worker != null) worker.discard();
+			blocks.forEach((p, state) -> level.setBlock(p, state, 3));
+		}
 	}
 
 	private static CookingPotProbe loadedCookingPotRecipe(ServerLevel level) {

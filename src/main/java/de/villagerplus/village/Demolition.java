@@ -18,6 +18,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.function.BooleanSupplier;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
@@ -67,12 +68,25 @@ public final class Demolition {
 	private record Claim(java.util.UUID owner, long touchedAt) {}
 	private static final Map<Key, List<Step>> STEPS = new HashMap<>();
 	private static final Map<Key, Claim> CLAIMS = new HashMap<>();
+	// The live bell entity belongs to exactly one dimension and one loaded village instance.
+	// Keep no strong references to unloaded bells, and never inherit sightings when a bell is replaced.
+	private static final Map<BlockEntity, RuinScan> RUIN_SCANS = new WeakHashMap<>();
+	private static final class RuinScan {
+		long last;
+		final Map<Long, Long> firstSeen = new HashMap<>();
+
+		RuinScan(long now) {
+			last = now;
+		}
+	}
+
 	static {
 		net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents.ENTITY_UNLOAD.register((entity, level) ->
 			CLAIMS.entrySet().removeIf(e -> e.getKey().level() == level && e.getValue().owner().equals(entity.getUUID())));
 		net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
 			STEPS.clear();
 			CLAIMS.clear();
+			RUIN_SCANS.clear();
 		});
 	}
 
@@ -182,7 +196,9 @@ public final class Demolition {
 		if (hasPrivateStorage(level, ref, target)) {
 			return "Im Gebäude steht noch eine private Truhe. Räume oder versetze sie zuerst; der Abriss schützt private Inhalte.";
 		}
-		if (overlapsConstructionReservation(ref, buildingBounds(level, ref, target))) {
+		var bounds = buildingBounds(level, ref, target);
+		if (protectedFootprint(ref, bounds)) return "Das Gebäude liegt in einer Sperrzone.";
+		if (overlapsConstructionReservation(ref, bounds)) {
 			return "Das Gebäude oder sein Bauplatz wird von einem laufenden Bauprojekt benötigt.";
 		}
 		List<Job> list = new ArrayList<>(jobs(ref));
@@ -203,68 +219,59 @@ public final class Demolition {
 	static final long RUIN_CONFIRM_TICKS = 400L;
 	private static final long DETECT_INTERVAL_TICKS = 200L;
 	private static final int MIN_SOLID_STEPS = 20;
-	private static final Map<Long, Long> RUIN_SEEN = new HashMap<>();
-	private static final Map<Long, Long> DETECT_AT = new HashMap<>();
 
 	/** Test hook: forget detection bookkeeping. */
 	static void resetDetectionForTest() {
-		RUIN_SEEN.clear();
-		DETECT_AT.clear();
+		RUIN_SCANS.clear();
 	}
 
 	/**
-	 * Autonomous detection (G11): finds village-registered buildings that are ruined (most of their solid blueprint blocks are gone)
-	 * and returns those confirmed by a second sighting at least {@link #RUIN_CONFIRM_TICKS} later. Only buildings in the village's own
-	 * registry are ever considered, so player builds are never touched. A building is skipped while its footprint is not fully
-	 * loaded (nothing is loaded here), inside a Sperrzone, with private storage inside, or when a construction project reserves
-	 * it. Throttled per village; callers queue a normal {@link Job} for each returned building.
+	 * Autonomous detection (G11): confirms a ruin by two sightings of a village-registered building.
+	 * An unloaded, protected, reserved, or occupied footprint interrupts confirmation.
 	 */
 	static List<Built> detectRuined(ServerLevel level, VillageRef ref, long now) {
-		long key = ref.bell().asLong();
-		Long last = DETECT_AT.get(key);
-		if (last != null && now >= last && now - last < DETECT_INTERVAL_TICKS) return List.of();
-		DETECT_AT.put(key, now);
+		RuinScan scan = RUIN_SCANS.get(ref.bellEntity());
+		if (scan == null) {
+			scan = new RuinScan(now);
+			RUIN_SCANS.put(ref.bellEntity(), scan);
+		} else {
+			if (now >= scan.last && now - scan.last < DETECT_INTERVAL_TICKS) return List.of();
+			if (now < scan.last) scan.firstSeen.clear();
+			scan.last = now;
+		}
 		List<Built> out = new ArrayList<>();
-		Set<Long> alive = new HashSet<>();
+		Set<Long> pending = new HashSet<>();
+		Set<Long> queued = new HashSet<>();
+		for (Job job : jobs(ref)) queued.add(job.origin().asLong());
 		for (Built b : Builder.builtOf(ref)) {
-			if (!allowed(b.type())) continue;
 			long id = b.origin().asLong();
-			if (!footprintLoaded(level, ref, b)) continue;
+			if (!allowed(b.type()) || queued.contains(id)) continue;
 			List<Step> steps = Builder.stepsOfBuilt(level, ref, b, null);
-			int solid = 0, standing = 0;
-			for (Step st : steps) {
-				if (st.free() || st.optional()) continue;
-				solid++;
-				if (!level.getBlockState(st.pos()).isAir()) standing++;
-			}
-			if (solid < MIN_SOLID_STEPS || standing >= solid * RUIN_STANDING_SHARE) continue;
-			if (inSperrzone(ref, steps) || hasPrivateStorage(level, ref, b)
-				|| overlapsConstructionReservation(ref, buildingBounds(level, ref, b))) continue;
-			alive.add(id);
-			Long first = RUIN_SEEN.get(id);
-			if (first == null || now < first) {
-				RUIN_SEEN.put(id, now);
-			} else if (now - first >= RUIN_CONFIRM_TICKS && jobs(ref).stream().noneMatch(j -> j.origin().equals(b.origin()))) {
-				out.add(b);
-				RUIN_SEEN.remove(id);
-			}
+			if (steps.isEmpty()) continue;
+			BoundingBox box = Furnisher.boxOf(steps);
+			var bounds = reservationBounds(box);
+			if (!footprintLoaded(level, box) || protectedFootprint(ref, bounds)) continue;
+			if (!hasRuinShape(level, b, steps)) continue;
+			if (overlapsConstructionReservation(ref, bounds) || hasPrivateStorage(level, box)) continue;
+			long first = scan.firstSeen.computeIfAbsent(id, ignored -> now);
+			if (now - first >= RUIN_CONFIRM_TICKS) out.add(b);
+			else pending.add(id);
 		}
-		for (Built b : Builder.builtOf(ref)) {
-			long id = b.origin().asLong();
-			if (!alive.contains(id) && out.stream().noneMatch(o -> o.origin().equals(b.origin()))) RUIN_SEEN.remove(id);
-		}
+		// Forget recovered, unloaded, removed, reserved, or confirmed buildings in this village only.
+		scan.firstSeen.keySet().retainAll(pending);
 		return out;
 	}
 
-	private static boolean inSperrzone(VillageRef ref, List<Step> steps) {
-		if (steps.isEmpty()) return false;
-		var box = Furnisher.boxOf(steps);
-		for (int x = box.minX(); x <= box.maxX(); x++) {
-			for (int z = box.minZ(); z <= box.maxZ(); z++) {
-				if (ZonePolicy.protectedCell(ref, x, z)) return true;
-			}
+	/** The repair sweep must preserve a ruined registered blueprint for the normal confirmation path. */
+	public static boolean hasRuinShape(ServerLevel level, Built building, List<Step> steps) {
+		if (!allowed(building.type())) return false;
+		int solid = 0, standing = 0;
+		for (Step step : steps) {
+			if (step.free() || step.optional()) continue;
+			solid++;
+			if (!level.getBlockState(step.pos()).isAir()) standing++;
 		}
-		return false;
+		return solid >= MIN_SOLID_STEPS && standing < solid * RUIN_STANDING_SHARE;
 	}
 
 	/** Arbeit des Maurers am Abriss (true = beschaeftigt). */
@@ -300,7 +307,18 @@ public final class Demolition {
 			c.setActivity("wartet, bis das gesamte Gebäude geladen ist");
 			return true;
 		}
-		if (overlapsConstructionReservation(ref, buildingBounds(level, ref, b))) {
+		var bounds = buildingBounds(level, ref, b);
+		if (protectedFootprint(ref, bounds)) {
+			// A player may protect this land while the order is already being worked.
+			// Preserve the job/cursor/materials. Drop only the masonry crack animation of this order.
+			List<Step> activeSteps = STEPS.get(new Key(level, job.origin()));
+			if (Anim.breakingStage(c.v()) >= 0 && activeSteps != null && activeSteps.stream().anyMatch(step -> {
+				Claim claim = CLAIMS.get(new Key(level, step.pos()));
+				return claim != null && claim.owner().equals(c.v().getUUID());
+			})) Anim.cancelBreaking(c.v());
+			return false;
+		}
+		if (overlapsConstructionReservation(ref, bounds)) {
 			Anim.cancelBreaking(c.v());
 			c.setActivity("wartet, bis das überlappende Bauprojekt abgeschlossen ist");
 			return true;
@@ -514,13 +532,53 @@ public final class Demolition {
 	private static List<ItemStack> captureDrops(ServerLevel level, BlockPos pos, BlockState state, BlockEntity be,
 			net.minecraft.world.entity.npc.villager.Villager breaker, List<ItemStack> contents) {
 		List<ItemStack> out = new ArrayList<>(Block.getDrops(state, level, pos, be, breaker, new ItemStack(demolitionTool(state))));
-		// Preserve the captured inventory even if the loot table changed the live block entity.
-		// If the loot table already emitted the same stacks, only append a missing remainder.
+		// Reconcile the complete component-matched inventory total once against the original loot.
+		// A remainder appended for one slot is not evidence that a different slot was already paid.
+		record ContentGroup(ItemStack sample, long count) { }
+		List<ContentGroup> groups = new ArrayList<>();
 		for (ItemStack content : contents) {
 			if (content.isEmpty()) continue;
-			int represented = out.stream().filter(drop -> ItemStack.isSameItemSameComponents(drop, content))
-				.mapToInt(ItemStack::getCount).sum();
-			if (represented < content.getCount()) out.add(content.copyWithCount(content.getCount() - represented));
+			int group = 0;
+			while (group < groups.size() && !ItemStack.isSameItemSameComponents(groups.get(group).sample(), content)) group++;
+			if (group == groups.size()) groups.add(new ContentGroup(content, content.getCount()));
+			else {
+				ContentGroup prior = groups.get(group);
+				groups.set(group, new ContentGroup(prior.sample(), prior.count() + content.getCount()));
+			}
+		}
+		int originalDrops = out.size();
+		int shellIndex = -1;
+		List<ItemStack> packedContents = List.of();
+		// In the vanilla loot model a chest/barrel returns its shell separately, and a shulker
+		// preserves content in its item component. Keep the actual loot, but account for cargo distinctly.
+		if (!groups.isEmpty() && (state.is(Blocks.CHEST) || state.is(Blocks.TRAPPED_CHEST) || state.is(Blocks.BARREL)
+				|| state.getBlock() instanceof net.minecraft.world.level.block.ShulkerBoxBlock)) {
+			for (int index = 0; index < originalDrops; index++) {
+				ItemStack drop = out.get(index);
+				if (!drop.is(state.getBlock().asItem())) continue;
+				shellIndex = index;
+				var embedded = drop.get(net.minecraft.core.component.DataComponents.CONTAINER);
+				if (embedded != null) packedContents = embedded.nonEmptyItemCopyStream().toList();
+				break;
+			}
+		}
+		for (ContentGroup group : groups) {
+			long represented = 0;
+			for (int index = 0; index < originalDrops; index++) {
+				ItemStack drop = out.get(index);
+				if (ItemStack.isSameItemSameComponents(drop, group.sample())) {
+					represented += drop.getCount() - (index == shellIndex ? 1 : 0);
+				}
+			}
+			for (ItemStack packed : packedContents) {
+				if (ItemStack.isSameItemSameComponents(packed, group.sample())) represented += packed.getCount();
+			}
+			long missing = group.count() - represented;
+			while (missing > 0) {
+				int size = (int) Math.min(missing, group.sample().getMaxStackSize());
+				out.add(group.sample().copyWithCount(size));
+				missing -= size;
+			}
 		}
 		return out;
 	}
@@ -568,7 +626,10 @@ public final class Demolition {
 	static boolean hasPrivateStorage(ServerLevel level, VillageRef ref, Built built) {
 		List<Step> steps = Builder.stepsOfBuilt(level, ref, built, null);
 		if (steps.isEmpty()) return false;
-		var box = Furnisher.boxOf(steps);
+		return hasPrivateStorage(level, Furnisher.boxOf(steps));
+	}
+
+	private static boolean hasPrivateStorage(ServerLevel level, BoundingBox box) {
 		for (BlockPos p : BlockPos.betweenClosed(box.minX(), box.minY(), box.minZ(), box.maxX(), box.maxY(), box.maxZ())) {
 			if (de.villagerplus.world.LoadedColumns.ready(level, p) && hasPrivateContainer(level, p)) return true;
 		}
@@ -580,8 +641,23 @@ public final class Demolition {
 		List<Step> steps = Builder.stepsOfBuilt(level, ref, built, null);
 		if (steps.isEmpty()) return new VillageData.PlanBounds(built.origin().getX() - 3, built.origin().getX() + 3,
 			built.origin().getZ() - 3, built.origin().getZ() + 3);
-		var box = Furnisher.boxOf(steps);
+		return reservationBounds(Furnisher.boxOf(steps));
+	}
+
+	private static VillageData.PlanBounds reservationBounds(BoundingBox box) {
 		return new VillageData.PlanBounds(box.minX() - 3, box.maxX() + 3, box.minZ() - 3, box.maxZ() + 3);
+	}
+
+	/** Compare zones with the existing building, not the extra construction reservation margin. */
+	private static boolean protectedFootprint(VillageRef ref, VillageData.PlanBounds reserved) {
+		for (ZonePolicy.Zone zone : ref.bellEntity().getAttachedOrElse(VillagerPlus.ZONES, List.of())) {
+			if (!"protected".equals(zone.kind())) continue;
+			int x = Math.max(reserved.minX() + 3, zone.minX());
+			int z = Math.max(reserved.minZ() + 3, zone.minZ());
+			if (x <= Math.min(reserved.maxX() - 3, zone.maxX()) && z <= Math.min(reserved.maxZ() - 3, zone.maxZ())
+					&& ZonePolicy.protectedCell(ref, x, z)) return true;
+		}
+		return false;
 	}
 
 	/** Includes non-primary projects and cleanup records, whose saved scaffold/material state also reserves its site. */
@@ -618,8 +694,10 @@ public final class Demolition {
 
 	private static boolean footprintLoaded(ServerLevel level, VillageRef ref, Built built) {
 		List<Step> steps = Builder.stepsOfBuilt(level, ref, built, null);
-		if (steps.isEmpty()) return true;
-		var box = Furnisher.boxOf(steps);
+		return steps.isEmpty() || footprintLoaded(level, Furnisher.boxOf(steps));
+	}
+
+	private static boolean footprintLoaded(ServerLevel level, BoundingBox box) {
 		for (int x = box.minX() >> 4; x <= box.maxX() >> 4; x++) {
 			for (int z = box.minZ() >> 4; z <= box.maxZ() >> 4; z++) {
 				if (!de.villagerplus.world.LoadedColumns.readyChunk(level, x, z)) return false;

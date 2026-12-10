@@ -1,6 +1,16 @@
 package de.villagerplus.job;
 
 import de.villagerplus.build.Blueprints;
+import de.villagerplus.build.Builder;
+import de.villagerplus.world.LoadedColumns;
+import java.util.LinkedHashSet;
+import net.minecraft.core.Direction;
+import net.minecraft.world.entity.ai.memory.MemoryModuleType;
+import net.minecraft.world.entity.ai.memory.WalkTarget;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
 import de.villagerplus.village.Balance;
 import de.villagerplus.village.Specials;
 import java.util.List;
@@ -17,6 +27,7 @@ import net.minecraft.world.level.block.Blocks;
 public final class EquipmentMaintenance {
 	private static final long ANVIL_SCAN_INTERVAL = 200L;
 	private static final long NO_WORK_INTERVAL = 300L;
+	private static final double REPAIR_REACH = 2.8;
 
 	private EquipmentMaintenance() {
 	}
@@ -42,14 +53,15 @@ public final class EquipmentMaintenance {
 		}
 
 		c.setActivity("repariert Ausrüstung an der Werkzeugkammer");
-		Anim.hold(c, net.minecraft.world.item.Items.IRON_INGOT);
-		if (!JobUtil.approach(c, anvil, 2.8)) {
-			return true;
+		Anim.hold(c, target.ingredient());
+		if (!canReachAnvil(c, anvil, c.v().position(), c.v().getEyePosition())) {
+			return startOrContinueWalk(c, anvil);
 		}
 		// The cached target can become stale while the smith is walking. Never spend a repair
 		// ingredient unless the worker has reached a still-loaded, still-usable anvil.
 		if (!de.villagerplus.world.LoadedColumns.ready(c.level(), anvil) || !isAnvil(c.level().getBlockState(anvil))) {
 			c.st().toolRepairAnvil = null;
+			c.st().toolRepairStand = null;
 			c.st().toolRepairNextWorkAt = c.now() + ANVIL_SCAN_INTERVAL;
 			c.st().clearTarget();
 			c.st().cooldownUntil = c.now() + 40;
@@ -87,9 +99,77 @@ public final class EquipmentMaintenance {
 			JobUtil.swing(c.v());
 			c.mem().jobsDone++;
 		}
+		c.st().toolRepairStand = null;
 		c.st().clearTarget();
 		c.st().cooldownUntil = c.now() + 160;
 		return true;
+	}
+
+	/** Select a genuine interaction stand instead of walking to the coordinates of the solid anvil. */
+	private static boolean startOrContinueWalk(Ctx c, BlockPos anvil) {
+		var state = c.st();
+		BlockPos stand = state.toolRepairStand;
+		if (stand == null || !repairStand(c, anvil, stand) || JobUtil.failedLongRoute(c.v(), stand, c.now())) {
+			var candidates = new LinkedHashSet<BlockPos>();
+			for (int dy = -1; dy <= 1; dy++) for (int dx = -2; dx <= 2; dx++) for (int dz = -2; dz <= 2; dz++) {
+				BlockPos feet = anvil.offset(dx, dy, dz);
+				if (!feet.equals(anvil) && repairStand(c, anvil, feet)) candidates.add(feet);
+			}
+			var path = Builder.workPathToStands(c, anvil, candidates);
+			if (path == null || !path.canReach() || !candidates.contains(path.getTarget()) || path.getEndNode() == null
+					|| !path.getTarget().equals(path.getEndNode().asBlockPos())) {
+				state.toolRepairStand = null;
+				state.toolRepairNextWorkAt = c.now() + NO_WORK_INTERVAL;
+				return false;
+			}
+			for (int i = 0; i < path.getNodeCount(); i++) {
+				if (!LoadedColumns.ready(c.level(), path.getNodePos(i))) {
+					state.toolRepairStand = null;
+					state.toolRepairNextWorkAt = c.now() + NO_WORK_INTERVAL;
+					return false;
+				}
+			}
+			stand = path.getTarget();
+			state.toolRepairStand = stand;
+			JobUtil.cacheReachableRoute(c, stand, path);
+		}
+		if (c.v().blockPosition().distSqr(stand) > 8 * 8) {
+			JobUtil.approachShared(c, stand, 0.4);
+		} else {
+			JobUtil.approach(c, stand, 0.4);
+			var brain = c.v().getBrain();
+			var walk = brain.getMemory(MemoryModuleType.WALK_TARGET);
+			if (walk.isPresent() && stand.equals(walk.get().getTarget().currentBlockPosition())) {
+				brain.setMemory(MemoryModuleType.WALK_TARGET, new WalkTarget(stand, walk.get().getSpeedModifier(), 0));
+			}
+		}
+		return true;
+	}
+
+	private static boolean repairStand(Ctx c, BlockPos anvil, BlockPos feet) {
+		var level = c.level();
+		BlockPos floor = feet.below(), head = feet.above();
+		var support = LoadedColumns.state(level, floor);
+		var body = LoadedColumns.state(level, feet);
+		var upper = LoadedColumns.state(level, head);
+		if (support == null || body == null || upper == null || !support.getFluidState().isEmpty()
+				|| !body.getFluidState().isEmpty() || !upper.getFluidState().isEmpty()
+				|| !(support.isFaceSturdy(level, floor, Direction.UP) || support.is(Blocks.DIRT_PATH))
+				|| !body.getCollisionShape(level, feet).isEmpty() || !upper.getCollisionShape(level, head).isEmpty()) return false;
+		Vec3 pos = Vec3.atBottomCenterOf(feet);
+		return canReachAnvil(c, anvil, pos, pos.add(0, c.v().getEyeHeight(), 0));
+	}
+
+	private static boolean canReachAnvil(Ctx c, BlockPos anvil, Vec3 feet, Vec3 eyes) {
+		if (feet.distanceToSqr(Vec3.atBottomCenterOf(anvil)) > REPAIR_REACH * REPAIR_REACH) return false;
+		BlockPos from = BlockPos.containing(eyes);
+		for (int x = Math.min(from.getX(), anvil.getX()) >> 4; x <= Math.max(from.getX(), anvil.getX()) >> 4; x++) {
+			for (int z = Math.min(from.getZ(), anvil.getZ()) >> 4; z <= Math.max(from.getZ(), anvil.getZ()) >> 4; z++) {
+				if (!LoadedColumns.readyChunk(c.level(), x, z)) return false;
+			}
+		}
+		var hit = c.level().clip(new ClipContext(eyes, Vec3.atCenterOf(anvil), ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, c.v()));
+		return hit.getType() == HitResult.Type.MISS || hit.getBlockPos().equals(anvil);
 	}
 
 	private static BlockPos findAnvil(Ctx c) {
@@ -99,6 +179,7 @@ public final class EquipmentMaintenance {
 			return cached;
 		}
 		state.toolRepairAnvil = null;
+		state.toolRepairStand = null;
 		if (c.now() < state.toolRepairCheckAt) {
 			return null;
 		}
@@ -124,10 +205,9 @@ public final class EquipmentMaintenance {
 		for (Container depot : toolsheds) {
 			for (int slot = 0; slot < depot.getContainerSize(); slot++) {
 				ItemStack candidate = depot.getItem(slot);
-				if (!candidate.isEmpty() && candidate.isDamageableItem() && candidate.isDamaged()
-					&& findRepairMaterial(candidate, supplies) != null) {
-					return new RepairTarget(depot, slot);
-				}
+				if (candidate.isEmpty() || !candidate.isDamageableItem() || !candidate.isDamaged()) continue;
+				RepairMaterial part = findRepairMaterial(candidate, supplies);
+				if (part != null) return new RepairTarget(depot, slot, part.container().getItem(part.slot()).getItem());
 			}
 		}
 		return null;
@@ -160,7 +240,7 @@ public final class EquipmentMaintenance {
 		return true;
 	}
 
-	private record RepairTarget(Container depot, int slot) {
+	private record RepairTarget(Container depot, int slot, Item ingredient) {
 	}
 
 	private record RepairMaterial(Container container, int slot) {

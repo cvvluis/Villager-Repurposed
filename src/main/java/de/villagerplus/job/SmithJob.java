@@ -3,7 +3,6 @@ package de.villagerplus.job;
 import de.villagerplus.Config;
 import de.villagerplus.build.Blueprints;
 import de.villagerplus.village.Specials;
-import java.util.Comparator;
 import java.util.List;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.core.BlockPos;
@@ -15,7 +14,6 @@ import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.tags.ItemTags;
 import net.minecraft.world.Container;
-import net.minecraft.world.entity.animal.golem.IronGolem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Block;
@@ -42,25 +40,14 @@ public class SmithJob implements Job {
 		if (c.idle(0)) {
 			return false;
 		}
-		JobState st = c.st();
-		ServerLevel level = c.level();
-		IronGolem golem = st.targetEntity instanceof IronGolem g && g.isAlive() && g.getHealth() < g.getMaxHealth() ? g : null;
-		if (golem == null) {
-			if (st.targetEntity instanceof IronGolem) st.clearTarget();
-			List<IronGolem> hurt = level.getEntitiesOfClass(IronGolem.class, c.v().getBoundingBox().inflate(Config.GOLEM_RADIUS),
-				g -> g.isAlive() && g.getHealth() <= g.getMaxHealth() - 5.0F);
-			golem = hurt.stream().min(Comparator.comparingDouble(g -> g.getHealth() / g.getMaxHealth())).orElse(null);
-			if (golem == null) {
-				c.setIdle(0, 200);
-				return false;
-			}
-			st.targetEntity = golem;
-		}
+		var choice = SmithGolemCare.choose(c);
+		if (choice == null) return false;
+		var golem = choice.golem();
 		c.setActivity("repariert einen Eisengolem");
 		Anim.hold(c, Items.IRON_AXE);
-		if (!JobUtil.approach(c, golem.position(), 2.8)) {
-			return true;
-		}
+		if (choice.moving()) return true;
+		if (!SmithGolemCare.canRepairNow(c, golem)) return false;
+		ServerLevel level = c.level();
 
 		float heal;
 		long cooldown;
@@ -76,8 +63,8 @@ public class SmithJob implements Job {
 		level.sendParticles(ParticleTypes.HAPPY_VILLAGER, golem.getX(), golem.getY() + 1.5, golem.getZ(), 6, 0.4, 0.5, 0.4, 0.0);
 		JobUtil.swing(c.v());
 		c.mem().jobsDone++;
-		st.clearTarget();
-		st.cooldownUntil = c.now() + cooldown;
+		SmithGolemCare.completed(c);
+		c.st().cooldownUntil = c.now() + cooldown;
 		return true;
 	}
 

@@ -3,6 +3,7 @@ package de.villagerplus.village;
 import de.villagerplus.VillagerPlus;
 import de.villagerplus.build.Palette;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -128,10 +129,58 @@ public final class PlazaFountainChecks {
 			check(rainBasins.cursor()==Plaza.civicWorkItemCount()&&!rainBasins.pending()&&allRainBasins
 				&&count(stock,Blocks.CAULDRON.asItem())==0,
 				"the four rain basins are installed around the pavilion from four real public cauldrons"); checks++;
+			checks+=checkDepotMove(level,ref,before,at);
 			return checks;
 		} finally {
 			for(Map.Entry<BlockPos,Cell> entry:before.entrySet()) restore(level,entry.getKey(),entry.getValue());
 		}
+	}
+
+	private static int checkDepotMove(ServerLevel level,VillageRef ref,Map<BlockPos,Cell> before,BlockPos at) {
+		BlockPos source=at.offset(4,0,9), target=at.offset(8,0,9);
+		for (BlockPos pos:List.of(source,source.east(),source.west(),target,target.east())) captureAndClear(level,before,pos);
+		BlockState single=Blocks.CHEST.defaultBlockState().setValue(ChestBlock.FACING,Direction.NORTH);
+		BlockPos neighbor=source.relative(ChestBlock.getConnectedDirection(single));
+		level.setBlock(source,single,2);
+		level.setBlock(neighbor,single,2);
+		Container origin=(Container)level.getBlockEntity(source), unrelated=(Container)level.getBlockEntity(neighbor);
+		var privateOwner=new java.util.UUID(10L,11L);
+		level.getBlockEntity(neighbor).setAttached(VillagerPlus.OWNER,privateOwner);
+		origin.setItem(3,new ItemStack(Items.EMERALD,7));
+		unrelated.setItem(0,new ItemStack(Items.DIAMOND,5));
+		ref.data().chest=Optional.of(source);
+		level.setBlock(target.east(),Blocks.BARREL.defaultBlockState(),2);
+		((Container)level.getBlockEntity(target.east())).setItem(0,new ItemStack(Items.GOLD_INGOT,3));
+		check(!Plaza.moveStarterDepot(level,ref,target)&&ref.data().chest.orElseThrow().equals(source)
+			&& origin.getItem(3).getCount()==7&&level.getBlockState(target).isAir()
+			&& ((Container)level.getBlockEntity(target.east())).getItem(0).getCount()==3,
+			"the second destination half is occupied: no writes or loss in either depot");
+		((Container)level.getBlockEntity(target.east())).clearContent();
+		level.setBlock(target.east(),Blocks.AIR.defaultBlockState(),3);
+		check(Plaza.moveStarterDepot(level,ref,target)&&ref.data().chest.orElseThrow().equals(target)
+			&& level.getBlockState(source).isAir()&&ref.chest(level).getItem(3).getCount()==7,
+			"public single chest contents and registry move into verified exact pair");
+		check(level.getBlockEntity(neighbor)==unrelated&&privateOwner.equals(Ownership.ownerAt(level,neighbor))
+			&& unrelated.getItem(0).is(Items.DIAMOND)&&unrelated.getItem(0).getCount()==5,
+			"a single chest move leaves that adjacent independent private chest intact");
+		Container moved=ref.chest(level);
+		var custom=new ItemStack(Items.IRON_INGOT,8);
+		custom.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME,net.minecraft.network.chat.Component.literal("reserved count"));
+		moved.setItem(41,custom.copy());
+		ref.data().chest=Optional.of(target.east()); // a legacy pointer may point at either real half
+		level.getBlockEntity(target).setAttached(VillagerPlus.OWNER,privateOwner);
+		check(!Plaza.moveStarterDepot(level,ref,source)&&level.getBlockState(source).isAir()
+			&& level.getBlockState(target.east()).is(Blocks.CHEST)&&privateOwner.equals(Ownership.ownerAt(level,target)),
+			"either privately owned half makes the public move fail closed");
+		level.getBlockEntity(target).removeAttached(VillagerPlus.OWNER);
+		var distinct=at.offset(11,0,9);
+		captureAndClear(level,before,distinct); captureAndClear(level,before,distinct.east());
+		check(Plaza.moveStarterDepot(level,ref,distinct)&&ref.data().chest.orElseThrow().equals(distinct)
+			&& level.getBlockState(target).isAir()&&level.getBlockState(target.east()).isAir()
+			&& ref.chest(level).getItem(3).getCount()==7 && ref.chest(level).getItem(41).getCount()==8
+			&& ItemStack.isSameItemSameComponents(custom,ref.chest(level).getItem(41)),
+			"reverse-anchored genuine pair conserves both halves including exact components and upper slots");
+		return 5;
 	}
 
 	private static int checkCivicComposition() {

@@ -24,6 +24,8 @@ import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.entity.npc.villager.VillagerProfession;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LecternBlock;
@@ -66,6 +68,7 @@ public final class SchoolChecks {
 		int checks = 0;
 		try {
 			checks += schoolBlueprintChecks();
+			checks += de.villagerplus.build.SchoolEntranceAdmissionChecks.run(level, ref);
 			level.setBlock(fixtureBell.below(), Blocks.STONE.defaultBlockState(), 3);
 			level.setBlock(fixtureBell, Blocks.BELL.defaultBlockState(), 3);
 			level.setBlock(fixtureChest, Blocks.CHEST.defaultBlockState(), 3);
@@ -159,9 +162,19 @@ public final class SchoolChecks {
 			teacher.getBrain().setMemory(MemoryModuleType.MEETING_POINT, GlobalPos.of(level.dimension(), fixtureBell));
 			School.clearTransientStateForChecks(level, fixture, school);
 			childCtx = context(level, child, fixture, level.getGameTime());
-			check(School.attend(childCtx, Phase.WORK_A) && Apprentices.get(child).lessonXp() == 0,
-				"a teacher at the lectern grants no XP before starting a lesson");
-			checks++;
+			int shelfSlot = schoolStock.getContainerSize()-1;
+			ItemStack savedOptional = schoolStock.getItem(shelfSlot).copy();
+			schoolStock.setItem(shelfSlot, new ItemStack(Items.BOOKSHELF));
+			try {
+				check(School.attend(childCtx, Phase.WORK_A) && Apprentices.get(child).lessonXp() == 0
+					&& schoolStock.getItem(shelfSlot).is(Items.BOOKSHELF)
+					&& schoolStock.getItem(shelfSlot).getCount() == 1 && !BuildHaul.carrying(child)
+					&& !childCtx.st().activity.contains("Schulmaterial"),
+					"assigned seated pupil waits for its real teacher, not a fresh paid shelf request or unearned XP");
+				checks++;
+			} finally {
+				schoolStock.setItem(shelfSlot, savedOptional);
+			}
 
 			Ctx teacherCtx = context(level, teacher, fixture, level.getGameTime());
 			foreignChild = EntityTypes.VILLAGER.spawn(level, studentStand, EntitySpawnReason.COMMAND);
@@ -181,18 +194,104 @@ public final class SchoolChecks {
 				"a nearby neighboring child cannot start a lesson for this village");
 			checks++;
 			place(child, studentStand);
-			check(School.teach(teacherCtx, Phase.WORK_A) && School.taught(level, fixture),
-				"the assigned teacher starts a lesson only with an eligible pupil on a real bench");
-			checks++;
+			// The generated native school has an eight-block rise directly over its lectern.
+			// Only this roof column varies; the enclosing walls, real door, bench and pupil remain unchanged.
+			var roofColumn = new LinkedHashMap<BlockPos, Cell>();
+			for (int dy = 3; dy <= 14; dy++) save(level, roofColumn, lectern.above(dy));
+			try {
+				for (BlockPos roof : roofColumn.keySet()) level.setBlock(roof, Blocks.AIR.defaultBlockState(), 3);
+				BlockPos highRoof = lectern.above(8);
+				level.setBlock(highRoof, Blocks.SPRUCE_PLANKS.defaultBlockState(), 3);
+				check(teacher.getInventory().getItem(0).isEmpty(), "fixture teacher has a free reserved cargo slot");
+				ItemStack lessonFreight = BuildHaul.markForCheck(new ItemStack(Items.SPRUCE_LOG, 3), teacherCtx,
+					school.west(16), fixtureChest);
+				teacher.getInventory().setItem(0, lessonFreight);
+				try {
+					check(School.teach(teacherCtx, Phase.WORK_A) && School.taught(level, fixture)
+						&& ItemStack.matches(lessonFreight, teacher.getInventory().getItem(0))
+						&& teacher.getInventory().getItem(0).getCount() == 3 && BuildHaul.carrying(teacher),
+						"a real seated lesson beneath the native eight-block roof still runs with unrelated reserved build cargo");
+					checks++;
+				} finally {
+					teacher.getInventory().setItem(0, ItemStack.EMPTY);
+				}
+				var originalReceipt = fixture.bellEntity().getAttached(VillagerPlus.LAST_SCHOOL_LESSON);
+				level.setBlock(highRoof, Blocks.AIR.defaultBlockState(), 3);
+				check(School.lectern(level, school) == null && !School.taught(level, fixture)
+					&& originalReceipt.equals(fixture.bellEntity().getAttached(VillagerPlus.LAST_SCHOOL_LESSON)),
+					"opening the high roof invalidates a cached lectern and its active lesson without rewriting the receipt");
+				checks++;
+				level.setBlock(highRoof, Blocks.SPRUCE_PLANKS.defaultBlockState(), 3);
+				check(lectern.equals(School.lectern(level, school)) && School.taught(level, fixture),
+					"restoring the ceiling revalidates the original physical lectern and live lesson");
+				checks++;
+				BlockState lecternState = level.getBlockState(lectern);
+				try {
+					level.setBlock(lectern, Blocks.BOOKSHELF.defaultBlockState(), 3);
+					check(School.lectern(level, school) == null && !School.taught(level, fixture)
+						&& originalReceipt.equals(fixture.bellEntity().getAttached(VillagerPlus.LAST_SCHOOL_LESSON)),
+						"a solid replacement under the intact high roof is not a lectern and cannot continue a lesson");
+					checks++;
+				} finally {
+					level.setBlock(lectern, lecternState, 3);
+				}
+			} finally {
+				restore(level, roofColumn);
+			}
 			long lessonAt = level.getGameTime();
+			var lastLecture = fixture.bellEntity().getAttached(VillagerPlus.LAST_SCHOOL_LESSON);
+			var fromDisk = School.LessonClock.CODEC.parse(JsonOps.INSTANCE, School.LessonClock.CODEC
+				.encodeStart(JsonOps.INSTANCE, lastLecture).getOrThrow()).getOrThrow();
+			fixture.bellEntity().setAttached(VillagerPlus.LAST_SCHOOL_LESSON, fromDisk);
+			check(lastLecture.equals(fromDisk) && fromDisk.blocks(lectern.asLong(), lessonAt+199)
+				&& !fromDisk.blocks(lectern.asLong(), lessonAt+200) && !fromDisk.blocks(lectern.east().asLong(), lessonAt+1),
+				"the saved lecture cadence applies only to its real lectern, ending at tick 200"); checks++;
+			var resumedTeacher = new Ctx(level, teacher, new JobState(), teacherCtx.mem(), fixture, lessonAt+199);
+			int workBeforeResume = teacherCtx.mem().jobsDone;
+			check(School.teach(resumedTeacher, Phase.WORK_A) && teacherCtx.mem().jobsDone == workBeforeResume
+				&& fixture.bellEntity().getAttached(VillagerPlus.LAST_SCHOOL_LESSON).equals(fromDisk),
+				"new teacher runtime state does not emit a second lecture before the persisted due tick"); checks++;
+			var walkMemory = net.minecraft.world.entity.ai.memory.MemoryModuleType.WALK_TARGET;
+			teacher.getBrain().setMemory(walkMemory,
+				new net.minecraft.world.entity.ai.memory.WalkTarget(studentStand,.45f,1));
+			long teacherWork = teacherCtx.mem().jobsDone;
+			check(School.holdTeaching(teacherCtx, Phase.WORK_A) && teacher.getBrain().getMemory(walkMemory).isEmpty()
+					&& teacherCtx.mem().jobsDone == teacherWork && School.taught(level, fixture),
+				"a real current lecture interrupts vanilla wandering without starting another lecture on cooldown"); checks++;
+			check(!School.holdTeaching(teacherCtx, Phase.LUNCH),
+				"lunch is not overridden by a classroom hold"); checks++;
+			child.getBrain().setMemory(walkMemory,
+				new net.minecraft.world.entity.ai.memory.WalkTarget(school.south(4),.45f,1));
 			childCtx = context(level, child, fixture, lessonAt);
 			check(School.attend(childCtx, Phase.WORK_A) && Apprentices.get(child).lessonXp() == 3 && child.getVillagerXp() == 3,
 				"one active classroom lesson awards three persistent and real villager XP");
 			checks++;
+			check(child.getBrain().getMemory(walkMemory).isEmpty(),
+				"a real seated pupil stays where the valid lecture can reach them"); checks++;
 			childCtx = context(level, child, fixture, lessonAt + 200);
 			check(School.attend(childCtx, Phase.WORK_A) && Apprentices.get(child).lessonXp() == 3 && child.getVillagerXp() == 3,
 				"the same lesson cannot award XP twice, even after the student cooldown");
 			checks++;
+
+			var previousPlan = Apprentices.get(child);
+			int previousVanillaXp = child.getVillagerXp();
+			var unchangedJobs = childCtx.mem().jobsDone;
+			Apprentices.plan(child, "minecraft:none");
+			var optedOut = Apprentices.Progress.CODEC.parse(JsonOps.INSTANCE, Apprentices.Progress.CODEC
+				.encodeStart(JsonOps.INSTANCE, Apprentices.get(child)).getOrThrow()).getOrThrow();
+			child.setAttached(VillagerPlus.APPRENTICE,optedOut);
+			check(optedOut.target().isEmpty() && optedOut.lessonXp() == 0 && optedOut.quotaOptOut()
+					&& optedOut.lastLessonAt() == lessonAt,
+				"opting out resets qualification and assignment but preserves the current lesson across serialization"); checks++;
+			childCtx = context(level, child, fixture, lessonAt + 400);
+			check(School.attend(childCtx, Phase.WORK_A) && Apprentices.get(child).lessonXp() == 0
+					&& child.getVillagerXp() == previousVanillaXp && childCtx.mem().jobsDone == unchangedJobs,
+				"returning to the same active lecture after opting out cannot pay real XP or work credit again"); checks++;
+			check(Apprentices.awardLesson(child,3,lessonAt+1) == 3 && child.getVillagerXp() == previousVanillaXp + 3
+					&& Apprentices.quotaOptOut(child),
+				"an opt-out child can still earn credit for a genuinely different lesson stamp"); checks++;
+			child.setAttached(VillagerPlus.APPRENTICE,previousPlan);
+			child.setVillagerXp(previousVanillaXp);
 
 			School.slowGrowth(child);
 			check(child.isBaby(), "school attendance leaves a child in the child age range");
@@ -268,6 +367,39 @@ public final class SchoolChecks {
 			schoolStock.setChanged();
 			int remotePlanks = JobUtil.count(schoolStock, stack -> stack.is(net.minecraft.world.item.Items.OAK_PLANKS));
 			int remoteBooks = JobUtil.count(schoolStock, stack -> stack.is(net.minecraft.world.item.Items.BOOK));
+			// Pair the ordinary registered-school dispatch at the same tick and actor location: only
+			// the physical marked construction load changes. Add one ready public shelf to isolate
+			// reach/path selection from crafting recipe setup; remove it before the existing recipe run.
+			check(teacher.getInventory().getItem(0).isEmpty() && schoolStock.getItem(4).isEmpty(),
+				"isolated inventory slots for the marked-freight fixture");
+			schoolStock.setItem(4, new ItemStack(Items.BOOKSHELF));
+			School.clearTransientStateForChecks(level, fixture, school);
+			var freightContext = context(level, teacher, fixture, level.getGameTime());
+			ItemStack constructionFreight = BuildHaul.markForCheck(new ItemStack(Items.SPRUCE_LOG, 3),
+				freightContext, school.west(16), fixtureChest);
+			teacher.getInventory().setItem(0, constructionFreight);
+			try {
+				var previousWalk = teacher.getBrain().getMemory(MemoryModuleType.WALK_TARGET);
+				check(BuildHaul.carrying(teacher) && !School.teach(freightContext, Phase.WORK_A)
+					&& freightContext.st().target == null && teacher.getBrain().getMemory(MemoryModuleType.WALK_TARGET).equals(previousWalk)
+					&& ItemStack.matches(constructionFreight, teacher.getInventory().getItem(0))
+					&& teacher.getInventory().getItem(0).getCount() == 3 && schoolStock.getItem(4).is(Items.BOOKSHELF),
+					"established build freight is untouched and missing school furniture cannot redirect its worker");
+				checks++;
+
+				teacher.getInventory().setItem(0, ItemStack.EMPTY);
+				var unladen = context(level, teacher, fixture, freightContext.now());
+				check(School.teach(unladen, Phase.WORK_A) && unladen.st().target != null
+					&& unladen.st().target.distSqr(fixtureChest) <= 9 && safeStand(level, unladen.st().target)
+					&& schoolStock.getItem(4).is(Items.BOOKSHELF),
+					"without marked freight, the same unfurnished school immediately requests its legal public supply walk");
+				checks++;
+			} finally {
+				teacher.getInventory().setItem(0, ItemStack.EMPTY);
+				schoolStock.setItem(4, ItemStack.EMPTY);
+				teacher.getBrain().eraseMemory(MemoryModuleType.WALK_TARGET);
+				School.clearTransientStateForChecks(level, fixture, school);
+			}
 			boolean remoteRequested = de.villagerplus.build.Furnisher.furnishSchool(furnishing, fixture, bounds, Blocks.OAK_STAIRS);
 			BlockPos remoteTarget = furnishing.st().target;
 			check(remoteRequested

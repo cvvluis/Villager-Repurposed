@@ -2,15 +2,59 @@
 
 Versions below target Fabric, Minecraft 26.2 and Java 25. The artifact is named `villagers-repurposed-<version>.jar`.
 
-## 0.11.6 (playtest)
+## Unreleased
 
-- Increase successful villager resource yields to a configurable 150% default; include bounded output checks for mining, farming, forestry, stone, gravel and fishing.
-- Recognize conventional ore-tag blocks, including Ancient Debris, in mine planning and extraction.
-- Give residents a 27-slot saved inventory and let players hand over accepted items.
-- Allow manual supply of registered public warehouse containers while preserving private chest protections.
-- Use versioned warehouse NBTs for new plans, register paid barrels as public stock, and prevent free container duplication at completion.
-- Keep a started farmer food-delivery route active through its other work phase.
-- Prevent residents from collecting the bound portable village-board item during player relocation.
+- Add a dedicated paid lookout blueprint for a loaded flat site. The builder checks reservations and pays all 31 real blocks. A complete deck is saved as a village watch post; it is not automatically started or staffed in this change.
+
+- A real raid interrupts an active tower watch during the guard's normal work time, but does not cancel other cooldowns. Experience does not shorten a tower watch.
+- Explicit patterned-banner recipes preserve the original and pay one blank of the same color at a reachable crafting table. Generic recipe work never scans stock for patterned copies.
+
+- After the movement watchdog gives up on a blocked watchtower, guards continue patrol instead of retrying the same post immediately. They can retry after the next patrol refresh.
+
+- Explicit component-aware firework recipe requests can use the loaded rocket recipe with the requested flight duration and, if required, one matching explosion effect. Ordinary rocket requests still use the plain recipe.
+
+- Guards stop pursuing monsters hidden by walls and require clear sight for a melee hit. A nearer hidden target does not prevent a visible target from being selected, and raid alarms are unchanged.
+- The villager Talk panel counts its requested public building materials in one inventory pass without changing the displayed totals.
+
+- Sneak-right-click to hand accepted items to a villager. Villagers use 27 saved inventory slots; a partial handoff preserves the item components and leaves unaccepted items in the player's hand.
+- Build new biome-specific warehouses with a compact stepped gable, covered loading bay, and eight paid, floor-level barrels. Keep the aisle clear and preserve existing warehouse layouts, active plans and repair footprints.
+- Pick up player-thrown items without leaving a stale vanilla owner restriction behind. Bound village-board items remain reserved for the player.
+- Keep a started deficit food delivery on course even if more crops ripen or the server restarts. A failed or full depot does not consume undelivered items.
+- Let an intact granary receive food and an intact toolshed receive tools even when the central chest is unavailable.
+- Find milestone storage from the loaded block entities in its area rather than scanning every block. Keep stock limits, ownership and double-chest handling unchanged.
+- Limit how long a small harvest waits for more ripe crops during a food shortage. After 600 ticks the farmer can attempt delivery even with fewer than six units.
+- Make resource yields configurable with `villagerplus.resourceYieldPercent` (default 150). Never amplify quarry gravel or unchanged mineable blocks returned by Silk Touch. Cargo, recipes and storage transfers are unchanged by this setting.
+- Stop renewing the mod's own temporary tickets when a village leaves the load budget. Leave administrator and other vanilla force-load entries intact, including old entries whose ownership cannot be inferred.
+
+- Offer a compact granary layout on steep terrain without changing saved plans or bypassing the vegetation checks.
+- Let a construction helper craft a missing shovel from an unreserved personal log via loaded recipes. Marked freight is not consumed.
+
+- Use a two-minute default contingency for confirmed shortages at safe building steps and established fields (2,400 ticks at 20 TPS). Consecutive required work on the same missing block no longer restarts the timer. Existing materials are consumed first; the contingency does not add stock or freight.
+- Reduce terrain-scan work by reusing measured heights, avoiding a redundant sort, and checking each already-loaded chunk once for a canopy box.
+- Keep granary dimensions independent of material substitutions. Resume identifiable draft plans using their original footprint and never mark an invalid cursor as complete.
+- Measure a terraced plot's elevation at the ground rather than at its central tree's top. Keep the final elevation and safe-clearing rules.
+- Route recipe work to reachable storage-side stands at the right height. Yield to other jobs when no stand is reachable instead of consuming ingredients or keeping the worker busy.
+- Use the bounded interior of a verified village structure piece when an enclosed same-floor room reaches beyond the old bed-centered limit. Keep loaded-chunk, door, wall and opening checks; never place a private chest in the shell or by a walkable exterior opening.
+- Resume saved building repairs from the remaining real damage instead of replaying the complete blueprint. Defer unloaded footprints, keep protected blocks, and do not request new foundation materials during a repair.
+- Keep existing bed-to-stair paths open when choosing a new private chest spot in a shared upper room. Already placed chests are not moved.
+- Name verified private home chests after their residents without replacing existing names. Residents only take meals from their own nearby home storage or another explicitly granted chest.
+- Use an existing paid village furnace for an active building plan's anvil iron before the kitchen is built. Consume real ore and fuel and preserve the original furnace claim until its output is stored.
+- Send miners back through the established exit with a small useful iron load during a paid anvil shortage. The load remains with the miner until they reach a public delivery stand, subject to the existing stock limits.
+
+- Pay for up to four construction stones per village furnace load. Preserve the remaining claim when only part of the output fits in public storage.
+- Let a linked road caravan keep its pack animals moving without vanilla's close-range follow interrupting the route. Trade at the safe depot stand, then leave the road to walk back to the original camp, including after a server restart.
+
+- Let rail passengers walk to an open stall near the destination platform, spend only the emeralds they carry, and reboard the same cart to go home.
+
+- Count available and occupied beds in one local search instead of two. Keep cached bed counts separate across dimensions.
+
+- Keep empty buckets, bowls and glass bottles from recipes in public materials stock, subject to the village's item limits.
+
+- Plan roads from the supports below raised village bells, not the height of the bells themselves. Reuse repeated terrain checks and abandon detours that cannot fit the existing route limit. Road workers can clear a snow-covered approach from a neighboring collision-free single layer of snow without weakening protections for structures.
+
+- Require an iron-capable pickaxe for metal work. Workers can pay for a stone pickaxe without losing their wooden pickaxe, and unsuitable tools leave iron and the saved mine section untouched. Deep mine workers enter through the checked center portal before taking their assigned lane.
+
+- When a rooftop bell blocks a new route, try the exposed ground reachable from an existing village street. Require a clear, loaded local walk and a full three-lane first step. Do not shift old roads or widen caravan access.
 
 ## 0.11.5 (playtest)
 

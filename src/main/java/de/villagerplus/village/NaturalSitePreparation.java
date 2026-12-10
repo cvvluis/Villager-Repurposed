@@ -290,8 +290,21 @@ public final class NaturalSitePreparation {
 		List<Candidate> candidates = new ArrayList<>();
 		List<TreeSpan> trees = new ArrayList<>();
 		Set<Long> extendedTrees = new HashSet<>();
+		// Memoize positive readiness only within this read-only server-thread scan. Keep the original
+		// traversal, so a blocked cell or the first missing chunk has the same priority and count.
+		int minChunkX = min.getX() >> 4, minChunkZ = min.getZ() >> 4;
+		int chunksX = (max.getX() >> 4) - minChunkX + 1;
+		int chunksZ = (max.getZ() >> 4) - minChunkZ + 1;
+		boolean[] readyChunks = new boolean[chunksX * chunksZ];
 		for (BlockPos pos : BlockPos.betweenClosed(min, max)) {
-			if (!de.villagerplus.world.LoadedColumns.ready(level, pos)) return new Scan(Status.WAITING_FOR_CHUNK, null, candidates.size());
+			int chunkX = pos.getX() >> 4, chunkZ = pos.getZ() >> 4;
+			int chunk = (chunkZ - minChunkZ) * chunksX + chunkX - minChunkX;
+			if (!readyChunks[chunk]) {
+				if (!de.villagerplus.world.LoadedColumns.readyChunk(level, chunkX, chunkZ)) {
+					return new Scan(Status.WAITING_FOR_CHUNK, null, candidates.size());
+				}
+				readyChunks[chunk] = true;
+			}
 			BlockState state = level.getBlockState(pos);
 			if (state.hasBlockEntity() || level.getBlockEntity(pos) != null || !state.getFluidState().isEmpty()
 				|| hasPoiAt(level, pos)) {
@@ -637,8 +650,7 @@ public final class NaturalSitePreparation {
 	}
 
 	private static boolean loadedBox(ServerLevel level, BlockPos min, BlockPos max) {
-		for (BlockPos pos : BlockPos.betweenClosed(min, max)) if (!de.villagerplus.world.LoadedColumns.ready(level, pos)) return false;
-		return true;
+		return de.villagerplus.world.LoadedColumns.readyRectangle(level, min.getX(), min.getZ(), max.getX(), max.getZ());
 	}
 
 	/** Only common replaceable ground cover is eligible. Logs, leaves, flowers, crops, fluids and built blocks stay. */

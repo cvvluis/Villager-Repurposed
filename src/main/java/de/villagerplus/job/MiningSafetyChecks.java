@@ -17,11 +17,18 @@ import java.util.UUID;
 import java.util.WeakHashMap;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.GlobalPos;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.server.level.FullChunkStatus;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.clock.ServerClockManager;
+import net.minecraft.world.clock.WorldClocks;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.MoverType;
+import net.minecraft.world.entity.ai.behavior.SetWalkTargetFromBlockMemory;
+import net.minecraft.world.entity.ai.memory.MemoryModuleType;
+import net.minecraft.world.entity.ai.memory.WalkTarget;
 import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -214,6 +221,17 @@ public final class MiningSafetyChecks {
             int totalEntranceItems=entranceCost.values().stream().mapToInt(Integer::intValue).sum();
             int costSlot=0;
             for(var cost:entranceCost.entrySet()) stock.setItem(costSlot++,new ItemStack(cost.getKey(),cost.getValue()));
+            BlockPos protectedPortal=entrancePlan.getFirst().pos();
+            Map<BlockPos,BlockState> plannedBefore=new HashMap<>();
+            for(var block:entrancePlan) plannedBefore.put(block.pos(),level.getBlockState(block.pos()));
+            bell.setAttached(VillagerPlus.ZONES,List.of(new de.villagerplus.village.ZonePolicy.Zone("portal","protected",
+                protectedPortal.getX(),protectedPortal.getZ(),protectedPortal.getX(),protectedPortal.getZ())));
+            try {
+                check(!Mining.buildMineEntrance(level,ref,profileMine,entrancePalette)
+                        &&Mining.lastEntranceRejection.equals("protected")&&containerCount(stock)==totalEntranceItems
+                        &&plannedBefore.entrySet().stream().allMatch(entry->level.getBlockState(entry.getKey()).equals(entry.getValue())),
+                    "a protected portal cell prevents every placement and all public stock charges");checks++;
+            } finally {bell.removeAttached(VillagerPlus.ZONES);}
             BlockPos porch=e.relative(Direction.WEST);
             BlockPos blockedObstacle=porch.relative(mineSide,2).above(4);
             BlockPos roofObstacle=porch.above(4);
@@ -327,6 +345,7 @@ public final class MiningSafetyChecks {
                 Mining.MineRoute.CODEC.encodeStart(JsonOps.INSTANCE,workLease).getOrThrow()).getOrThrow();
             check(reloadedWorkLease.equals(workLease)&&reloadedWorkLease.workSlot()==2,
                 "assigned work lane survives the persisted route codec");checks++;
+            checks+=checkNativeJobSiteWalk(level,v,bellPos,data,profileMine,workLease);
             check(Mining.mineOutputForKitRoom(new ItemStack(Items.DIAMOND))
                     &&!Mining.mineOutputForKitRoom(new ItemStack(Items.COBBLESTONE))
                     &&!Mining.mineOutputForKitRoom(new ItemStack(Items.OAK_FENCE))
@@ -477,6 +496,58 @@ public final class MiningSafetyChecks {
             check(v.position().distanceToSqr(beforeRejectedMove)<1.0E-12
                     &&v.getDeltaMovement().lengthSqr()<1.0E-12,
                 "actual server Entity.move rejects a lateral shove and clears its movement impulse");checks++;
+            // The player protected a previously mined exit on the same saved route.
+            BlockPos returnFloor=returnStep.below();
+            BlockState originalReturnFloor=level.getBlockState(returnFloor);
+            BlockState originalSupport=level.getBlockState(returnFloor.below());
+            var returnHeadroom=java.util.stream.IntStream.range(0,3).mapToObj(dy->level.getBlockState(returnStep.above(dy))).toList();
+            var oldMine=data.mine;
+            var oldZoneList=bell.getAttachedOrElse(VillagerPlus.ZONES,List.of());
+            try {
+                v.setPos(flatRoute.x,flatRoute.y,flatRoute.z);
+                v.setOnGround(true);
+                for(int dy=0;dy<3;dy++) level.setBlock(returnStep.above(dy),Blocks.AIR.defaultBlockState(),2);
+                level.setBlock(returnFloor.below(),Blocks.STONE.defaultBlockState(),2);
+                level.setBlock(returnFloor,Blocks.AIR.defaultBlockState(),2);
+                v.getInventory().clearContent();
+                v.getInventory().setItem(0,new ItemStack(Items.COBBLESTONE));
+                data.mine=Optional.of(routeMine);
+                Mining.rememberMineRoute(v,level,routeMine);
+                var protectedCtx=new Ctx(level,v,new JobState(),c.mem(),ref,c.now());
+                var walkMemory=net.minecraft.world.entity.ai.memory.MemoryModuleType.WALK_TARGET;
+                v.getBrain().setMemory(walkMemory,new net.minecraft.world.entity.ai.memory.WalkTarget(returnStep,.4f,0));
+                var zone=new de.villagerplus.village.ZonePolicy.Zone("mine-return", "protected",
+                    returnFloor.getX(),returnFloor.getZ(),returnFloor.getX(),returnFloor.getZ());
+                bell.setAttached(VillagerPlus.ZONES,List.of(zone));
+                Mining.exitStep(protectedCtx);
+                Mining.MineRoute heldRoute=v.getAttached(VillagerPlus.MINING_ROUTE);
+                check(level.getBlockState(returnFloor).isAir()&&v.getInventory().getItem(0).getCount()==1
+                        &&v.position().equals(flatRoute)&&v.getBrain().getMemory(walkMemory).isEmpty()
+                        &&heldRoute!=null&&heldRoute.entrance().equals(e)&&heldRoute.index()==routeMine.index
+                        &&protectedCtx.st().activity.contains("Sperrzone"),
+                    "protected dry exit gap pauses the saved route, clears stale walk and does not spend cobble");checks++;
+                bell.setAttached(VillagerPlus.ZONES,oldZoneList);
+                Mining.exitStep(new Ctx(level,v,protectedCtx.st(),c.mem(),ref,c.now()+40));
+                Mining.MineRoute resumedRoute=v.getAttached(VillagerPlus.MINING_ROUTE);
+                check(level.getBlockState(returnFloor).is(Blocks.COBBLESTONE)&&v.getInventory().getItem(0).isEmpty()
+                        &&resumedRoute!=null&&resumedRoute.entrance().equals(heldRoute.entrance())
+                        &&resumedRoute.index()==heldRoute.index()&&Mining.safeCell(protectedCtx,returnStep),
+                    "removing protection pays one cobblestone and restores a safe landing on the same saved route"
+                    +" [floor="+level.getBlockState(returnFloor)+", pocket="+v.getInventory().getItem(0)
+                    +", route="+resumedRoute+", walk="+v.getBrain().getMemory(walkMemory)
+                    +", act="+protectedCtx.st().activity+", pos="+v.position()+", expected="+returnStep+"]");checks++;
+                bell.setAttached(VillagerPlus.ZONES,List.of(zone));
+                check(Mining.patchFloor(protectedCtx,returnFloor),
+                    "a protected but solid undamaged floor remains available for travel without a write");checks++;
+            } finally {
+                data.mine=oldMine;
+                bell.setAttached(VillagerPlus.ZONES,oldZoneList);
+                level.setBlock(returnFloor,originalReturnFloor,2);
+                level.setBlock(returnFloor.below(),originalSupport,2);
+                for(int dy=0;dy<3;dy++) level.setBlock(returnStep.above(dy),returnHeadroom.get(dy),2);
+                v.getNavigation().stop();
+                v.getBrain().eraseMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.WALK_TARGET);
+            }
             VillageData.Mine waitingMine=new VillageData.Mine(e,Direction.EAST.get2DDataValue(),0,e.getY()-5,false);
             BlockPos waitingFloor=e.below();
             level.setBlock(waitingFloor,Blocks.AIR.defaultBlockState(),2);
@@ -659,6 +730,17 @@ public final class MiningSafetyChecks {
                     &&expectedSealCost.existingFullTargets().containsAll(reusedApproachCap),
                 "seal plan reuses the three full approach-floor blocks under section one instead of charging for them"
                     + " [paid="+expectedSealCost.paidTargets()+", reused="+expectedSealCost.existingFullTargets()+"]");checks++;
+            BlockPos protectedClosure=expectedSealCost.paidTargets().stream().filter(p->p.getX()>e.getX()).findFirst().orElseThrow();
+            Map<BlockPos,BlockState> sealBefore=new HashMap<>();
+            for(BlockPos target:expectedSealCost.paidTargets()) sealBefore.put(target,level.getBlockState(target));
+            bell.setAttached(VillagerPlus.ZONES,List.of(new de.villagerplus.village.ZonePolicy.Zone("mine-cover","protected",
+                protectedClosure.getX(),protectedClosure.getZ(),protectedClosure.getX(),protectedClosure.getZ())));
+            try {
+                Mining.tidyOldMines(level,ref);
+                check(stock.getItem(0).getCount()==64&&stock.getItem(1).getCount()==1
+                        &&sealBefore.entrySet().stream().allMatch(entry->level.getBlockState(entry.getKey()).equals(entry.getValue())),
+                    "a new zone above one paid mine opening defers the whole seal without writing or charging planks or sign");checks++;
+            } finally {bell.removeAttached(VillagerPlus.ZONES);}
             Mining.tidyOldMines(level,ref);
 			boolean undergroundRoofSealed=true, aboveSurfaceRoofClear=true;
 			for(int section=0;section<m.index;section++) for(int lane=-1;lane<=1;lane++) {
@@ -730,6 +812,156 @@ public final class MiningSafetyChecks {
                 }
             }
         }
+    }
+
+
+    private static int checkNativeJobSiteWalk(ServerLevel level, Villager villager, BlockPos bell, VillageData data,
+            VillageData.Mine mine, Mining.MineRoute route) {
+        var brain=villager.getBrain();
+        var state=JobManager.state(villager);
+        var oldWork=brain.getMemory(MemoryModuleType.JOB_SITE);
+        var oldMeeting=brain.getMemory(MemoryModuleType.MEETING_POINT);
+        var oldWalk=brain.getMemory(MemoryModuleType.WALK_TARGET);
+        var oldUnreachable=brain.getMemory(MemoryModuleType.CANT_REACH_WALK_TARGET_SINCE);
+        var oldRoute=villager.getAttached(VillagerPlus.MINING_ROUTE);
+        var oldMine=data.mine;
+        var oldIngress=state.mineIngress;
+        long oldMiningUntil=state.miningUntil;
+        long oldClock=level.getOverworldClockTime();
+        float oldRain=level.getRainLevel(1.0F),oldThunder=level.getThunderLevel(1.0F);
+        var serverClock=(ServerClockManager)level.getServer().overworld().clockManager();
+        var clock=level.registryAccess().lookupOrThrow(Registries.WORLD_CLOCK).getOrThrow(WorldClocks.OVERWORLD);
+        long today=Math.floorDiv(oldClock,24000L)*24000L;
+        long now=level.getGameTime();
+        Vec3 oldPos=villager.position();
+        BlockPos workPos=mine.entrance.offset(-5,0,1);
+        BlockState oldWorkBlock=level.getBlockState(workPos);
+        GlobalPos work=GlobalPos.of(level.dimension(),workPos);
+        GlobalPos meeting=GlobalPos.of(level.dimension(),bell);
+        int checks=0;
+        try {
+            serverClock.setTotalTicks(clock,today+1200);
+            level.setRainLevel(0);
+            level.setThunderLevel(0);
+            level.setBlock(workPos,Blocks.COMPOSTER.defaultBlockState(),2);
+            villager.setPos(Vec3.atBottomCenterOf(mine.entrance.west(3)));
+            brain.setMemory(MemoryModuleType.JOB_SITE,work);
+            brain.setMemory(MemoryModuleType.MEETING_POINT,meeting);
+            brain.eraseMemory(MemoryModuleType.WALK_TARGET);
+            brain.eraseMemory(MemoryModuleType.CANT_REACH_WALK_TARGET_SINCE);
+            data.mine=Optional.of(mine);
+            villager.setAttached(VillagerPlus.MINING_ROUTE,route);
+            Mining.reserveMineAdmission(state,now);
+            var ingress=new Mining.MineIngress(bell,mine.entrance,now);
+            state.mineIngress=ingress;
+
+            check(Mining.holdsMineIngress(level,villager),"loaded active mine and fresh work give the near-portal actor a real ingress ticket");checks++;
+            check(SetWalkTargetFromBlockMemory.create(MemoryModuleType.JOB_SITE,0.4F,1,100,1200).tryStart(level,villager,now)
+                    &&brain.getMemory(MemoryModuleType.WALK_TARGET).isEmpty()
+                    &&brain.getMemory(MemoryModuleType.JOB_SITE).filter(work::equals).isPresent(),
+                "native JOB_SITE behavior yields its exact outward walk without forgetting the actual workstation");checks++;
+            check(SetWalkTargetFromBlockMemory.create(MemoryModuleType.MEETING_POINT,0.4F,1,100,1200).tryStart(level,villager,now)
+                    &&brain.getMemory(MemoryModuleType.WALK_TARGET).filter(walk->walk.getTarget().currentBlockPosition().equals(bell)).isPresent()
+                    &&brain.getMemory(MemoryModuleType.MEETING_POINT).filter(meeting::equals).isPresent(),
+                "native MEETING_POINT movement is not suppressed during the same mine ingress");checks++;
+            brain.eraseMemory(MemoryModuleType.WALK_TARGET);
+            state.mineIngress=new Mining.MineIngress(bell,mine.entrance,now-25);
+            check(nativeJobSiteWrites(level,villager,now,work),"an expired ingress ticket restores the normal native JOB_SITE walk");checks++;
+            state.mineIngress=ingress;
+            data.mine=Optional.empty();
+            check(nativeJobSiteWrites(level,villager,now,work),"a stale ticket cannot block normal JOB_SITE movement without live village mine authority");checks++;
+            data.mine=Optional.of(mine);
+            checks+=checkNativeShaftJobSite(level,villager,bell,data,mine,work,now);
+            state.mineIngress=ingress;
+            serverClock.setTotalTicks(clock,today+5200);
+            check(nativeJobSiteWrites(level,villager,now,work),"the same live route cannot block native JOB_SITE movement during the lunch phase");checks++;
+            return checks;
+        } finally {
+            serverClock.setTotalTicks(clock,oldClock);
+            level.setRainLevel(oldRain);
+            level.setThunderLevel(oldThunder);
+            level.setBlock(workPos,oldWorkBlock,2);
+            villager.setPos(oldPos);
+            brain.setMemory(MemoryModuleType.JOB_SITE,oldWork);
+            brain.setMemory(MemoryModuleType.MEETING_POINT,oldMeeting);
+            brain.setMemory(MemoryModuleType.WALK_TARGET,oldWalk);
+            brain.setMemory(MemoryModuleType.CANT_REACH_WALK_TARGET_SINCE,oldUnreachable);
+            if(oldRoute==null) villager.removeAttached(VillagerPlus.MINING_ROUTE);
+            else villager.setAttached(VillagerPlus.MINING_ROUTE,oldRoute);
+            data.mine=oldMine;
+            state.mineIngress=oldIngress;
+            state.miningUntil=oldMiningUntil;
+        }
+    }
+
+
+    private static int checkNativeShaftJobSite(ServerLevel level, Villager villager, BlockPos bell, VillageData data,
+            VillageData.Mine profile, GlobalPos work, long now) {
+        var state=JobManager.state(villager);
+        var brain=villager.getBrain();
+        var oldRoute=villager.getAttached(VillagerPlus.MINING_ROUTE);
+        var oldMine=data.mine;
+        var oldPos=villager.position();
+        var oldIngress=state.mineIngress;
+        var oldWalk=brain.getMemory(MemoryModuleType.WALK_TARGET);
+        var shaft=new VillageData.Mine(profile.entrance,profile.dir,10,profile.targetY,false);
+        var ref=new de.villagerplus.village.VillageRef(bell,data,level.getBlockEntity(bell));
+        var ctx=new Ctx(level,villager,state,villager.getAttachedOrCreate(VillagerPlus.MEMORY),ref,now);
+        BlockPos actor=shaft.entrance.offset(8,-2,1), goal=shaft.entrance.offset(9,-2,1);
+        Map<BlockPos,BlockState> saved=new HashMap<>();
+        int checks=0;
+        try {
+            for(int x=7;x<=9;x++) for(int y=-3;y<=0;y++) {
+                BlockPos laneCell=shaft.entrance.offset(x,y,1);
+                saved.put(laneCell,level.getBlockState(laneCell));
+                level.setBlock(laneCell,(y==-3?Blocks.STONE:Blocks.AIR).defaultBlockState(),2);
+            }
+            data.mine=Optional.of(shaft);
+            var route=new Mining.MineRoute(level.dimension().identifier().toString(),shaft.entrance,shaft.dir,shaft.index,shaft.targetY,now+80,2);
+            villager.setAttached(VillagerPlus.MINING_ROUTE,route);
+            villager.setPos(Vec3.atBottomCenterOf(actor));
+            state.mineIngress=null;
+            brain.setMemory(MemoryModuleType.WALK_TARGET,new WalkTarget(goal,.4F,0));
+            Mining.rememberMineIngress(ctx,ref,shaft,8,2,goal,Mining.MineWalk.MOVING);
+            var valid=state.mineIngress;
+            check(valid!=null && Mining.holdsMineIngress(level,villager),"a fresh forward work step in the same loaded lane stays authoritative beyond the surface radius");checks++;
+            brain.eraseMemory(MemoryModuleType.WALK_TARGET);
+            check(SetWalkTargetFromBlockMemory.create(MemoryModuleType.JOB_SITE,0.4F,1,100,1200).tryStart(level,villager,now)
+                    &&brain.getMemory(MemoryModuleType.WALK_TARGET).isEmpty()
+                    &&brain.getMemory(MemoryModuleType.JOB_SITE).filter(work::equals).isPresent(),
+                "at an exact deep work step native JOB_SITE yields without erasing the real workstation");checks++;
+            level.setBlock(goal,Blocks.STONE.defaultBlockState(),2);
+            check(nativeJobSiteWrites(level,villager,now,work),"an obstruction in the live intended lane revokes shaft authority without touching the workstation");checks++;
+            level.setBlock(goal,Blocks.AIR.defaultBlockState(),2);
+            villager.setPos(Vec3.atBottomCenterOf(actor.north()));
+            check(!Mining.holdsMineIngress(level,villager),"leaving the assigned lane revokes an otherwise fresh shaft ticket");checks++;
+            villager.setPos(Vec3.atBottomCenterOf(actor));
+            state.mineIngress=null;
+            BlockPos back=actor.west();
+            brain.setMemory(MemoryModuleType.WALK_TARGET,new WalkTarget(back,.4F,0));
+            Mining.rememberMineIngress(ctx,ref,shaft,8,2,back,Mining.MineWalk.MOVING);
+            check(state.mineIngress==null,"a backward shaft leg cannot acquire authority for normal work");checks++;
+            brain.setMemory(MemoryModuleType.WALK_TARGET,new WalkTarget(work.pos(),.4F,0));
+            Mining.rememberMineIngress(ctx,ref,shaft,8,2,goal,Mining.MineWalk.MOVING);
+            check(state.mineIngress==null,"a foreign Brain walk cannot borrow authority from a valid shaft destination");checks++;
+            return checks;
+        } finally {
+            for(var entry:saved.entrySet()) level.setBlock(entry.getKey(),entry.getValue(),2);
+            if(oldRoute==null) villager.removeAttached(VillagerPlus.MINING_ROUTE);
+            else villager.setAttached(VillagerPlus.MINING_ROUTE,oldRoute);
+            villager.setPos(oldPos);
+            brain.setMemory(MemoryModuleType.WALK_TARGET,oldWalk);
+            data.mine=oldMine;
+            state.mineIngress=oldIngress;
+        }
+    }
+
+    private static boolean nativeJobSiteWrites(ServerLevel level, Villager villager, long now, GlobalPos work) {
+        var brain=villager.getBrain();
+        brain.eraseMemory(MemoryModuleType.WALK_TARGET);
+        return SetWalkTargetFromBlockMemory.create(MemoryModuleType.JOB_SITE,0.4F,1,100,1200).tryStart(level,villager,now)
+            &&brain.getMemory(MemoryModuleType.WALK_TARGET).filter(walk->walk.getTarget().currentBlockPosition().equals(work.pos())).isPresent()
+            &&brain.getMemory(MemoryModuleType.JOB_SITE).filter(work::equals).isPresent();
     }
 
     /** Tickets the chunks that will hold synthetic miners, then lets the caller retry after promotion. */

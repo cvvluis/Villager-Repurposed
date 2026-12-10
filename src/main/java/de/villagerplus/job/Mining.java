@@ -81,6 +81,12 @@ public final class Mining {
 	/** Residents farther than this from the portal do not take part in its single-file admission yet. */
 	static final double ADMISSION_NEAR_BLOCKS = 20.0;
 	private static final int MINE_RESERVATION_TICKS = 80;
+	private static final double MINE_INGRESS_RADIUS_SQ = 8.0 * 8.0;
+	private static final long MINE_INGRESS_TICKS = 24L; // longest normal successful portal cooldown is 20 ticks
+	record MineIngress(BlockPos bell, BlockPos entrance, long startedAt, ShaftWork shaft) {
+		MineIngress(BlockPos bell, BlockPos entrance, long startedAt) { this(bell, entrance, startedAt, null); }
+	}
+	private record ShaftWork(int lane, int fromSection, int toSection) { }
 	private static final int OCCUPIED_SEAL_RETRY_TICKS = 200;
 	private static final int BLOCKED_SEAL_RETRY_TICKS = 1200;
 	private static final Palette MINE_ENTRANCE_SITE_PALETTE = new Palette(Blocks.SPRUCE_PLANKS, Blocks.SPRUCE_PLANKS,
@@ -165,6 +171,10 @@ public final class Mining {
 			return Workstation.anvilIronShortage(level, ref, d, box) > 0
 				|| de.villagerplus.village.Balance.wants(level, ref, de.villagerplus.village.Balance.Kind.METAL);
 		}
+		return needsPlanStone(level, d, box) || wallCobbleShortage(level, ref) > 0;
+	}
+
+	private static boolean needsPlanStone(ServerLevel level, VillageData d, Container box) {
 		if (PlanStoneSupply.needsCobble(level, d, box)) return true;
 		// Any active plan that waits on cobblestone counts, not only the one shown in the primary plan view.
 		if (PlanStoneSupply.villageCobbleShortage(d, box) > 0) return true;
@@ -176,6 +186,12 @@ public final class Mining {
 		int slabs = PlanStoneSupply.wanted(d, net.minecraft.world.item.Items.COBBLESTONE_SLAB);
 		int demand = PlanStoneSupply.wanted(d, net.minecraft.world.item.Items.COBBLESTONE) + (stairs * 3 + 1) / 2 + (slabs + 1) / 2;
 		return d.hasPlan() && demand > JobUtil.count(box, stack -> stack.is(net.minecraft.world.item.Items.COBBLESTONE));
+	}
+
+	/** Exact public cobblestone that the opt-in wall still lacks, either directly or through its paid stone chain. */
+	private static int wallCobbleShortage(ServerLevel level, VillageRef ref) {
+		if (level == null || ref == null || ref.data().hasPlan()) return 0;
+		return WallFunding.missingCobble(level, ref);
 	}
 
 	/** Path failures per mine entrance and worker (memory only, never saved). */
@@ -282,12 +298,25 @@ public final class Mining {
 			return false;
 		}
 		VillageData d = ref.data();
-		if (!needed(c.level(), ref, d, box, need)) {
+		if (need == Need.METAL && deliverPlanIron(c, ref, box)) return true;
+		boolean ordinaryNeed = need == Need.STONE ? needsPlanStone(c.level(), d, box) : needed(c.level(), ref, d, box, need);
+		int wallCobble = need == Need.STONE && !ordinaryNeed ? wallCobbleShortage(c.level(), ref) : 0;
+		if (!ordinaryNeed && wallCobble == 0) {
 			mineDiag(c, "Bedarf verneint (" + need + ")");
 			st.mineCheckAt = c.now() + 600;
 			return false;
 		}
-		ItemStack tool = pickaxe(c.v().getInventory());
+		if (wallCobble > 0 && JobUtil.count(c.v().getInventory(), stack -> stack.is(Items.COBBLESTONE))
+				>= Math.min(wallCobble, PlanStoneSupply.DELIVERY_LOAD)) {
+			VillageData.Mine current = d.mine.orElse(null);
+			if (current != null && c.v().getY() < current.entrance.getY() - 0.5 && nearest(current, c.v().position()) >= 1) {
+				requestCapacityReturn(c, current);
+				return true;
+			}
+			if (JobUtil.depositSurplus(c, stack -> stack.is(Items.COBBLESTONE), 1, 0)) return true;
+		}
+		ItemStack tool = need == Need.METAL ? PlanStoneSupply.metalMiningPickaxe(c.v().getInventory())
+			: pickaxe(c.v().getInventory());
 		boolean byHand = false;
 		if (tool.isEmpty() && need == Need.STONE) {
 			// Same rule as the surface quarry: when no pickaxe can be had (no wood for handles), stone is chipped out by hand.
@@ -295,15 +324,20 @@ public final class Mining {
 			tool = new ItemStack(net.minecraft.world.item.Items.WOODEN_PICKAXE);
 			byHand = true;
 		}
-		if (tool.isEmpty() && need == Need.METAL && PlanStoneSupply.supplyMiningPickaxe(c, box, true)) {
-			// Metal cannot be chipped out by hand: take a pickaxe from the village toolshed, or craft a plain one from public village stock,
-			// exactly as the plan stone chain does, instead of waiting for a tool that nobody hands out.
-			return true;
+		if (tool.isEmpty() && need == Need.METAL) {
+			// Fetch a usable tool from the public workshop; never work a metal shift with only wood or gold.
+			if (d.mine.filter(m -> inMineArea(m, c.v())).isPresent()) {
+				st.miningUntil = c.now();
+				exitStep(c);
+				c.setActivity("verlässt die Mine für eine eisenfähige Spitzhacke");
+				return true;
+			}
+			if (PlanStoneSupply.supplyMetalMiningPickaxe(c, box)) return true;
 		}
 		if (tool.isEmpty()) {
 			mineDiag(c, "keine Spitzhacke");
 			st.mineCheckAt = c.now() + 200;
-			c.setActivity("wartet auf eine Spitzhacke");
+			c.setActivity(need == Need.METAL ? "wartet auf eine eisenfähige Spitzhacke" : "wartet auf eine Spitzhacke");
 			return false;
 		}
 		// Migriere gespeicherte Abschlusszustaende aus aelteren Versionen ebenfalls sofort in
@@ -466,7 +500,7 @@ public final class Mining {
 				return true;
 			}
 			if (!patchFloor(c, approachFloor) && oneBlockTerraceGap(c.level(), approachFloor)) {
-				c.setActivity("wartet auf Bruchstein für eine sichere Minenterrasse");
+				waitForTerraceRepair(c, approachFloor);
 				return true;
 			}
 		}
@@ -482,6 +516,7 @@ public final class Mining {
 			BlockPos ahead = Math.abs(stand - here) > 1 ? lookAheadCell(c, m, here, stand, workSlot) : null;
 			if (ahead != null) next = ahead;
 			MineWalk result = walkMineStep(c, m, next);
+			rememberMineIngress(c, ref, m, here, workSlot, next, result);
 			mineDiagnose(c, "Lauf " + result + " pos=" + c.v().blockPosition().toShortString() + " Eingang=" + m.entrance.toShortString()
 				+ " Zelle=" + here + "/" + stand + " naechster=" + next.toShortString() + " Slot=" + workSlot);
 			if (result == MineWalk.STUCK) {
@@ -697,7 +732,7 @@ public final class Mining {
 				if (!previewOk(level, trial)) {
 					continue;
 				}
-				if (!mineEntranceSiteClear(level, trial)) {
+				if (protectedSection(ref, trial, trial.entrance) || !mineEntranceSiteClear(level, ref, trial)) {
 					siteBlocked = true;
 					continue;
 				}
@@ -910,12 +945,13 @@ public final class Mining {
 		return porch.relative(side, -2).relative(direction.getOpposite()).above(2);
 	}
 
-	private static boolean mineEntranceSiteClear(ServerLevel level, VillageData.Mine mine) {
+	private static boolean mineEntranceSiteClear(ServerLevel level, VillageRef ref, VillageData.Mine mine) {
 		Direction side = Direction.from2DDataValue(mine.dir).getClockWise();
 		List<MineEntranceBlock> plan = mineEntrancePlan(mine, MINE_ENTRANCE_SITE_PALETTE);
 		for (MineEntranceBlock target : plan) {
 			BlockPos pos = target.pos();
-			if (!de.villagerplus.world.LoadedColumns.ready(level, pos)) return false;
+			if (de.villagerplus.village.ZonePolicy.blocksWork(ref, pos)
+				|| !de.villagerplus.world.LoadedColumns.ready(level, pos)) return false;
 			BlockState state = level.getBlockState(pos);
 			if (!state.isAir() || state.hasBlockEntity() || !state.getFluidState().isEmpty()) return false;
 			if (mineEntranceFooting(mine, side, pos) && !mineEntranceFootingSupported(level, pos)) return false;
@@ -964,6 +1000,7 @@ public final class Mining {
 		List<MinePortalChange> changes = new ArrayList<>();
 		Map<Item, Integer> cost = new LinkedHashMap<>();
 		BlockPos signPos = mineEntranceSignPos(mine);
+		boolean signProtected = de.villagerplus.village.ZonePolicy.blocksWork(ref, signPos);
 		for (MineEntranceBlock target : mineEntrancePlan(mine, palette)) {
 			BlockPos pos = target.pos();
 			if (!de.villagerplus.world.LoadedColumns.ready(level, pos)) return rejectEntrance("r1");
@@ -975,6 +1012,7 @@ public final class Mining {
 				if (pos.equals(signPos) && !mineEntranceSignOwned(level, signPos)) return rejectEntrance("r3");
 				continue;
 			}
+			if (de.villagerplus.village.ZonePolicy.blocksWork(ref, pos)) return rejectEntrance("protected");
 			if (before.hasBlockEntity() || !before.getFluidState().isEmpty()
 				|| (!before.isAir() && (!replaceLegacyMarker || !legacyMineEntranceBlock(mine, side, pos, before)))) return rejectEntrance("r4");
 			Item item = target.state().getBlock().asItem();
@@ -992,11 +1030,12 @@ public final class Mining {
 				BlockState state = level.getBlockState(oldTorch);
 				if (state.getBlock() instanceof WallTorchBlock
 					&& state.getValue(WallTorchBlock.FACING) == direction.getOpposite()) {
+					if (de.villagerplus.village.ZonePolicy.blocksWork(ref, oldTorch)) return rejectEntrance("protected");
 					changes.add(new MinePortalChange(oldTorch, state, Blocks.AIR.defaultBlockState()));
 				}
 			}
 		}
-		if (changes.isEmpty()) return writeMineEntranceSign(level, signPos);
+		if (changes.isEmpty()) return signProtected ? mineEntranceSignOwned(level, signPos) : writeMineEntranceSign(level, signPos);
 		if (livingIntersectsMineEntrance(level, changes.stream().map(MinePortalChange::pos).toList())) return rejectEntrance("r7");
 		Map<PaidMineSlot, ItemStack> payment = takeMineMaterials(level, ref, cost);
 		if (payment == null) return rejectEntrance("r8");
@@ -1008,7 +1047,7 @@ public final class Mining {
 				return rejectEntrance("r9");
 			}
 		}
-		if (!writeMineEntranceSign(level, signPos)) {
+		if (!(signProtected ? mineEntranceSignOwned(level, signPos) : writeMineEntranceSign(level, signPos))) {
 			for (MinePortalChange rollback : changes) level.setBlock(rollback.pos(), rollback.before(), 3);
 			restoreMinePayment(payment);
 			return rejectEntrance("r10");
@@ -1154,6 +1193,7 @@ public final class Mining {
 				BlockState state = level.getBlockState(p);
 				if (mineSealTargetProtected(level, p, state)) return;
 				if (state.is(Blocks.SPRUCE_PLANKS) || state.isCollisionShapeFullBlock(level, p)) continue;
+				if (de.villagerplus.village.ZonePolicy.blocksWork(ref, p)) return;
 				boolean legacyFenceMarker = lane == 0 && y == 2 && state.is(Blocks.SPRUCE_FENCE);
 				boolean legacyGateOrDoor = state.getBlock() instanceof FenceGateBlock || state.getBlock() instanceof DoorBlock;
 				if (!state.isAir() && !legacyFenceMarker && !legacyGateOrDoor) return;
@@ -1174,6 +1214,7 @@ public final class Mining {
 			BlockState state = level.getBlockState(p);
 			if (mineSealTargetProtected(level, p, state)) return;
 			if (state.isCollisionShapeFullBlock(level, p)) continue;
+			if (de.villagerplus.village.ZonePolicy.blocksWork(ref, p)) return;
 			if (!state.isAir()) return;
 			planned.add(p.asLong());
 			if (!level.getEntitiesOfClass(LivingEntity.class, new AABB(p)).isEmpty()) return;
@@ -1185,6 +1226,7 @@ public final class Mining {
 			BlockState state = level.getBlockState(p);
 			if (mineSealTargetProtected(level, p, state)) return;
 			if (state.isCollisionShapeFullBlock(level, p)) continue;
+			if (de.villagerplus.village.ZonePolicy.blocksWork(ref, p)) return;
 			if (!state.isAir()) return;
 			if (!level.getEntitiesOfClass(LivingEntity.class, new AABB(p)).isEmpty()) return;
 			if (!planned.add(p.asLong())) continue;
@@ -1205,7 +1247,8 @@ public final class Mining {
 		}
 		Direction out = dir.getOpposite();
 		BlockPos signPos = e.above(1).relative(out);
-		if (!de.villagerplus.world.LoadedColumns.ready(level, signPos)) return;
+		if (de.villagerplus.village.ZonePolicy.blocksWork(ref, signPos)
+			|| !de.villagerplus.world.LoadedColumns.ready(level, signPos)) return;
 		BlockState existingSignState = level.getBlockState(signPos);
 		SignBlockEntity oldSign = level.getBlockEntity(signPos) instanceof SignBlockEntity sign ? sign : null;
 		boolean existingSign = oldSign != null;
@@ -1555,6 +1598,10 @@ public final class Mining {
 
 	// --- Abbauen --------------------------------------------------------------------------------
 
+	private static boolean ironOre(BlockState state) {
+		return state.is(Blocks.IRON_ORE) || state.is(Blocks.DEEPSLATE_IRON_ORE);
+	}
+
 	private static boolean isOre(BlockState state) {
 		// Keep the name fallback for ores from older or untagged mods.
 		return state.is(ConventionalBlockTags.ORES)
@@ -1676,9 +1723,28 @@ public final class Mining {
 		return new MineSectionPlan(true, true, List.copyOf(blocks));
 	}
 
+	/** The protection rule is horizontal; check only columns the next section would cut, pave or frame. */
+	private static boolean protectedSection(VillageRef ref, VillageData.Mine mine, BlockPos base) {
+		if (ref == null || ref.bellEntity().getAttachedOrElse(VillagerPlus.ZONES, List.of()).isEmpty()) return false;
+		Direction side = Direction.from2DDataValue(mine.dir).getClockWise();
+		int half = supportSection(mine.index) ? SUPPORT_RADIUS : TUNNEL_HALF_WIDTH;
+		for (int lane = -half; lane <= half; lane++) {
+			if (de.villagerplus.village.ZonePolicy.blocksWork(ref, base.relative(side, lane))) return true;
+		}
+		if (!lightSection(mine.index) || half == SUPPORT_RADIUS) return false;
+		int sign = Math.floorMod(mine.index / LIGHT_SPACING, 2) == 0 ? -1 : 1;
+		return de.villagerplus.village.ZonePolicy.blocksWork(ref, base.relative(side, sign * SUPPORT_RADIUS));
+	}
+
 	static void dig(Ctx c, VillageRef ref, VillageData.Mine m, ItemStack tool) {
 		ServerLevel level = c.level();
 		BlockPos base = bottom(m, m.index);
+		// Check before any repair, cut, board, support, charge or cursor increment.
+		if (protectedSection(ref == null ? c.village() : ref, m, base)) {
+			stopMineApproach(c);
+			c.setActivity("wartet wegen einer Sperrzone am nächsten Minenabschnitt");
+			return;
+		}
 		int cells = cells(m, m.index);
 		Direction lateral = Direction.from2DDataValue(m.dir).getClockWise();
 		// Keep all three terraced walking lanes on real supported ground; a missing one-block
@@ -1691,7 +1757,7 @@ public final class Mining {
 			}
 			if (!patchFloor(c, floor)) {
 				if (oneBlockTerraceGap(level, floor)) {
-					c.setActivity("wartet auf Bruchstein für eine sichere Minenterrasse");
+					waitForTerraceRepair(c, floor);
 					return;
 				}
 				finishMine(c, ref, m, "message.villagerplus.mine_closed_hollow_profile");
@@ -1705,7 +1771,7 @@ public final class Mining {
 				return;
 			}
 			if (!patchFloor(c, footing) && oneBlockTerraceGap(level, footing)) {
-				c.setActivity("wartet auf Bruchstein für eine sichere Minenterrasse");
+				waitForTerraceRepair(c, footing);
 				return;
 			}
 		}
@@ -1717,6 +1783,16 @@ public final class Mining {
 		if (!plan.safe()) {
 			finishMine(c, ref, m, "message.villagerplus.mine_closed_unsafe");
 			return;
+		}
+		// A skipped ore block cannot count as a finished walk section.
+		if (plan.blocks().stream().map(level::getBlockState).anyMatch(Mining::ironOre)) {
+			ItemStack suitable = PlanStoneSupply.metalMiningPickaxe(c.v().getInventory());
+			if (!suitable.isEmpty()) tool = suitable;
+			if (!tool.isCorrectToolForDrops(Blocks.IRON_ORE.defaultBlockState())
+				|| !tool.isCorrectToolForDrops(Blocks.DEEPSLATE_IRON_ORE.defaultBlockState())) {
+				c.setActivity("wartet auf eine eisenfähige Spitzhacke");
+				return;
+			}
 		}
 		List<BlockPos> dug = new ArrayList<>();
 		List<MineCut> cuts = cutsFor(c, plan.blocks(), tool);
@@ -1731,7 +1807,8 @@ public final class Mining {
 		for (BlockPos p : dug) {
 			for (Direction d : Direction.values()) {
 				BlockPos n = p.relative(d);
-				if (isOre(level.getBlockState(n))) {
+				var neighbor = de.villagerplus.world.LoadedColumns.state(level, n);
+				if (neighbor != null && isOre(neighbor)) {
 					mineVein(c, m, n, tool);
 				}
 			}
@@ -1836,10 +1913,12 @@ public final class Mining {
 		if (ref != null && de.villagerplus.village.ZonePolicy.blocksWork(ref, p)) return null;
 		BlockState s = c.level().getBlockState(p);
 		if (!usablePickaxe(tool)
-			|| s.isAir() || !s.getFluidState().isEmpty() || !mineable(s)) {
+			|| s.isAir() || !s.getFluidState().isEmpty() || !mineable(s)
+			|| ironOre(s) && !tool.isCorrectToolForDrops(s)) {
 			return null;
 		}
-		List<ItemStack> drops = ResourceYield.scale(c, p, Block.getDrops(s, c.level(), p, null, c.v(), tool.copy()));
+		List<ItemStack> drops = ResourceYield.scaleExcavated(c, p, s.getBlock().asItem(),
+			Block.getDrops(s, c.level(), p, null, c.v(), tool.copy()));
 		return new MineCut(p, s, drops);
 	}
 
@@ -1882,7 +1961,8 @@ public final class Mining {
 		int mined = 0;
 		while (!queue.isEmpty() && mined < VEIN_LIMIT) {
 			BlockPos p = queue.poll();
-			if (!de.villagerplus.world.LoadedColumns.ready(level, p)) continue;
+			if (!de.villagerplus.world.LoadedColumns.ready(level, p)
+				|| de.villagerplus.village.ZonePolicy.blocksWork(c.village(), p)) continue;
 			if (!isOre(level.getBlockState(p)) || hazard(level, p)) {
 				continue;
 			}
@@ -1939,7 +2019,7 @@ public final class Mining {
 	 * It deliberately reads loaded blocks only and never repairs or loads terrain during the check.
 	 */
 	static List<ItemStack> capacityBlockedSectionDrops(Ctx c, VillageData.Mine mine, ItemStack tool) {
-		ServerLevel level = c.level();
+		if (protectedSection(c.village(), mine, bottom(mine, mine.index))) return List.of();
 		MineSectionPlan plan = planSection(c, mine);
 		if (!plan.loaded() || !plan.safe() || plan.blocks().isEmpty()) {
 			return List.of();
@@ -1963,6 +2043,58 @@ public final class Mining {
 		}
 		Block block = Block.byItem(stack.getItem());
 		return block != Blocks.AIR && mineable(block.defaultBlockState());
+	}
+
+	/** A current paid project requests an anvil; background workstations do not count. */
+	static boolean hasActivePaidAnvilRequest(VillageData data) {
+		return data != null && ((data.hasPlan() && PlanStoneSupply.wanted(data, Items.ANVIL) > 0)
+			|| data.buildProjects.stream().anyMatch(project -> project.active() && !project.cleanupOnly()
+				&& PlanStoneSupply.wantedIn(project.wanted(), "minecraft:anvil") > 0));
+	}
+
+	/** Return a useful real iron batch while the village waits on a paid construction anvil. */
+	static boolean deliverPlanIron(Ctx c, VillageRef ref, Container depot) {
+		if (ref == null || depot == null) return false;
+		VillageData data = ref.data();
+		if (!hasActivePaidAnvilRequest(data)) return false;
+		int carried = JobUtil.count(c.v().getInventory(), Mining::isPlanIron);
+		if (carried == 0) return false;
+		int shortage = Workstation.anvilIronShortage(c.level(), ref, data, depot);
+		if (shortage <= 0 || !canStoreCarriedPlanIron(c, ref, depot)) return false;
+
+		VillageData.Mine underground = mineAround(c);
+		if (underground != null) {
+			if (carried < Math.min(4, shortage)) return false;
+			requestCapacityReturn(c, underground);
+			c.setActivity("bringt echtes Eisenerz sicher aus der Mine");
+			return true;
+		}
+		// Normal communal delivery still requires a reachable public stand and checks capacity and quota at commit.
+		return JobUtil.depositSurplus(c, Mining::isPlanIron, 1, 0);
+	}
+
+	private static boolean isPlanIron(ItemStack stack) {
+		return !BuildHaul.isMarkedCargo(stack) && (stack.is(Items.RAW_IRON) || stack.is(Items.IRON_ORE)
+			|| stack.is(Items.DEEPSLATE_IRON_ORE));
+	}
+
+	private static boolean canStoreCarriedPlanIron(Ctx c, VillageRef ref, Container depot) {
+		for (int slot = 0; slot < c.v().getInventory().getContainerSize(); slot++) {
+			ItemStack ore = c.v().getInventory().getItem(slot);
+			if (!isPlanIron(ore) || de.villagerplus.village.StockPolicy.deliveryRoom(c.level(), ref, ore.getItem()) <= 0) continue;
+			for (int dst = 0; dst < depot.getContainerSize(); dst++) {
+				ItemStack current = depot.getItem(dst);
+				if (!depot.canPlaceItem(dst, ore)) continue;
+				if (current.isEmpty() || (ItemStack.isSameItemSameComponents(current, ore) && current.getCount() < current.getMaxStackSize())) {
+					return true;
+				}
+			}
+			// Match the normal delivery fallback: only use a registered public warehouse if the main depot is full.
+			if (!JobUtil.hasEmptySlot(depot) && de.villagerplus.village.Lager.chestWithRoom(c.level(), ref.data(), ore) != null) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static void requestCapacityReturn(Ctx c, VillageData.Mine mine) {
@@ -2403,7 +2535,7 @@ public final class Mining {
 		if (s.isFaceSturdy(level, floor, Direction.UP)) {
 			return true;
 		}
-		if (!s.getFluidState().isEmpty()) {
+		if (!s.getFluidState().isEmpty() || de.villagerplus.village.ZonePolicy.blocksWork(c.village(), floor)) {
 			return false;
 		}
 		if (floorGapDepth(level, floor) > 0) {
@@ -2423,6 +2555,16 @@ public final class Mining {
 			}
 		}
 		return false;
+	}
+
+	private static void waitForTerraceRepair(Ctx c, BlockPos floor) {
+		if (de.villagerplus.village.ZonePolicy.blocksWork(c.village(), floor)) {
+			// A paused route remains saved, but any prior walk target could still step into the gap.
+			stopMineApproach(c);
+			c.setActivity("wartet wegen einer Sperrzone am beschädigten Minenweg");
+		} else {
+			c.setActivity("wartet auf Bruchstein für eine sichere Minenterrasse");
+		}
 	}
 
 	/** Tick's entry guard: do not let safeCell mistake an unloaded support for a fatal hole. */
@@ -2589,6 +2731,76 @@ public final class Mining {
 			&& routeMatchesMine(route, level, mine) && now < route.reservationUntil() && now < miningUntil;
 	}
 
+	static void rememberMineIngress(Ctx c, VillageRef ref, VillageData.Mine mine, int here, int lane, BlockPos next, MineWalk result) {
+		if (result != MineWalk.MOVING && result != MineWalk.ARRIVED) return;
+		WalkTarget walk = c.v().getBrain().getMemory(MemoryModuleType.WALK_TARGET).orElse(null);
+		BlockPos walkPos = walk == null ? null : walk.getTarget().currentBlockPosition();
+		if (next.distSqr(mine.entrance) <= MINE_INGRESS_RADIUS_SQ
+			&& c.v().position().distanceToSqr(Vec3.atBottomCenterOf(mine.entrance)) <= MINE_INGRESS_RADIUS_SQ) {
+			// Do not reserve vanilla navigation for a recovery walk back to a distant village street.
+			if (result == MineWalk.MOVING && (walkPos == null || walkPos.distSqr(mine.entrance) > MINE_INGRESS_RADIUS_SQ)) return;
+			c.st().mineIngress = new MineIngress(ref.bell(), mine.entrance, c.now());
+			return;
+		}
+		// Only the normal work caller can offer a short forward leg in its own already dug lane. No portal fallback/return.
+		if (here < 1 || lane < 0 || lane >= MINE_WORK_STAND_COUNT) return;
+		if (result == MineWalk.MOVING ? !next.equals(walkPos)
+			: c.v().position().distanceToSqr(Vec3.atBottomCenterOf(next)) > ARRIVAL_RADIUS * ARRIVAL_RADIUS) return;
+		Direction dir = Direction.from2DDataValue(mine.dir);
+		int targetSection = (next.getX() - mine.entrance.getX()) * dir.getStepX()
+			+ (next.getZ() - mine.entrance.getZ()) * dir.getStepZ();
+		if (targetSection <= here || targetSection - here > WALK_LOOKAHEAD || targetSection >= mine.index
+			|| !next.equals(mineWorkStand(mine, targetSection, lane))) return;
+		ShaftWork shaft = new ShaftWork(lane, here, targetSection);
+		if (validShaftWork(c.level(), c.v(), mine, shaft)) {
+			c.st().mineIngress = new MineIngress(ref.bell(), mine.entrance, c.now(), shaft);
+		}
+	}
+
+	private static boolean validShaftWork(ServerLevel level, Villager v, VillageData.Mine mine, ShaftWork shaft) {
+		if (shaft.toSection() >= mine.index || !de.villagerplus.world.LoadedColumns.ready(level, v.blockPosition())) return false;
+		Vec3 feet = v.position();
+		if (feet.y >= mine.entrance.getY() - 0.5) return false;
+		Direction dir = Direction.from2DDataValue(mine.dir);
+		double along = (feet.x - mine.entrance.getX() - 0.5) * dir.getStepX()
+			+ (feet.z - mine.entrance.getZ() - 0.5) * dir.getStepZ();
+		int section = (int) Math.round(along);
+		if (section < Math.max(1, shaft.fromSection() - 1) || section > shaft.toSection()) return false;
+		BlockPos stand = mineWorkStand(mine, section, shaft.lane());
+		double across = (feet.x - stand.getX() - 0.5) * dir.getStepZ()
+			- (feet.z - stand.getZ() - 0.5) * dir.getStepX();
+		AABB box = v.getBoundingBox();
+		if (Math.abs(across) > 0.5 || routeDeviation(mine, feet, box.getXsize(), box.getYsize()) > 1.0E-6) return false;
+		// At most the approved look-ahead plus one rounding-adjacent cell, no searches or chunk loads.
+		for (int i = section; i <= shaft.toSection(); i++) {
+			if (!safeCell(level, v, mineWorkStand(mine, i, shaft.lane()))) return false;
+		}
+		return true;
+	}
+
+	/** Called only when vanilla is about to install a JOB_SITE walk; never mutates its POI memory. */
+	public static boolean holdsMineIngress(ServerLevel level, Villager villager) {
+		JobState st = JobManager.stateIfKnown(villager);
+		MineIngress ingress = st == null ? null : st.mineIngress;
+		if (ingress == null) return false;
+		long now = level.getGameTime();
+		if (now < ingress.startedAt() || now - ingress.startedAt() >= MINE_INGRESS_TICKS || now >= st.miningUntil
+			|| (ingress.shaft() == null && villager.position().distanceToSqr(Vec3.atBottomCenterOf(ingress.entrance())) > MINE_INGRESS_RADIUS_SQ)
+			|| !JobManager.mayHoldMineIngress(level, villager)) return false;
+		MineRoute route = mineRoute(villager);
+		if (route == null || route.index() < 0 || !route.entrance().equals(ingress.entrance()) || now >= route.reservationUntil()
+			|| !de.villagerplus.world.LoadedColumns.ready(level, ingress.bell())
+			|| !de.villagerplus.world.LoadedColumns.ready(level, ingress.entrance())) return false;
+		var meeting = villager.getBrain().getMemory(MemoryModuleType.MEETING_POINT).orElse(null);
+		if (meeting != null && (meeting.dimension() != level.dimension() || !meeting.pos().equals(ingress.bell()))) return false;
+		if (!(level.getBlockEntity(ingress.bell()) instanceof net.minecraft.world.level.block.entity.BellBlockEntity bell)) return false;
+		VillageData data = bell.getAttached(VillagerPlus.VILLAGE);
+		VillageData.Mine mine = data == null ? null : data.mine.orElse(null);
+		if (!activeSurfaceReservation(route, level, mine, st.miningUntil, now)) return false;
+		ShaftWork shaft = ingress.shaft();
+		return shaft == null || (route.workSlot() == shaft.lane() && validShaftWork(level, villager, mine, shaft));
+	}
+
 	/** Keep a single new surface route moving through the portal; established overlap is resolved consistently. */
 	static boolean mineEntranceAdmissionBlocked(Ctx c, VillageData.Mine mine) {
 		if (c == null || c.v() == null || c.level() == null || mine == null
@@ -2711,7 +2923,10 @@ public final class Mining {
 		return bottom(mine, section).relative(Direction.from2DDataValue(mine.dir).getClockWise(), lane);
 	}
 
-	private static BlockPos nextMineWorkWaypoint(VillageData.Mine mine, int current, int target, int slot) {
+	static BlockPos nextMineWorkWaypoint(VillageData.Mine mine, int current, int target, int slot) {
+		// Deep work is admitted by proving a route to the center of the portal.
+		// Use that same first waypoint instead of substituting an unverified side lane.
+		if (current < 0 && target > 0) return mine.entrance;
 		int next = current < 0 ? 0 : current + Integer.signum(target - current);
 		return mineWorkStand(mine, next, slot);
 	}
@@ -2792,6 +3007,7 @@ public final class Mining {
 			entity -> entity != c.v() && entity.isAlive());
 		int section = Math.max(0, mine.index - 1);
 		int preferred = preferredMineWorkSlot(c.v().getUUID());
+		boolean triedIdleSurfacePortal = false;
 		for (int offset = 0; offset < MINE_WORK_STAND_COUNT; offset++) {
 			int slot = (preferred + offset) % MINE_WORK_STAND_COUNT;
 			if (occupied.contains(slot) || !mineWorkStandAvailable(c, mine, slot, section, routeWorkers, nearby)) continue;
@@ -2800,8 +3016,15 @@ public final class Mining {
 			// later, so only a near resident has to prove the route now. A resident on the surface proves the way to the portal:
 			// a stand deep in the shaft lies beyond the vanilla navigation range (path length about 16) from anywhere, so asking for
 			// it made every deeper mine look unreachable to residents standing 10 to 24 blocks away ("path=false" in natural runs).
-			BlockPos goal = stand.getY() < mine.entrance.getY() && onMineSurface(mine, c.v()) ? mine.entrance : stand;
+			boolean viaSurfacePortal = stand.getY() < mine.entrance.getY() && onMineSurface(mine, c.v());
+			BlockPos goal = viaSurfacePortal ? mine.entrance : stand;
 			if (c.v().blockPosition().distSqr(goal) > 24.0 * 24.0) return slot;
+			// Deep surface lanes share the portal probe when navigation is idle. Leave active navigation
+			// alone: even a partial vanilla probe updates its target, which can change its reuse of an in-flight path.
+			if (viaSurfacePortal && c.v().getNavigation().isDone()) {
+				if (triedIdleSurfacePortal) continue;
+				triedIdleSurfacePortal = true;
+			}
 			var path = c.v().getNavigation().createPath(goal, 1);
 			if (path != null && path.canReach()) return slot;
 			// Vanilla navigation often fails on sandy dunes; the long-route search used for the quarry still finds a way.
@@ -3160,7 +3383,7 @@ public final class Mining {
 		}
 		if (!patchFloor(c, cell.below())) {
 			if (oneBlockTerraceGap(level, cell.below())) {
-				c.setActivity("wartet auf Bruchstein für eine sichere Minenterrasse");
+				waitForTerraceRepair(c, cell.below());
 				return MineWalk.WAITING;
 			}
 			LOGGER.info("Mine: Weg gesperrt bei {} (Boden {} ist keine ueberbrueckbare Luecke, Eingang {})", cell.toShortString(),
@@ -3306,7 +3529,7 @@ public final class Mining {
 	static final long APPROACH_NEAR_BAND_TICKS = 450L;
 	private static final Map<UUID, Long> MINE_NEAR_BAND = new HashMap<>();
 
-	/** {@link #approachStalled(Ctx, double)} for a walk to {@code mine}: a stalled resident is set down at the portal when a stand is free. */
+	/** {@link #approachStalled(Ctx, double)} for a walk to {@code mine}: reuse an exact route to a free portal waiting pad, or fall back to the street. */
 	static boolean approachStalled(Ctx c, double farSq, VillageData.Mine mine) {
 		UUID id = c.v().getUUID();
 		long now = c.now();
@@ -3352,23 +3575,32 @@ public final class Mining {
 				c.mem().name, c.v().blockPosition().toShortString(), (int) Math.sqrt(farSq));
 			return true;
 		}
-		BlockPos portal = mine == null ? null : portalArrival(c, mine);
-		BlockPos arrival = portal != null ? portal
-			: c.village() == null ? null : de.villagerplus.build.Builder.villageReturn(c.level(), c.village().bell());
-		if (arrival != null) {
-			if (portal == null) arrival = spreadArrival(c, arrival);
-			walkTowards(c, arrival);
+		PortalArrival portal = mine == null ? null : portalArrival(c, mine);
+		boolean portalAccepted = portal != null && beginPortalWalk(c, portal);
+		if (!portalAccepted) {
+			BlockPos street = c.village() == null ? null : de.villagerplus.build.Builder.villageReturn(c.level(), c.village().bell());
+			if (street != null) walkTowards(c, spreadArrival(c, street));
 		}
 		c.st().cooldownUntil = now + 20;
 		// The position is the one the resident stood on when the walk stalled, not the spot he is set onto.
 		LOGGER.info("Mine: {} kam auf dem Weg zur Mine {} Ticks nicht naeher (Abstand {}, bei {}, {} Dorfbewohner dicht daneben, unter {}) und geht nun {} (kein Teleport)",
 			c.mem().name, APPROACH_STALL_TICKS, (int) Math.sqrt(farSq), stuckAt.toShortString(), crowd,
-			c.level().getBlockState(stuckAt.below()).getBlock().getDescriptionId(), portal != null ? "zum Minenportal" : "zur Dorfstrasse");
+			c.level().getBlockState(stuckAt.below()).getBlock().getDescriptionId(), portalAccepted ? "zum Minenportal" : "zur Dorfstrasse");
 		return true;
 	}
 
-	/** A free, standable waiting pad beside the portal (no path needed: the resident is set there, not walked), or null. */
-	private static BlockPos portalArrival(Ctx c, VillageData.Mine mine) {
+	private record PortalArrival(BlockPos pad, net.minecraft.world.level.pathfinder.Path path) { }
+
+	/** Preserve the exact vanilla path which proved this free pad, rather than asking the brain for a new one. */
+	private static boolean beginPortalWalk(Ctx c, PortalArrival arrival) {
+		var navigation = c.v().getNavigation();
+		if (!arrival.pad().equals(navigation.getTargetPos()) || !navigation.moveTo(arrival.path(), 0.55)) return false;
+		c.v().getBrain().setMemory(MemoryModuleType.WALK_TARGET, new WalkTarget(arrival.pad(), 0.55F, 0));
+		return true;
+	}
+
+	/** A free pad beside the portal with a real route ending at the pad, or null. */
+	private static PortalArrival portalArrival(Ctx c, VillageData.Mine mine) {
 		List<Villager> routeWorkers = mineRouteWorkers(c.level(), mine);
 		AABB nearMine = new AABB(mine.entrance).inflate(WAITING_STAND_SCAN_MARGIN, 4, WAITING_STAND_SCAN_MARGIN);
 		List<LivingEntity> nearby = c.level().getEntitiesOfClass(LivingEntity.class, nearMine, entity -> entity != c.v() && entity.isAlive());
@@ -3381,8 +3613,12 @@ public final class Mining {
 				// A clear floor beside the portal may still sit on the far side of a cliff or a blocked village wall.
 				// Sending a stalled miner to such a pad just starts the same failed long walk again. Only use a pad
 				// vanilla navigation can actually reach from the worker's current position.
-				var path = c.v().getNavigation().createPath(stand, 1);
-				if (path != null && path.canReach()) return stand;
+				if (c.v().blockPosition().equals(stand)) continue;
+				var path = c.v().getNavigation().createPath(stand, 0);
+				if (path != null && path.canReach() && !path.isDone() && stand.equals(path.getTarget())
+						&& path.getEndNode() != null && stand.equals(path.getEndNode().asBlockPos())) {
+					return new PortalArrival(stand, path);
+				}
 			}
 		}
 		return null;
@@ -3764,12 +4000,16 @@ public final class Mining {
 
 	/** Supported, dry landing plus collision clearance for this villager. */
 	static boolean safeCell(Ctx c, BlockPos cell) {
-		if (!safeMineLanding(c.level(), cell)) return false;
+		return safeCell(c.level(), c.v(), cell);
+	}
+
+	private static boolean safeCell(ServerLevel level, Villager v, BlockPos cell) {
+		if (!safeMineLanding(level, cell)) return false;
 		double x = cell.getX() + 0.5;
 		double y = cell.getY();
 		double z = cell.getZ() + 0.5;
-		AABB destination = c.v().getBoundingBox().move(x - c.v().getX(), y - c.v().getY(), z - c.v().getZ());
-		return c.level().noCollision(c.v(), destination);
+		AABB destination = v.getBoundingBox().move(x - v.getX(), y - v.getY(), z - v.getZ());
+		return level.noCollision(v, destination);
 	}
 
 	private static boolean solidFloor(Ctx c, BlockPos cell) {

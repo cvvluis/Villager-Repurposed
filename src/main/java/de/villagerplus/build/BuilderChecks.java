@@ -69,6 +69,20 @@ public final class BuilderChecks {
 			&& !Builder.repairStepSatisfied(Blueprints.STORAGE, Step.block(openWindow.east(), Blocks.GLASS_PANE), Blocks.AIR.defaultBlockState())
 			&& !Builder.repairStepSatisfied(Blueprints.STORAGE, Step.block(openWindow, Blocks.STONE), Blocks.AIR.defaultBlockState()),
 			"saved intentional openings survive the Built codec and suppress only their own window repair request"); checks++;
+		Step paneTwo = Step.block(openWindow.east(), Blocks.GLASS_PANE);
+		Step hayDecor = Step.block(openWindow.north(), Blocks.HAY_BLOCK);
+		Step masonry = Step.block(openWindow.below(), Blocks.STONE_BRICKS);
+		Step fullGlass = Step.block(openWindow.south(), Blocks.GLASS);
+		var earlyDamage = List.of(paneWindow, masonry, paneTwo, hayDecor, fullGlass);
+		check(Builder.fundableEarlyGranaryRepairs(earlyDamage, 0, 0).equals(List.of(masonry, fullGlass)),
+			"unfunded early granary pane and hay never suppress missing structural steps or full-glass repair"); checks++;
+		check(Builder.fundableEarlyGranaryRepairs(earlyDamage, 1, 0).equals(List.of(paneWindow, masonry, fullGlass)),
+			"the same real pane cannot reserve multiple repair steps"); checks++;
+		check(Builder.fundableEarlyGranaryRepairs(earlyDamage, 2, 1).equals(earlyDamage),
+			"funded exact panes and hay still participate in early granary repair"); checks++;
+		check(Builder.fundableEarlyGranaryRepairs(List.of(paneWindow, hayDecor), 0, 0).isEmpty(),
+			"an entirely unfunded decoration repair does not open a project");
+		checks++;
 		checks += emergencyMaterialChecks();
 		var waitingVillage = new de.villagerplus.village.VillageRef(new net.minecraft.core.BlockPos(29_812_345, 72, -29_812_345), null, null);
 		var otherVillage = new de.villagerplus.village.VillageRef(new net.minecraft.core.BlockPos(29_812_346, 72, -29_812_345), null, null);
@@ -526,32 +540,44 @@ public final class BuilderChecks {
 
 	private static int emergencyMaterialChecks() {
 		int checks = 0;
-		String signature = "granary|0|7|13|0|minecraft:spruce_stairs";
+		long due = 1_000L + Builder.EMERGENCY_MATERIAL_TICKS;
+		String legacySignature = "granary|0|7|13|0|minecraft:spruce_stairs";
+		String signature = Builder.emergencyMaterialSignature(Blueprints.GRANARY, 0, 7, Items.SPRUCE_STAIRS);
 		String freight = UUID.randomUUID() + "|minecraft:spruce_stairs|2|" + new BlockPos(4, 64, 4).asLong();
 		var wait = Builder.observeEmergencyMaterialWait(null, true, signature, 1_000L);
 		var haul = new VillageData.ProjectHaul(List.of(), List.of(freight), Optional.of(wait));
 		var nbt = VillageData.ProjectHaul.CODEC.encodeStart(net.minecraft.nbt.NbtOps.INSTANCE, haul).getOrThrow();
 		var restored = VillageData.ProjectHaul.CODEC.parse(net.minecraft.nbt.NbtOps.INSTANCE, nbt).getOrThrow();
-		var resumed = Builder.observeEmergencyMaterialWait(restored.emergencyWait().orElseThrow(), true, signature, 6_999L);
+		var resumed = Builder.observeEmergencyMaterialWait(restored.emergencyWait().orElseThrow(), true, signature, due - 1);
 		check(resumed.blockedSince() == 1_000L && restored.siteStock().isEmpty()
 			&& restored.cargoManifest().equals(List.of(freight)),
 			"a save/reload preserves the initial shortage tick and matching in-transit freight"); checks++;
-		check(!Builder.emergencyMaterialDue(resumed, 6_999L) && Builder.emergencyMaterialDue(
-				Builder.observeEmergencyMaterialWait(resumed, true, signature, 7_000L), 7_000L),
+		check(!Builder.emergencyMaterialDue(resumed, due - 1) && Builder.emergencyMaterialDue(
+				Builder.observeEmergencyMaterialWait(resumed, true, signature, due), due),
 			"elapsed time reaches the emergency deadline even after a gap with no builder observations"); checks++;
-		check(Builder.observeEmergencyMaterialWait(wait, true, signature + "|next", 7_000L).blockedSince() == 7_000L
+		String otherMaterial = Builder.emergencyMaterialSignature(Blueprints.GRANARY, 0, 7, Items.COBBLESTONE);
+		check(Builder.observeEmergencyMaterialWait(wait, true, otherMaterial, due).blockedSince() == due
 			&& Builder.observeEmergencyMaterialWait(wait, true, signature, 999L).blockedSince() == 999L,
-			"a different placement or a rolled-back game clock starts a fresh wait"); checks++;
+			"a different material or a rolled-back game clock starts a fresh wait"); checks++;
+		check(Builder.observeEmergencyMaterialWait(wait, true,
+				Builder.emergencyMaterialSignature(Blueprints.GRANARY, 0, 7, Items.SPRUCE_STAIRS), due + 10) == wait
+			&& Builder.emergencyMaterialDue(wait, due + 10),
+			"the next unpaid required block of the same shortage does not restart the timer"); checks++;
+		var oldStepWait = new VillageData.EmergencyMaterialWait(legacySignature, 1_000L);
+		var normalized = Builder.migrateEmergencyMaterialSignature(oldStepWait, legacySignature, signature);
+		check(normalized.signature().equals(signature) && normalized.blockedSince() == 1_000L
+			&& Builder.migrateEmergencyMaterialSignature(oldStepWait, legacySignature + "|other", signature) == oldStepWait,
+			"only an exact old cursor can carry its waiting time into the material-scoped fallback"); checks++;
 		var legacy = VillageData.ProjectHaul.CODEC.parse(net.minecraft.nbt.NbtOps.INSTANCE, new net.minecraft.nbt.CompoundTag()).getOrThrow();
 		check(legacy.emergencyWait().isEmpty(),
 			"older project saves start without an emergency material wait"); checks++;
 		var oldCounterTag = new net.minecraft.nbt.CompoundTag();
 		oldCounterTag.putString("signature", signature);
-		oldCounterTag.putLong("observed_at", 6_999L);
+		oldCounterTag.putLong("observed_at", due - 1);
 		oldCounterTag.putLong("active_ticks", 5_999L);
 		var oldCounter = VillageData.EmergencyMaterialWait.CODEC.parse(net.minecraft.nbt.NbtOps.INSTANCE, oldCounterTag).getOrThrow();
-		var migrated = Builder.observeEmergencyMaterialWait(oldCounter, true, signature, 7_000L);
-		check(!Builder.emergencyMaterialDue(oldCounter, 7_000L) && migrated.blockedSince() == 7_000L,
+		var migrated = Builder.observeEmergencyMaterialWait(oldCounter, true, signature, due);
+		check(!Builder.emergencyMaterialDue(oldCounter, due) && migrated.blockedSince() == due,
 			"legacy active-work counters begin anew on the first confirmed shortage"); checks++;
 
 		var siteStock = new SimpleContainer(4);
@@ -562,13 +588,13 @@ public final class BuilderChecks {
 				new Step(BlockPos.ZERO, Items.SPRUCE_STAIRS, null, 2, true, null, Block::defaultBlockState),
 				siteStock, Map.of()),
 			"a matching in-transit load does not pause an unpaid required block step's emergency timer"); checks++;
-		var beforeDelivery = Builder.observeEmergencyMaterialWait(wait, true, signature, 6_999L);
+		var beforeDelivery = Builder.observeEmergencyMaterialWait(wait, true, signature, due - 1);
 		siteStock.setItem(0, new ItemStack(Items.SPRUCE_STAIRS, 2));
 		check(!Builder.emergencyPaymentNeeded(Blueprints.GRANARY, step, siteStock, Map.of(Items.SPRUCE_STAIRS, 2))
 			&& Builder.observeEmergencyMaterialWait(beforeDelivery,
 				Builder.emergencyPaymentNeeded(Blueprints.GRANARY, step, siteStock, Map.of(Items.SPRUCE_STAIRS, 2)),
-				signature, 8_000L) == null
-			&& Builder.observeEmergencyMaterialWait(null, true, signature, 8_200L).blockedSince() == 8_200L,
+				signature, due + 100) == null
+			&& Builder.observeEmergencyMaterialWait(null, true, signature, due + 200).blockedSince() == due + 200,
 			"real site delivery makes normal payment ready and clears the blocked-step timer"); checks++;
 		siteStock.clearContent();
 		siteStock.setItem(0, new ItemStack(Items.SPRUCE_STAIRS, 1));

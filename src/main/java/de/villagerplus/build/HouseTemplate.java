@@ -181,6 +181,12 @@ public final class HouseTemplate {
 		return new Footprint(box.minX(), box.maxX(), box.minY(), box.maxY(), box.minZ(), box.maxZ());
 	}
 
+	/** Resolve only the bounded local geometry, without consulting or loading structure starts. */
+	public static Footprint loadedLocalHomeFootprint(ServerLevel level, BlockPos bed) {
+		if (!de.villagerplus.world.LoadedColumns.ready(level, bed) || !(level.getBlockState(bed).getBlock() instanceof BedBlock)) return null;
+		return boundedHomeFloodFootprint(level, bed);
+	}
+
 	/** Bounded fallback: only connected house blocks in a small, fully loaded volume are accepted. */
 	private static Footprint boundedHomeFloodFootprint(ServerLevel level, BlockPos bed) {
 		int minX = bed.getX() - SPACING_FLOOD_RADIUS, maxX = bed.getX() + SPACING_FLOOD_RADIUS;

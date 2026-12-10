@@ -5,6 +5,7 @@ import de.villagerplus.village.Lager;
 import de.villagerplus.village.Specials;
 import de.villagerplus.village.StockPolicy;
 import de.villagerplus.village.VillageData;
+import de.villagerplus.village.ZonePolicy;
 import de.villagerplus.build.Blueprints;
 import java.util.List;
 import java.util.function.Predicate;
@@ -48,7 +49,8 @@ public final class GravelQuarry {
 	private static boolean roadSurface(ServerLevel level, BlockPos gravel) {
 		int roadEdges = 0;
 		for (Direction direction : Direction.Plane.HORIZONTAL) {
-			BlockState adjacent = level.getBlockState(gravel.relative(direction));
+			BlockState adjacent = de.villagerplus.world.LoadedColumns.state(level, gravel.relative(direction));
+			if (adjacent == null) return true; // An unseen edge cannot establish that this gravel is off the road.
 			if (adjacent.is(Blocks.COBBLESTONE) || adjacent.is(Blocks.SANDSTONE)) roadEdges++;
 		}
 		return roadEdges >= 2;
@@ -66,8 +68,12 @@ public final class GravelQuarry {
 	}
 
 	public static BlockPos find(ServerLevel level, BlockPos origin, int radius) {
+		return find(level, origin, radius, pos -> true);
+	}
+
+	private static BlockPos find(ServerLevel level, BlockPos origin, int radius, Predicate<BlockPos> allowed) {
 		for (BlockPos pos : BlockPos.betweenClosed(origin.offset(-radius, -4, -radius), origin.offset(radius, 4, radius))) {
-			if (naturalSource(level, pos)) return pos.immutable();
+			if (naturalSource(level, pos) && allowed.test(pos)) return pos.immutable();
 		}
 		return null;
 	}
@@ -156,14 +162,19 @@ public final class GravelQuarry {
 		if (inActiveGallery(c)) return workMineFace(c, tool);
 
 		BlockPos pos = c.st().target;
+		if (ZonePolicy.blocksWork(c.village(), pos)) {
+			Anim.cancelBreaking(c.v());
+			c.st().target = null;
+			pos = null;
+		}
 		if (!naturalSource(c.level(), pos)) {
-			pos = find(c.level(), c.v().blockPosition(), 12);
+			pos = find(c.level(), c.v().blockPosition(), 12, candidate -> !ZonePolicy.blocksWork(c.village(), candidate));
 			c.st().target = pos;
 		}
 		if (pos == null) return false;
 		c.setActivity("bricht Schotter");
 		if (!JobUtil.approach(c, pos, 3.2)) return true;
-		if (!naturalSource(c.level(), pos)) {
+		if (ZonePolicy.blocksWork(c.village(), pos) || !naturalSource(c.level(), pos)) {
 			c.st().target = null;
 			Anim.cancelBreaking(c.v());
 			return false;
@@ -171,8 +182,8 @@ public final class GravelQuarry {
 		BlockState state = c.level().getBlockState(pos);
 		ItemStack toolStack = findTool(c.v().getInventory(), tool);
 		if (toolStack.isEmpty()) { c.st().target = null; Anim.cancelBreaking(c.v()); return false; }
-		List<ItemStack> drops = ResourceYield.scale(c, pos,
-			Block.getDrops(state, c.level(), pos, null, c.v(), toolStack.copy()));
+		// Positional quarry heuristics cannot prove a gravel block was not placed by a player.
+		List<ItemStack> drops = Block.getDrops(state, c.level(), pos, null, c.v(), toolStack.copy());
 		if (!fits(c.v().getInventory(), drops)) {
 			c.st().target = null;
 			Anim.cancelBreaking(c.v());
@@ -181,7 +192,7 @@ public final class GravelQuarry {
 		}
 		if (!Anim.breakStep(c, pos, state, tool)) return true;
 		// Re-check capacity and the natural source at commit time; failed retries leave both intact.
-		if (!naturalSource(c.level(), pos) || !fits(c.v().getInventory(), drops)
+		if (ZonePolicy.blocksWork(c.village(), pos) || !naturalSource(c.level(), pos) || !fits(c.v().getInventory(), drops)
 			|| !c.level().setBlock(pos, Blocks.AIR.defaultBlockState(), 3)) {
 			Anim.cancelBreaking(c.v());
 			c.st().target = null;
@@ -320,20 +331,19 @@ public final class GravelQuarry {
 				BlockPos pos = center.relative(side).above(height);
 				if (!de.villagerplus.world.LoadedColumns.ready(c.level(), pos) || c.v().position().distanceToSqr(net.minecraft.world.phys.Vec3.atBottomCenterOf(pos)) > 9.0
 					|| !c.level().getBlockState(pos).is(Blocks.GRAVEL)
-					|| Roads.isProtectedLaneCell(c.level(), pos) || roadSurface(c.level(), pos) || depotFootprint(c.level(), pos)
+					|| ZonePolicy.blocksWork(c.village(), pos) || Roads.isProtectedLaneCell(c.level(), pos) || roadSurface(c.level(), pos) || depotFootprint(c.level(), pos)
 					|| !c.level().getBlockState(pos.above()).getFluidState().isEmpty()
 					|| c.level().getBlockState(pos.above()).getBlock() instanceof net.minecraft.world.level.block.FallingBlock
 					|| !c.level().getBlockState(pos.below()).isFaceSturdy(c.level(), pos.below(), Direction.UP)) continue;
 				BlockState state = c.level().getBlockState(pos);
-				List<ItemStack> drops = ResourceYield.scale(c, pos,
-					Block.getDrops(state, c.level(), pos, null, c.v(), findTool(c.v().getInventory(), shovel).copy()));
+				List<ItemStack> drops = Block.getDrops(state, c.level(), pos, null, c.v(), findTool(c.v().getInventory(), shovel).copy());
 				if (!fits(c.v().getInventory(), drops)) {
 					c.setActivity("wartet auf freien Inventarplatz");
 					return true;
 				}
 				c.setActivity("fördert Schotter aus der Mine");
 				if (!Anim.breakStep(c, pos, state, shovel)) return true;
-				if (!c.level().getBlockState(pos).is(Blocks.GRAVEL) || !supportedAndLitGallery(c.level(), mine, direction, workerIndex)
+				if (ZonePolicy.blocksWork(c.village(), pos) || !c.level().getBlockState(pos).is(Blocks.GRAVEL) || !supportedAndLitGallery(c.level(), mine, direction, workerIndex)
 					|| !fits(c.v().getInventory(), drops) || !c.level().setBlock(pos, Blocks.AIR.defaultBlockState(), 3)) {
 					Anim.cancelBreaking(c.v());
 					return false;
@@ -345,6 +355,7 @@ public final class GravelQuarry {
 				return true;
 			}
 		}
+		if ("fördert Schotter aus der Mine".equals(c.st().activity)) Anim.cancelBreaking(c.v());
 		return false;
 	}
 

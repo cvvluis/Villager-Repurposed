@@ -55,12 +55,43 @@ public class JobState {
 		}
 		return h;
 	}
+	private static final long CONSTRUCTION_STAND_RETRY_TICKS = 64L;
+	private record ConstructionStandMiss(net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension,
+			BlockPos project, BlockPos worker, int step, long at) { }
+	private ConstructionStandMiss constructionStandMiss;
+
+	/** A failed exact construction-stand search is cheap to retry after movement or a short world-change window. */
+	public boolean waitsForConstructionStand(net.minecraft.server.level.ServerLevel level, BlockPos project, BlockPos worker, int step, long now) {
+		var miss = constructionStandMiss;
+		return miss != null && miss.dimension().equals(level.dimension()) && miss.project().equals(project)
+			&& miss.worker().equals(worker) && miss.step() == step && now >= miss.at() && now - miss.at() < CONSTRUCTION_STAND_RETRY_TICKS;
+	}
+
+	public void noteConstructionStandMiss(net.minecraft.server.level.ServerLevel level, BlockPos project, BlockPos worker, int step, long now) {
+		constructionStandMiss = new ConstructionStandMiss(level.dimension(), project.immutable(), worker.immutable(), step, now);
+	}
+
+	public void clearConstructionStandMiss() {
+		constructionStandMiss = null;
+	}
+
+	/** A timber-route witness is deliberately runtime-only; keep its watermark even after expiry. */
+	record TimberRouteClaim(net.minecraft.server.level.ServerLevel level, BlockPos root, BlockPos waypoint,
+			net.minecraft.world.entity.npc.villager.VillagerData professionState, double closest, long progressedAt) { }
+	TimberRouteClaim timberRouteClaim;
+
 	/** B01: next tick a profession may retry replacing its missing work block (not persisted). */
 	public long workBlockIdleUntil;
-	/** Village for a farmer's in-progress crop delivery across work phases. */
-	net.minecraft.core.GlobalPos cropDeliveryVillage;
+	KitchenVessels.Need vesselDelivery;
+	FishingAccess.Spot fishingSpot;
+	net.minecraft.server.level.ServerLevel fishingLevel;
+	java.util.LinkedHashMap<BlockPos, Long> fishingRetry;
+	long fishingWalkSince;
+	long fishingWalkBudget;
 	public BlockPos target;
 	BlockPos harvestStand;
+	/** First work check with a small crop load; ripening/blocked crops must not hold that load indefinitely. */
+	long cropBatchStartedAt = Long.MIN_VALUE;
 	private java.util.LinkedHashMap<BlockPos, Long> harvestRetry;
 
 	boolean waitingToRetryHarvest(BlockPos cropPos, long now) {
@@ -103,6 +134,7 @@ public class JobState {
 	public long mineCheckAt;
 	/** Cached anvil in the registered tool shed and next equipment-repair scan. */
 	public BlockPos toolRepairAnvil;
+	public BlockPos toolRepairStand;
 	public long toolRepairCheckAt;
 	public long toolRepairNextWorkAt;
 	public BlockPos toolCraftBench;
@@ -123,11 +155,17 @@ public class JobState {
 	/** Short-lived in-memory patrol route and next bounded scan time for a guard. */
 	public List<BlockPos> guardPatrolPosts = List.of();
 	public long guardPatrolPostsCheckAt;
+	/** Unreachable tower to bypass until this guard's bounded route is refreshed. */
+	public BlockPos guardDeferredTower;
 	/** Raid bell cooldown, separate from the ordinary danger bell cooldown. */
 	public long guardRaidAlarmAt;
+	/** An exact watch duration, distinct from a skill-scaled job pause. */
+	public long guardWatchUntil;
 	public double bestDist;
 	/** Bis dahin zaehlt der Dorfbewohner als arbeitender Bergmann (darf in der Mine bleiben). */
 	public long miningUntil;
+	/** Runtime-only ownership of a mine approach between regular worker polls, never saved. */
+	Mining.MineIngress mineIngress;
 	public long woodCheckAt;
 	/** Bau wartet auf Material: bis dahin wird die (teure) Materialpruefung nicht wiederholt. */
 	public long materialWaitUntil;
@@ -135,6 +173,12 @@ public class JobState {
 	public BlockPos buildHaulProject;
 	public BlockPos buildHaulSource;
 	public String buildHaulItemId = "";
+	int buildHaulPriorityCursor = -1;
+	long buildHaulPriorityStarted;
+	long buildHaulPriorityProgress;
+	BlockPos buildHaulPriorityAttemptProject;
+	int buildHaulPriorityAttemptCursor = -1;
+	long buildHaulPriorityAttemptAt;
 	/** Werkzeug/Gegenstand, der dem Dorfbewohner gerade in der Hand gezeigt wird (Animation). */
 	public net.minecraft.world.item.Item tool;
 	public long toolUntil;

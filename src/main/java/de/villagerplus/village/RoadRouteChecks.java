@@ -1,29 +1,103 @@
 package de.villagerplus.village;
 
+import de.villagerplus.VillagerPlus;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.BellBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 
 /** Isolated world regressions for persisted, bounded overland-route geometry. */
 public final class RoadRouteChecks {
  private RoadRouteChecks() { }
 
+ /** No world access: same waypoint geometry, now with one saved-key lookup per point. */
+ private static int decodeParity() {
+  BlockPos a=new BlockPos(200,68,200),b=a.offset(620,7,3);
+  String key="decode-probe",pointPrefix=key+":routePoint:";
+  int count=626;
+  class Counted extends HashMap<String,Long> {
+   int reads;
+   @Override public Long get(Object name) {
+    if(name instanceof String k&&k.startsWith(pointPrefix))reads++;
+    return super.get(name);
+   }
+  }
+  var stored=new Counted();
+  stored.put(key+":routeGeometry",4L);
+  stored.put(key+":routeCount",(long)count);
+  stored.put(key+":routeFrom",a.asLong());stored.put(key+":routeTo",b.asLong());
+  for(int i=0;i<count;i++)stored.put(pointPrefix+i,a.offset(i,1+i%3,i%4).asLong());
+  var prior=new BlockPos[count];
+  int length=RoadRoute.length(stored,key,a,b);
+  for(int i=0;i<=length;i++)prior[i]=RoadRoute.point(stored,key,a,b,i);
+  int oldReads=stored.reads;
+  stored.reads=0;
+  var decoded=RoadRoute.decodePoints(stored,key,a,b);
+  require(decoded.length()==length&&java.util.stream.IntStream.range(0,count).allMatch(i->prior[i].equals(decoded.point(i))),
+   "decoded forward road exactly matches every persisted point's old coordinates");
+  require(oldReads==count+count*(2*count+1)&&stored.reads==count,
+   "625-step saved path preserves outputs with "+oldReads+" → "+stored.reads+" point-key reads");
+  var reverse=RoadRoute.decodePoints(stored,key,b,a);
+  require(matchesOld(stored,key,b,a)&&reverse.point(0).getY()==b.getY()&&reverse.point(-10).equals(reverse.point(0))
+   &&reverse.point(count+10).equals(reverse.point(count-1)),
+   "reversed canonical map keeps caller Y and clamps both out-of-range ends");
+  Map<String,Long> partial=new HashMap<>(stored);partial.remove(pointPrefix+155);
+  Map<String,Long> stale=new HashMap<>(stored);stale.put(key+":routeTo",b.east().asLong());
+  Map<String,Long> legacy=new HashMap<>();
+  legacy.put(key+":routeGeometry",2L);legacy.put(key+":routeCount",0L);
+  legacy.put(key+":routeFrom",a.asLong());legacy.put(key+":routeTo",b.asLong());
+  require(matchesOld(stored,key,a,a)&&matchesOld(partial,key,a,b)&&matchesOld(stale,key,b,a)
+   &&matchesOld(legacy,key,a,b)&&matchesOld(Map.of(),key,b,a)&&matchesOld(null,key,a,b),
+   "partial/stale/default/explicit legacy and zero-length maps retain exact old fallback");
+  System.out.println("VP_D05_ROUTE_DECODE nodes="+count+" point_reads_before="+oldReads+" point_reads_after="+count);
+  return 4;
+ }
+
+ private static boolean matchesOld(Map<String,Long> state,String key,BlockPos a,BlockPos b) {
+  var decoded=RoadRoute.decodePoints(state,key,a,b);
+  int length=RoadRoute.length(state,key,a,b);
+  if(decoded.length()!=length)return false;
+  for(int index=-1;index<=length+1;index++)
+   if(!decoded.point(index).equals(RoadRoute.point(state,key,a,b,index)))return false;
+  return true;
+ }
+
  /** Integration API: run on a dedicated synthetic development-world pad; all touched blocks are restored. */
  public static int run(ServerLevel level,BlockPos origin) {
   Map<BlockPos,BlockState> before=new LinkedHashMap<>();
   snapshotPad(level,before,origin);
-  int checks=0;
+  int checks=decodeParity();
   try {
+   require(RoadRoute.withinDetourBudget(320,353,625),"a route at the detour budget is still explored");checks++;
+   require(!RoadRoute.withinDetourBudget(320,354,625),"a frontier unable to finish within the detour budget is pruned");checks++;
+   checks+=permanentDistanceChecks(origin);
    buildPad(level,origin);
    checks+=dryGorgeBridgeCheck(level,origin,before);
    buildPad(level,origin);
    BlockPos west=origin.west(18),east=origin.east(18);
+   BlockPos westBell=west.above(2),eastBell=east.above(2);
+   for(BlockPos bell:java.util.List.of(westBell,eastBell)) {
+    level.setBlock(bell.below(),Blocks.DEEPSLATE_BRICKS.defaultBlockState(),3);
+    level.setBlock(bell,Blocks.BELL.defaultBlockState(),3);
+   }
+   String podiumRoute="road-route-check:bell-podium";
+   Map<String,Long> podium=new HashMap<>();
+   require(RoadRoute.ensure(level,westBell,eastBell,podium,podiumRoute,null,null),
+    "normally reachable one-step bell podiums do not trap either route endpoint");checks++;
+   require(level.getBlockState(westBell).is(Blocks.BELL)&&level.getBlockState(eastBell).is(Blocks.BELL)
+      &&level.getBlockState(westBell.below()).is(Blocks.DEEPSLATE_BRICKS)
+      &&level.getBlockState(eastBell.below()).is(Blocks.DEEPSLATE_BRICKS),
+    "link geometry does not move bells or edit their protected podiums");checks++;
+   buildPad(level,origin);
+   checks+=roofBellStreetCheck(level,origin);
+   buildPad(level,origin);
    String rejectedKey="road-route-check:rejected-bridge";
    String rejectedBridge=rejectedKey+":bridge:1:0";
    Map<String,Long> rejectedBridgeState=new HashMap<>();
@@ -137,6 +211,135 @@ public final class RoadRouteChecks {
   } finally {
    before.forEach((pos,state)->level.setBlock(pos,state,3));
   }
+ }
+
+ private static int permanentDistanceChecks(BlockPos origin) {
+  int checks=0;
+  String key="far",peerKey="reverse";
+  BlockPos boundary=origin.offset(320,30,320),far=origin.offset(321,30,320);
+  require(!RoadRoute.freshRouteBeyondLimit(origin,boundary)&&RoadRoute.freshRouteBeyondLimit(origin,far)
+   &&RoadRoute.freshRouteBeyondLimit(far,origin),"the new-plan bound is exactly 640 horizontal Manhattan, independent of elevation and direction");checks++;
+  Map<String,Long> fresh=new HashMap<>(Map.of(key+":routeRetryAt",1_200L,key,3L,key+":start",3L));
+  require(!RoadRoute.existingRouteCanResume(fresh,key,origin,far)
+   &&!RoadRoute.ensureWithRetry(null,origin,far,fresh,key,null,null,1_000L,false)
+   &&!RoadRoute.ensureWithRetry(null,origin,far,fresh,key,null,null,1_201L,false)
+   &&fresh.equals(Map.of(key,3L,key+":start",3L)),
+   "a permanently impossible fresh pair never needs a level or retry; an obsolete retry disappears without changing unpaid cursors");checks++;
+  Map<String,Long> paid=new HashMap<>(Map.of(key,8L,key+":start",3L));
+  require(RoadRoute.existingRouteCanResume(paid,key,origin,far)
+   &&RoadRoute.ensureWithRetry(null,origin,far,paid,key,null,null,1_201L,false)
+   &&paid.getOrDefault(key+":routeGeometry",0L)==2L&&paid.get(key)==8L,
+   "an already-paid long route still restores its exact legacy geometry and cursor");checks++;
+  Map<String,Long> opposite=new HashMap<>();
+  require(RoadRoute.existingRouteCanResume(paid,key,far,origin)
+   &&RoadRoute.ensureWithRetry(null,far,origin,opposite,peerKey,paid,key,1_201L,false)
+   &&RoadRoute.existingRouteCanResume(opposite,peerKey,far,origin),
+   "the reverse endpoint may still reuse a persisted long legacy route without searching or waiting");checks++;
+  Map<String,Long> before=Map.copyOf(paid);
+  require(!RoadRoute.replanShared(null,origin,far,paid,key,opposite,peerKey,1_203L)&&paid.equals(before),
+   "an impossible fresh replan does not discard paid legacy geometry");checks++;
+  return checks;
+ }
+
+ /** A roof bell remains the saved settlement identity, not a physical route endpoint. */
+ private static int roofBellStreetCheck(ServerLevel level,BlockPos origin) {
+  // More than two access radii keeps the two valid ground anchors distinct.
+  BlockPos west=origin.west(22),east=origin.east(22);
+  BlockPos westBell=west.above(4),eastBell=east.above(4);
+  Map<BlockPos,BlockState> sources=new LinkedHashMap<>();
+  for(BlockPos center:List.of(west,east)) {
+   for(int dx=-1;dx<=1;dx++)for(int dz=-1;dz<=1;dz++)for(int y=1;y<=3;y++) {
+    BlockPos roof=center.offset(dx,y,dz);
+    level.setBlock(roof,Blocks.DEEPSLATE_BRICKS.defaultBlockState(),3);
+    sources.put(roof,level.getBlockState(roof));
+   }
+   BlockPos bell=center.above(4);
+   level.setBlock(bell,Blocks.BELL.defaultBlockState(),3);
+   if(!(level.getBlockEntity(bell) instanceof BellBlockEntity entity))
+    throw new IllegalStateException("Road route: roof fixture did not create its bell entity");
+   entity.setAttached(VillagerPlus.VILLAGE,new VillageData());
+   entity.setChanged();
+   sources.put(bell,level.getBlockState(bell));
+  }
+  VillageRef westVillage=Roads.loadedVillage(level,westBell),eastVillage=Roads.loadedVillage(level,eastBell);
+  require(westVillage!=null&&eastVillage!=null,"real roof bell entities register both synthetic villages");
+  int checks=1;
+
+  String key="road-route-check:ground-street";
+  Map<String,Long> unverified=new HashMap<>();
+  require(!RoadRoute.ensure(level,westBell,eastBell,unverified,key,null,null)&&unverified.isEmpty(),
+   "a three-block-high roof without any validated nearby street cannot synthesize a fresh connection");checks++;
+
+  // Same isolated roofs, but now both villages have a grounded, loaded existing street leading
+  // toward the other village. These are source blocks, not newly paid route placements.
+  for(int dx=3;dx<=13;dx++)for(int dz=-1;dz<=1;dz++) {
+   for(BlockPos path:List.of(west.offset(dx,0,dz),east.offset(-dx,0,dz))) {
+    level.setBlock(path,Blocks.DIRT_PATH.defaultBlockState(),3);
+    sources.put(path,level.getBlockState(path));
+   }
+  }
+  for(int dx=-8;dx<=8;dx++)for(int dz=-2;dz<=2;dz++) {
+   BlockPos ground=origin.offset(dx,0,dz);
+   sources.put(ground,level.getBlockState(ground));
+  }
+  Map<String,Long> forward=new HashMap<>(),reverse=new HashMap<>();
+  require(RoadRoute.ensure(level,westBell,eastBell,forward,key,null,null),
+   "a failed roof projection can use real loaded ground streets for a fresh route");checks++;
+  require(RoadRoute.ensure(level,eastBell,westBell,reverse,key,null,null)&&forward.equals(reverse),
+   "independently planning from the opposite roof bell produces the identical canonical saved geometry");checks++;
+  BlockPos narrow=origin.south(22).above();
+  level.setBlock(narrow.west().below(),Blocks.DEEPSLATE_BRICKS.defaultBlockState(),3);
+  require(!RoadRoute.anchorLink(level,narrow,narrow.south()),
+   "a safe personal walking track is not an anchor if an adjacent required road lane is protected");
+  level.setBlock(narrow.west().below(),Blocks.GRASS_BLOCK.defaultBlockState(),3);
+  require(RoadRoute.anchorLink(level,narrow,narrow.south()),
+   "the same approach is valid when both exposed three-lane cross sections fit natural terrain");
+  checks+=2;
+
+  int length=RoadRoute.length(forward,key,westBell,eastBell);
+  BlockPos start=RoadRoute.point(forward,key,westBell,eastBell,0);
+  BlockPos end=RoadRoute.point(forward,key,westBell,eastBell,length);
+  require(length>0&&start.getX()>westBell.getX()&&end.getX()<eastBell.getX()
+    &&streetGroundAt(level,start,westBell,origin.getY())&&streetGroundAt(level,end,eastBell,origin.getY()),
+   "both route cursors begin inward, off the roof projection, over loaded ground at street height"
+    +" (length="+length+", start="+start+", end="+end+")");checks++;
+  for(int i=0;i<=length;i++) {
+   require(RoadRoute.point(forward,key,westBell,eastBell,i).equals(
+     RoadRoute.point(reverse,key,eastBell,westBell,length-i)),
+    "street-based route reverses exactly at cursor "+i);
+  }
+  checks++;
+
+  String paidKey=key+":paid";
+  Map<String,Long> paid=new HashMap<>();
+  paid.put(paidKey,9L);paid.put(paidKey+":start",4L);
+  require(RoadRoute.ensure(level,westBell,eastBell,paid,paidKey,null,null),
+   "previously paid bell-based route remains reusable after street access appears");checks++;
+  int paidLength=Roads.routeLength(westBell,eastBell);
+  require(paid.get(paidKey)==9L&&paid.get(paidKey+":start")==4L
+    &&RoadRoute.length(paid,paidKey,westBell,eastBell)==paidLength,
+   "street fallback leaves old paid cursor, skipped prefix and route length intact");checks++;
+  for(int i=0;i<=paidLength;i++) {
+   require(Roads.legacyRoutePoint(westBell,eastBell,i,paidLength).equals(
+    RoadRoute.point(paid,paidKey,westBell,eastBell,i)),
+    "street fallback never shifts a paid bell-based route at cursor "+i);
+  }
+  checks++;
+
+  require(sources.entrySet().stream().allMatch(entry->level.getBlockState(entry.getKey()).equals(entry.getValue()))
+    &&level.getBlockEntity(westBell)==westVillage.bellEntity()&&level.getBlockEntity(eastBell)==eastVillage.bellEntity(),
+   "route planning preserves the original real bell entities, protected roofs and street blocks");checks++;
+  return checks;
+ }
+
+ private static boolean streetGroundAt(ServerLevel level,BlockPos point,BlockPos bell,int groundY) {
+  int distance=Math.abs(point.getX()-bell.getX())+Math.abs(point.getZ()-bell.getZ());
+  BlockPos ground=new BlockPos(point.getX(),groundY,point.getZ());
+  if(distance<7||distance>18||!de.villagerplus.world.LoadedColumns.ready(level,ground))return false;
+  BlockState state=level.getBlockState(ground);
+  return state.is(Blocks.GRASS_BLOCK)
+   &&level.getBlockState(ground.above()).getCollisionShape(level,ground.above()).isEmpty()
+   &&level.getBlockState(ground.above(2)).getCollisionShape(level,ground.above(2)).isEmpty();
  }
 
  private static int dryGorgeBridgeCheck(ServerLevel level,BlockPos origin,Map<BlockPos,BlockState> before) {

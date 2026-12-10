@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
@@ -23,7 +24,9 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.ChestBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.ChestType;
 import net.minecraft.nbt.CompoundTag;
 
 /** Deterministic, explicitly-gated checks for real construction cargo accounting. */
@@ -73,24 +76,128 @@ public final class BuildHaulChecks {
 					barrelPos, Items.STRIPPED_BIRCH_LOG),
 					"wanted item in a public barrel eight blocks from its storage origin is discovered"); checks++;
 				level.getChunkAt(origin);
-				carrier.setPos(barrelPos.getX() + 1.5, barrelPos.getY(), barrelPos.getZ() + 0.5);
-				BlockPos atPickup = carrier.blockPosition();
+				BlockPos atPickup = barrelPos.east(2);
+				BlockPos footing = atPickup.below(), wall = barrelPos.east();
+				var pickupPoint = net.minecraft.world.phys.Vec3.atBottomCenterOf(atPickup);
+				carrier.setPos(pickupPoint.x, pickupPoint.y, pickupPoint.z);
 				SimpleContainer hauledStock = new SimpleContainer(4);
-				boolean pickedUp = BuildHaul.tick(context, origin, origin,
-					List.of("minecraft:stripped_birch_log#1"), true, hauledStock);
-				check(pickedUp && barrel.getItem(0).isEmpty() && JobUtil.count(carrier.getInventory(),
-					stack -> stack.is(Items.STRIPPED_BIRCH_LOG)) == 1
-					&& BuildHaul.isMarkedCargo(carrier.getInventory().getItem(0))
-					&& BuildHaul.visibleCargo(carrier).is(Items.STRIPPED_BIRCH_LOG)
-					&& carrier.blockPosition().equals(atPickup),
-					"the production haul tick atomically removes public stock, reserves the real visible load, and leaves the carrier at the pickup point"); checks++;
+				var demand = List.of("minecraft:stripped_birch_log#1");
+				// The old fixture placed the worker in midair next to a floating test barrel.
+				// Seeing it within range is not enough to pay for a physical pickup.
+				check(level.getBlockState(footing).isAir() && barrelPos.equals(pickupCollider(context, barrelPos)),
+					"the unsupported stand still has a direct real collider ray to the public barrel"); checks++;
+				BuildHaul.tick(context, origin, origin, demand, true, hauledStock);
+				check(barrel.getItem(0).getCount() == 1 && carrier.getInventory().isEmpty()
+					&& hauledStock.isEmpty() && carrier.position().equals(pickupPoint),
+					"an unsupported worker cannot debit even a registered visible public barrel"); checks++;
+				BlockState oldFooting = level.getBlockState(footing), oldWall = level.getBlockState(wall),
+					oldUpperWall = level.getBlockState(wall.above());
+				try {
+					level.setBlock(footing, Blocks.STONE.defaultBlockState(), 2);
+					level.setBlock(wall, Blocks.STONE.defaultBlockState(), 2);
+					level.setBlock(wall.above(), Blocks.STONE.defaultBlockState(), 2);
+					BlockPos blocker = pickupCollider(context, barrelPos);
+					check((wall.equals(blocker) || wall.above().equals(blocker))
+						&& level.getBlockState(footing).isFaceSturdy(level, footing, Direction.UP)
+						&& level.getBlockState(atPickup).isAir() && level.getBlockState(atPickup.above()).isAir(),
+						"the obstruction really intercepts the live eye ray without blocking or removing the stand"); checks++;
+					BuildHaul.tick(context, origin, origin, demand, true, hauledStock);
+					check(barrel.getItem(0).getCount() == 1 && carrier.getInventory().isEmpty()
+						&& hauledStock.isEmpty() && carrier.position().equals(pickupPoint),
+						"a supported worker cannot debit through the actual collider wall"); checks++;
+					level.setBlock(wall, oldWall, 2);
+					level.setBlock(wall.above(), oldUpperWall, 2);
+					boolean pickedUp = barrelPos.equals(pickupCollider(context, barrelPos))
+						&& BuildHaul.tick(context, origin, origin, demand, true, hauledStock);
+					check(pickedUp && barrel.getItem(0).isEmpty() && JobUtil.count(carrier.getInventory(),
+						stack -> stack.is(Items.STRIPPED_BIRCH_LOG)) == 1
+						&& BuildHaul.isMarkedCargo(carrier.getInventory().getItem(0))
+						&& BuildHaul.visibleCargo(carrier).is(Items.STRIPPED_BIRCH_LOG)
+						&& carrier.position().equals(pickupPoint),
+						"the production haul tick atomically removes public stock, reserves the real visible load, and leaves the carrier at the pickup point"); checks++;
+				} finally {
+					level.setBlock(wall, oldWall, 2);
+					level.setBlock(wall.above(), oldUpperWall, 2);
+					level.setBlock(footing, oldFooting, 2);
+				}
 				carrier.setPos(origin.getX() + 0.5, origin.getY(), origin.getZ() + 0.5);
 				boolean deliveredByTick = BuildHaul.tick(context, origin, origin,
-					List.of("minecraft:stripped_birch_log#1"), true, hauledStock);
+					List.of("minecraft:stripped_birch_log#1", "minecraft:spruce_log#23"), true, hauledStock,
+					new BuildHaul.CursorNeed(origin, 177, Items.SPRUCE_LOG, 1));
 				check(deliveredByTick && JobUtil.count(carrier.getInventory(), stack -> stack.is(Items.STRIPPED_BIRCH_LOG)) == 0
 					&& JobUtil.count(hauledStock, stack -> stack.is(Items.STRIPPED_BIRCH_LOG)) == 1
 					&& BuildHaul.manifest(context, origin, List.of()).isEmpty(),
-					"the same production tick delivers the real item into project stock and clears its carrier reservation"); checks++;
+					"the real marked cargo is delivered and cleared before considering a different next-block material"); checks++;
+
+				barrel.setItem(0, new ItemStack(Items.COBBLESTONE, 8));
+				barrel.setItem(1, new ItemStack(Items.STRIPPED_BIRCH_LOG, 24));
+				List<String> sameDemand = List.of("minecraft:cobblestone#4", "minecraft:stripped_birch_log#23");
+				var need = new BuildHaul.CursorNeed(origin, 177, Items.STRIPPED_BIRCH_LOG, 1);
+				check(BuildHaul.selectionForCheck(context, sameDemand, origin, null).startsWith("minecraft:cobblestone#")
+					&& BuildHaul.selectionForCheck(context, sameDemand, origin, need).equals("minecraft:stripped_birch_log#23")
+					&& sameDemand.getFirst().equals("minecraft:cobblestone#4"),
+					"a fresh current-block hint selects the ordinary useful batch without rewriting normal ordering"); checks++;
+				JobState attempt = new JobState();
+				check(BuildHaul.hasPriorityAttempt(attempt, need, 1000), "the first exact cursor attempt is allowed"); checks++;
+				BuildHaul.rememberPriorityAttempt(attempt, need, 1000);
+				check(!BuildHaul.hasPriorityAttempt(attempt, need, 1050)
+					&& BuildHaul.hasPriorityAttempt(attempt, need, 1300)
+					&& BuildHaul.hasPriorityAttempt(attempt, new BuildHaul.CursorNeed(origin, 178, Items.STRIPPED_BIRCH_LOG, 1), 1050),
+					"a temporary priority rejection does not persist across actual cursor progress or pin a worker"); checks++;
+				check(BuildHaul.selectionForCheck(context, List.of("minecraft:cobblestone#4"), origin, need).startsWith("minecraft:cobblestone#")
+					&& BuildHaul.selectionForCheck(context, sameDemand, origin,
+						new BuildHaul.CursorNeed(origin.above(), 177, Items.STRIPPED_BIRCH_LOG, 1)).startsWith("minecraft:cobblestone#"),
+					"a missing fresh wish or a different project cannot override regular pickup"); checks++;
+				BlockState priorityFooting = level.getBlockState(footing);
+				try {
+					level.setBlock(footing, Blocks.STONE.defaultBlockState(), 2);
+					carrier.setPos(pickupPoint.x, pickupPoint.y, pickupPoint.z);
+					Ctx fresh = new Ctx(level, carrier, new JobState(), context.mem(), ref, context.now());
+					check(BuildHaul.tick(fresh, origin, origin, sameDemand, true, hauledStock, need)
+						&& barrel.getItem(1).getCount() == 1 && barrel.getItem(0).getCount() == 8
+						&& JobUtil.count(carrier.getInventory(), stack -> stack.is(Items.STRIPPED_BIRCH_LOG)) == 23
+						&& BuildHaul.manifest(fresh, origin, List.of()).size() == 1,
+						"the actual supported registered-barrel pickup debits only the demanded batch of the immediately useful log"); checks++;
+					carrier.setPos(origin.getX() + 0.5, origin.getY(), origin.getZ() + 0.5);
+					check(BuildHaul.tick(fresh, origin, origin, sameDemand, true, hauledStock, need)
+						&& JobUtil.count(hauledStock, stack -> stack.is(Items.STRIPPED_BIRCH_LOG)) == 24
+						&& BuildHaul.manifest(fresh, origin, List.of()).isEmpty(),
+						"the same priority load commits once at the site, clearing its reservation"); checks++;
+
+					barrel.setItem(1, new ItemStack(Items.STRIPPED_BIRCH_LOG, 24));
+					carrier.setPos(pickupPoint.x, pickupPoint.y, pickupPoint.z);
+					JobState expired = new JobState();
+					expired.buildHaulProject = origin;
+					expired.buildHaulSource = barrelPos;
+					expired.buildHaulItemId = "minecraft:stripped_birch_log";
+					expired.buildHaulPriorityCursor = 177;
+					expired.buildHaulPriorityStarted = context.now() - 361;
+					expired.buildHaulPriorityProgress = context.now() - 1;
+					BuildHaul.rememberPriorityAttempt(expired, need, context.now() - 361);
+					Ctx expiredCtx = new Ctx(level, carrier, expired, context.mem(), ref, context.now());
+					check(BuildHaul.tick(expiredCtx, origin, origin, sameDemand, true, hauledStock, need)
+						&& expired.buildHaulPriorityCursor == -1 && barrel.getItem(1).getCount() == 24
+						&& JobUtil.count(carrier.getInventory(), stack -> stack.is(Items.COBBLESTONE)) == 4
+						&& !BuildHaul.hasPriorityAttempt(expired, need, context.now()),
+						"hard expiry really hands off to ordinary physical pickup even with recent progress"); checks++;
+					carrier.setPos(origin.getX() + 0.5, origin.getY(), origin.getZ() + 0.5);
+					check(BuildHaul.tick(expiredCtx, origin, origin, sameDemand, true, hauledStock, need)
+						&& BuildHaul.manifest(expiredCtx, origin, List.of()).isEmpty(),
+						"the ordinary load after expiry remains authoritative and deposits once"); checks++;
+
+					for (int i = 0; i < carrier.getInventory().getContainerSize(); i++) carrier.getInventory().setItem(i, new ItemStack(Items.COBBLESTONE, 64));
+					carrier.setPos(pickupPoint.x, pickupPoint.y, pickupPoint.z);
+					Ctx full = new Ctx(level, carrier, new JobState(), context.mem(), ref, context.now());
+					check(!BuildHaul.tick(full, origin, origin, sameDemand, true, hauledStock, need)
+						&& barrel.getItem(1).getCount() == 24 && full.st().buildHaulPriorityCursor == -1
+						&& !BuildHaul.hasPriorityAttempt(full.st(), need, context.now())
+						&& BuildHaul.manifest(full, origin, List.of()).isEmpty(),
+						"a full carrier abandons priority at the actual face without any debit or false marked cargo"); checks++;
+					carrier.getInventory().clearContent();
+				} finally {
+					level.setBlock(footing, priorityFooting, 2);
+					barrel.clearContent();
+				}
 			}
 
 			if (barrel != null) {
@@ -114,6 +221,14 @@ public final class BuildHaulChecks {
 					check(BuildHaul.pickupCountForCheck(context, List.of("minecraft:cobblestone#10"), otherOrigin) == 2
 						&& BuildHaul.pickupCountForCheck(context, List.of("minecraft:cobblestone#10"), leadOrigin) == 8,
 						"the other project takes only what is above the reservation, the lead takes the stock"); checks++;
+					villageData.buildProjects.set(0, new VillageData.BuildProject("granary", leadOrigin, 0, 0, 0, Optional.empty(), now,
+						Optional.empty(), 0L, List.of("minecraft:cobblestone#6", "minecraft:stripped_birch_log#2"), VillageData.ProjectHaul.empty(),
+						Optional.empty(), Optional.empty(), Optional.empty(), false, false));
+					barrel.setItem(1, new ItemStack(Items.STRIPPED_BIRCH_LOG, 2));
+					check(BuildHaul.selectionForCheck(context, List.of("minecraft:cobblestone#10", "minecraft:stripped_birch_log#1"),
+						otherOrigin, new BuildHaul.CursorNeed(otherOrigin, 177, Items.STRIPPED_BIRCH_LOG, 1)).equals("minecraft:cobblestone#2")
+						&& barrel.getItem(1).getCount() == 2,
+						"an immediate need cannot touch the lead project's reserved logs and falls back normally"); checks++;
 					villageData.buildProjects.set(0, new VillageData.BuildProject("granary", leadOrigin, 0, 0, 0, Optional.empty(),
 						now - BuildHaul.LEAD_STALE_TICKS - 1L, Optional.empty(), 0L, List.of("minecraft:cobblestone#6"),
 						VillageData.ProjectHaul.empty(), Optional.empty(), Optional.empty(), Optional.empty(), false, false));
@@ -359,6 +474,42 @@ public final class BuildHaulChecks {
 		}
 	}
 
+	private static void checkVanillaWorkstationNavigation(ServerLevel level, Villager worker, BlockPos stand, BlockPos potential, long now)
+			throws ReflectiveOperationException {
+		var brain = worker.getBrain();
+		var pending = net.minecraft.world.entity.ai.memory.MemoryModuleType.POTENTIAL_JOB_SITE;
+		var walk = net.minecraft.world.entity.ai.memory.MemoryModuleType.WALK_TARGET;
+		var oldPending = brain.getMemory(pending);
+		var oldWalk = brain.getMemory(walk);
+		var paid = worker.getInventory().getItem(0).copy();
+		try {
+			var site = net.minecraft.core.GlobalPos.of(level.dimension(), potential);
+			brain.setMemory(pending, site);
+			brain.setMemory(walk, new net.minecraft.world.entity.ai.memory.WalkTarget(stand, 0.4F, 1));
+			var type = net.minecraft.world.entity.ai.behavior.GoToPotentialJobSite.class;
+			var tick = type.getDeclaredMethod("tick", ServerLevel.class, Villager.class, long.class);
+			tick.setAccessible(true);
+			var behavior = new net.minecraft.world.entity.ai.behavior.GoToPotentialJobSite(0.5F);
+			tick.invoke(behavior, level, worker, now);
+			check(brain.getMemory(walk).orElseThrow().getTarget().currentBlockPosition().equals(stand)
+				&& brain.getMemory(pending).filter(site::equals).isPresent()
+				&& net.minecraft.world.item.ItemStack.matches(paid, worker.getInventory().getItem(0)),
+				"the real vanilla behavior leaves another walk and the pending unclaimed POI intact while actual reserved cargo is carried");
+			brain.setMemory(walk, new net.minecraft.world.entity.ai.memory.WalkTarget(potential, 0.5F, 1));
+			tick.invoke(behavior, level, worker, now + 1);
+			check(brain.getMemory(walk).isEmpty() && brain.getMemory(pending).filter(site::equals).isPresent(),
+				"only the stale matching potential-workstation walk clears while hauling");
+			worker.getInventory().setItem(0, BuildHaul.clearMarkerForCheck(paid));
+			tick.invoke(behavior, level, worker, now + 2);
+			check(brain.getMemory(walk).orElseThrow().getTarget().currentBlockPosition().equals(potential),
+				"normal worksite navigation returns immediately with an unmarked inventory stack");
+		} finally {
+			worker.getInventory().setItem(0, paid);
+			brain.setMemory(pending, oldPending);
+			brain.setMemory(walk, oldWalk);
+		}
+	}
+
 	/** Exercise the dispatcher continuation against real marked inventory, funded placements, and a cancelled order. */
 	private static int constructionContinuationChecks(ServerLevel level, Villager worker, BlockPos bell) {
 		Map<BlockPos, BlockState> before = new java.util.LinkedHashMap<>();
@@ -399,7 +550,20 @@ public final class BuildHaulChecks {
 				Optional.empty(), false, false);
 			data.putBuildProject(project);
 			worker.getInventory().setItem(0, BuildHaul.markForCheck(new ItemStack(Items.OAK_PLANKS, 5), c, origin, source));
+			checkVanillaWorkstationNavigation(level, worker, origin, source, c.now());
 			check(JobManager.continueConstructionHaul(c), "a non-porter resumes its real reserved cargo without needing a crew assignment");
+			BlockPos stuck = worker.blockPosition();
+			long retryBase = c.now();
+			c.st().noteConstructionStandMiss(level, origin, stuck, 0, retryBase);
+			check(c.st().waitsForConstructionStand(level, origin, stuck, 0, retryBase + 63)
+				&& !c.st().waitsForConstructionStand(level, origin, stuck, 0, retryBase + 64)
+				&& !c.st().waitsForConstructionStand(level, origin, stuck, 0, retryBase - 1),
+				"an unchanged failed cargo stand is briefly deferred, then retried even if the actor has not moved");
+			check(!c.st().waitsForConstructionStand(level, origin, stuck.east(), 0, retryBase + 1)
+				&& !c.st().waitsForConstructionStand(level, origin.east(), stuck, 0, retryBase + 1)
+				&& !c.st().waitsForConstructionStand(level, origin, stuck, 1, retryBase + 1),
+				"walking out of the trap, a different project, or a cursor change lifts the negative stand memo immediately");
+			c.st().clearConstructionStandMiss();
 			var delivered = data.buildProject(origin).orElseThrow();
 			int siteCount = delivered.siteStock().stream().filter(stack -> stack.is(Items.OAK_PLANKS)).mapToInt(ItemStack::getCount).sum();
 			check(siteCount == 6 && worker.getInventory().isEmpty() && delivered.step() == 0 && level.getBlockState(origin).isAir(),
@@ -456,7 +620,106 @@ public final class BuildHaulChecks {
 				&& data.buildProject(origin).isEmpty() && data.farms == completedFields + 1
 				&& worker.getInventory().isEmpty() && chest.getItem(1).isEmpty(),
 				"the final paid fence completes the field without leaving a duplicate in storage or inventory");
-			return 9;
+			// A source ID persisted in an approach or paid-load marker is not a permanent storage permission.
+			BlockPos former = bell.offset(-7, 0, 3), left = bell.offset(5, 0, 5), right = left.east();
+			level.setBlock(former, Blocks.BARREL.defaultBlockState(), 2);
+			var chestState = Blocks.CHEST.defaultBlockState().setValue(ChestBlock.FACING, Direction.NORTH);
+			level.setBlock(left, chestState.setValue(ChestBlock.TYPE, ChestType.LEFT), 2 | 16 | 32);
+			level.setBlock(right, chestState.setValue(ChestBlock.TYPE, ChestType.RIGHT), 2 | 16 | 32);
+			Container formerStore = Lager.publicContainerAt(level, former);
+			Container fallback = Lager.publicContainerAt(level, right);
+			check(formerStore != null && fallback != null && fallback.getContainerSize() == 54,
+				"authorization fixture uses a real former barrel and double warehouse chest");
+			data.chest = Optional.empty();
+			data.extra.lagerChests.add(former);
+			data.extra.lagerChests.add(right); // a compatible old-save alias, not a canonical registration
+			formerStore.setItem(0, new ItemStack(Items.SPRUCE_FENCE, 2));
+			worker.setPos(former.getX() + 1.5, former.getY(), former.getZ() + 0.5);
+			JobState route = new JobState();
+			route.buildHaulProject = origin;
+			route.buildHaulSource = former;
+			route.buildHaulItemId = "minecraft:spruce_fence";
+			Ctx authorized = new Ctx(level, worker, route, c.mem(), ref, c.now());
+			check(BuildHaul.selectsSourceForCheck(authorized, List.of("minecraft:spruce_fence#1"), former, Items.SPRUCE_FENCE),
+				"the cached source was originally an authorized public warehouse");
+			data.extra.lagerChests.remove(former);
+			SimpleContainer authorizedCargo = new SimpleContainer(4);
+			check(Lager.publicStorageAt(level, former)
+				&& !BuildHaul.tick(authorized, origin, origin, List.of("minecraft:spruce_fence#1"), true, authorizedCargo)
+				&& formerStore.getItem(0).getCount() == 2 && worker.getInventory().isEmpty(),
+				"an unmarked but deregistered warehouse cannot be debited through a stale cached pickup");
+			fallback.setItem(0, new ItemStack(Items.SPRUCE_FENCE, 1));
+			worker.setPos(left.getX() + 0.5, left.getY(), left.getZ() + 1.5);
+			check(BuildHaul.tick(authorized, origin, origin, List.of("minecraft:spruce_fence#1"), true, authorizedCargo)
+				&& formerStore.getItem(0).getCount() == 2 && fallback.getItem(0).isEmpty()
+				&& JobUtil.count(worker.getInventory(), BuildHaul::isMarkedCargo) == 1,
+				"only the current public warehouse is debited when the centre is unavailable");
+			worker.getInventory().clearContent();
+			var offered = new ItemStack(Items.OAK_PLANKS, 4);
+			check(BuildHaul.returnToPublicStorage(level, ref, former, offered).isEmpty()
+				&& JobUtil.count(formerStore, stack -> stack.is(Items.OAK_PLANKS)) == 0
+				&& JobUtil.count(fallback, stack -> stack.is(Items.OAK_PLANKS)) == 4,
+				"the on-death refund transaction skips the stale source and credits the registered right-half alias once");
+			level.getBlockEntity(right).setAttached(VillagerPlus.OWNER, UUID.randomUUID());
+			var remaining = BuildHaul.returnToPublicStorage(level, ref, right, new ItemStack(Items.OAK_PLANKS, 3));
+			check(remaining.getCount() == 3 && JobUtil.count(fallback, stack -> stack.is(Items.OAK_PLANKS)) == 4
+				&& JobUtil.count(formerStore, stack -> stack.is(Items.OAK_PLANKS)) == 0,
+				"a privately owned half excludes the whole warehouse and returns real remainder for the normal death drop");
+			// The callback may already see a real drop for part of the same carried stack. An unresolved
+			// original village (here in another dimension) must not duplicate it or pay a local store.
+			var marked = BuildHaul.markForCheck(new ItemStack(Items.LAPIS_LAZULI, 2), authorized, origin, former);
+			var otherDimension = marked.get(DataComponents.CUSTOM_DATA).copyTag();
+			otherDimension.putString("vp_build_haul_dimension","minecraft:the_nether");
+			marked.set(DataComponents.CUSTOM_DATA,CustomData.of(otherDimension));
+			worker.getInventory().setItem(0,marked);
+			var area = worker.getBoundingBox().inflate(2.0);
+			var droppedType = net.minecraft.world.entity.item.ItemEntity.class;
+			var existingIds = level.getEntitiesOfClass(droppedType,area).stream()
+				.map(net.minecraft.world.entity.Entity::getUUID).collect(java.util.stream.Collectors.toSet());
+			var visible = new net.minecraft.world.entity.item.ItemEntity(level,worker.getX(),worker.getY()+.5,worker.getZ(),
+				marked.copyWithCount(1));
+			check(level.addFreshEntity(visible), "death settlement pre-existing drop is a real entity");
+			try {
+				BuildHaul.settleDeadCarrier(level,worker);
+				var drops = level.getEntitiesOfClass(droppedType,area,drop->!existingIds.contains(drop.getUUID()));
+				check(worker.getInventory().isEmpty() && drops.stream().allMatch(drop->drop.getItem().is(Items.LAPIS_LAZULI)
+						&& !BuildHaul.isMarkedCargo(drop.getItem())) && drops.stream().mapToInt(drop->drop.getItem().getCount()).sum()==2
+						&& JobUtil.count(fallback,stack->stack.is(Items.LAPIS_LAZULI))==0,
+					"when the original village is unreachable, keep exactly the loose remainder after crediting a known carrier's existing drop");
+			} finally {
+				level.getEntitiesOfClass(droppedType,area,drop->!existingIds.contains(drop.getUUID()))
+					.forEach(net.minecraft.world.entity.Entity::discard);
+			}
+			// Exercise the real Fabric death hook as well as the pre-drop accounting unit above.
+			level.getBlockEntity(right).removeAttached(VillagerPlus.OWNER);
+			var casualty = EntityTypes.VILLAGER.create(level, EntitySpawnReason.COMMAND);
+			check(casualty!=null,"native death fixture creates a carrier");
+			casualty.setPos(left.getX()+0.5,left.getY(),left.getZ()+2.5);
+			casualty.setNoAi(true);
+			casualty.addTag("vp090_fixture");
+			var deathArea=casualty.getBoundingBox().inflate(2);
+			var beforeDeath=level.getEntitiesOfClass(droppedType,deathArea).stream()
+				.map(net.minecraft.world.entity.Entity::getUUID).collect(java.util.stream.Collectors.toSet());
+			try {
+				check(level.addFreshEntity(casualty),"native death fixture carrier is registered");
+				var casualtyCtx=new Ctx(level,casualty,new JobState(),casualty.getAttachedOrCreate(VillagerPlus.MEMORY),ref,c.now());
+				casualty.getInventory().setItem(0,BuildHaul.markForCheck(new ItemStack(Items.GOLD_INGOT,3),casualtyCtx,origin,former));
+				boolean damage=casualty.hurtServer(level,level.damageSources().generic(),1000.0F);
+				var real=level.getEntitiesOfClass(droppedType,deathArea,drop->!beforeDeath.contains(drop.getUUID())&&drop.getItem().is(Items.GOLD_INGOT));
+				int loose=real.stream().mapToInt(drop->drop.getItem().getCount()).sum();
+				int paid=JobUtil.count(fallback,stack->stack.is(Items.GOLD_INGOT));
+				check(damage&&!casualty.isAlive()&&paid+loose==3
+						&& real.stream().noneMatch(drop->BuildHaul.isMarkedCargo(drop.getItem()))
+						&& JobUtil.count(casualty.getInventory(),BuildHaul::isMarkedCargo)==0
+						&& JobUtil.count(formerStore,stack->stack.is(Items.GOLD_INGOT))==0,
+					"actual death callback conserves the reserved load, excludes stale source and removes only route markers");
+				System.out.println("VP_G02_NATIVE_DEATH_REFUND stored="+paid+" loose="+loose+" stale=0");
+			} finally {
+				casualty.discard();
+				level.getEntitiesOfClass(droppedType,deathArea,drop->!beforeDeath.contains(drop.getUUID())&&drop.getItem().is(Items.GOLD_INGOT))
+					.forEach(net.minecraft.world.entity.Entity::discard);
+			}
+			return 25;
 		} catch (ReflectiveOperationException failure) {
 			throw new IllegalStateException("cargo continuation step fixture unavailable", failure);
 		} finally {
@@ -467,14 +730,22 @@ public final class BuildHaulChecks {
 		}
 	}
 
+	/** Real unmodified collider ray used only to prove fixture layout. */
+	private static BlockPos pickupCollider(Ctx c, BlockPos barrel) {
+		var hit = c.level().clip(new net.minecraft.world.level.ClipContext(c.v().getEyePosition(),
+			net.minecraft.world.phys.Vec3.atCenterOf(barrel), net.minecraft.world.level.ClipContext.Block.COLLIDER,
+			net.minecraft.world.level.ClipContext.Fluid.NONE, c.v()));
+		return hit.getType() == net.minecraft.world.phys.HitResult.Type.BLOCK ? hit.getBlockPos() : null;
+	}
+
 	private static BlockPos emptyStorageFixturePos(ServerLevel level, BlockPos bell) {
 		for (int y = 5; y <= 20; y++) {
 			for (int dx = -6; dx <= 6; dx++) {
 				for (int dz = -6; dz <= 6; dz++) {
 					BlockPos pos = bell.offset(dx, y, dz);
-					if (level.hasChunkAt(pos) && level.getBlockState(pos).isAir() && level.getBlockEntity(pos) == null) {
-						return pos.immutable();
-					}
+					if (List.of(pos, pos.east(), pos.east().above(), pos.east(2), pos.east(2).above(),
+						pos.east(2).below()).stream().allMatch(cell -> de.villagerplus.world.LoadedColumns.ready(level, cell)
+							&& level.getBlockState(cell).isAir() && level.getBlockEntity(cell) == null)) return pos.immutable();
 				}
 			}
 		}

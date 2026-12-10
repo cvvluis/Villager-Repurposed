@@ -35,7 +35,7 @@ public final class TemplateLibraryChecks {
 
 	public static int run() {
 		checks = 0;
-		String[] types = {"dorfmitte", "gildenhaus_gross", "haus_klein", "lagerhaus", "lagerhaus_v2", "marktplatz", "rathaus", "schmiede_mittel"};
+		String[] types = {"dorfmitte", "gildenhaus_gross", "haus_klein", "lagerhaus", "lagerhaus_v2", "lagerhaus_v3", "marktplatz", "rathaus", "schmiede_mittel"};
 		String[] families = {"desert", "plains", "taiga"};
 		for (String type : types) {
 			HouseTemplate shape = null;
@@ -44,7 +44,7 @@ public final class TemplateLibraryChecks {
 				check(t != null, type + "_" + family + " lesbar");
 				List<Step> steps = t.steps(new BlockPos(100, 64, 100), Direction.SOUTH, 100, false, b -> b, false);
 				check(!steps.isEmpty(), type + "_" + family + " hat Schritte");
-				if (type.startsWith("lagerhaus")) {
+				if (type.equals("lagerhaus") || type.equals("lagerhaus_v2")) {
 					HouseTemplate.Bounds bounds = t.bounds(Direction.SOUTH, false);
 					check(bounds.maxX() - bounds.minX() + 1 >= 12 && bounds.maxZ() - bounds.minZ() + 1 >= 9
 						&& bounds.maxY() >= 6, type + "_" + family + " ist ein vollwertiges Lagerhaus-Grundriss-NBT");
@@ -104,6 +104,26 @@ public final class TemplateLibraryChecks {
 			check(warehouse.stream().filter(step -> step.item() == Items.BARREL && step.cost() == 1).count() >= 4,
 				"warehouse " + family + " has paid storage barrels");
 		}
+		for (String family : families) {
+			HouseTemplate t = TemplateLibrary.get("lagerhaus_v3", family);
+			for (Direction dir : Direction.Plane.HORIZONTAL) for (boolean mirror : new boolean[]{false, true}) {
+				List<Step> shape = t.steps(origin, dir, 100, mirror, b -> b, false);
+				HouseTemplate.Bounds bounds = t.bounds(dir, mirror);
+				check(bounds.maxX() - bounds.minX() + 1 <= 13 && bounds.maxZ() - bounds.minZ() + 1 <= 13
+					&& bounds.maxY() <= 7 && shape.size() < 500,
+					"v3 is a shorter compact warehouse, not the legacy stock hall " + family + " " + dir);
+				Map<BlockPos, Step> planned = new HashMap<>();
+				for (Step step : shape) planned.put(step.pos(), step);
+				List<Step> barrels = shape.stream().filter(step -> step.item() == Items.BARREL).toList();
+				check(barrels.size() >= 6 && barrels.size() <= 8 && barrels.stream().allMatch(barrel -> {
+					Direction facing = barrel.make().apply(Blocks.BARREL).getValue(net.minecraft.world.level.block.BarrelBlock.FACING);
+					BlockPos stand = barrel.pos().relative(facing);
+					return facing.getAxis().isHorizontal() && barrel.cost() == 1 && barrel.pos().getY() == origin.getY()
+						&& !planned.containsKey(stand) && !planned.containsKey(stand.above()) && planned.containsKey(stand.below());
+				}), "v3 pays for each floor-level barrel and leaves a standing space at its face " + family + " " + dir);
+				check(shape.stream().noneMatch(step -> step.item() == Items.CHEST), "v3 storage does not add a chest in the aisle");
+			}
+		}
 		localPalettes(origin, families);
 		villageTemplates();
 		return checks;
@@ -113,6 +133,51 @@ public final class TemplateLibraryChecks {
 		return new Palette(Blocks.ACACIA_PLANKS, Blocks.STONE_BRICKS, Blocks.BIRCH_LOG, Blocks.ANDESITE,
 			Blocks.DARK_OAK_PLANKS, Blocks.DARK_OAK_STAIRS, Blocks.DARK_OAK_SLAB, Blocks.GLASS_PANE,
 			Blocks.BIRCH_PLANKS, Blocks.BIRCH_DOOR, Blocks.BIRCH_FENCE);
+	}
+
+	private static void savannaMasonry(BlockPos origin) {
+		var desert = Identifier.withDefaultNamespace("desert");
+		var badlands = Identifier.withDefaultNamespace("badlands");
+		var savanna = Identifier.withDefaultNamespace("savanna");
+		var palette = localPalette();
+		var plinth = BlockPos.ZERO;
+		check(TemplatePalette.warehouseV3Material(plinth, Blocks.SANDSTONE, palette, desert) == Blocks.SANDSTONE
+			&& TemplatePalette.warehouseV3Material(plinth, Blocks.SANDSTONE, palette, badlands) == Blocks.SANDSTONE,
+			"desert and badlands retain their sandstone masonry");
+		check(TemplatePalette.warehouseV3Material(plinth, Blocks.SANDSTONE, palette, savanna) == Blocks.COBBLESTONE
+			&& TemplatePalette.warehouseV3Material(plinth, Blocks.SANDSTONE, palette, Identifier.withDefaultNamespace("savanna_plateau")) == Blocks.COBBLESTONE
+			&& TemplatePalette.warehouseV3Material(plinth, Blocks.SANDSTONE, palette, Identifier.withDefaultNamespace("windswept_savanna")) == Blocks.COBBLESTONE,
+			"only native savanna variants map exact V3 masonry to paid local cobblestone");
+		check(TemplatePalette.material(plinth, Blocks.SANDSTONE, palette, savanna, false) == Blocks.SANDSTONE
+			&& TemplatePalette.warehouseV3Material(plinth.below(), Blocks.SANDSTONE, palette, savanna) == Blocks.ANDESITE,
+			"ordinary non-V3 work and the V3 footprint floor retain their existing rules");
+
+		var hall = TemplateLibrary.get("lagerhaus_v3", "desert");
+		var design = Builder.designForPlan(Blueprints.STORAGE, Builder.newPlanVariant(Blueprints.STORAGE, 0x1234L));
+		for (Direction dir : Direction.Plane.HORIZONTAL) for (boolean mirror : new boolean[]{false, true}) {
+			List<Step> original = hall.steps(origin, dir, 100, mirror,
+				(pos, block) -> TemplatePalette.warehouseV3Material(pos, block, palette, desert), true);
+			List<Step> updated = hall.steps(origin, dir, 100, mirror,
+				(pos, block) -> TemplatePalette.warehouseV3Material(pos, block, palette, savanna), true);
+			check(original.size() == updated.size() && original.stream().anyMatch(step -> step.item() == Items.SANDSTONE)
+				&& java.util.stream.IntStream.range(0, original.size()).allMatch(i -> {
+					var a = original.get(i);
+					var b = updated.get(i);
+					var expected = a.item() == Items.SANDSTONE ? Items.COBBLESTONE : a.item();
+					return a.pos().equals(b.pos()) && a.cost() == b.cost() && a.free() == b.free()
+						&& a.optional() == b.optional() && java.util.Objects.equals(a.linkedTo(), b.linkedTo()) && b.item() == expected;
+				}), "savanna keeps exact cursor and cost for every rotation, including all paid barrel steps");
+			var oldOrdered = ConstructionSite.order(original, origin, design, palette);
+			var newOrdered = ConstructionSite.order(updated, origin, design, palette);
+			check(oldOrdered.stream().map(Step::pos).toList().equals(newOrdered.stream().map(Step::pos).toList())
+				&& ConstructionSite.phaseEnds(oldOrdered, origin, design, palette)
+					.equals(ConstructionSite.phaseEnds(newOrdered, origin, design, palette)),
+				"saved phased work keeps the same target at every persisted cursor");
+		}
+		var building = new Built("storage", origin, Direction.SOUTH.get2DDataValue(), 0, List.of());
+		var paidCobble = Step.block(origin, Blocks.COBBLESTONE);
+		check(Builder.repairDamageForCheck(building,List.of(paidCobble), pos -> Blocks.SANDSTONE.defaultBlockState()).damaged().isEmpty(),
+			"existing sound sandstone is never replaced during maintenance");
 	}
 
 	private static void localPalettes(BlockPos origin, String[] families) {
@@ -225,6 +290,7 @@ public final class TemplateLibraryChecks {
 	/** The plan path in a real village: new houses take the template, it survives a restart, older plans keep their design. */
 	public static int runBuild(net.minecraft.server.level.ServerLevel level, de.villagerplus.village.VillageRef ref) {
 		checks = 0;
+		savannaMasonry(new BlockPos(100, 64, 100));
 		var d = ref.data();
 		BlockPos fresh = ref.bell().offset(24, 0, 0);
 		BlockPos older = ref.bell().offset(-24, 0, 0);
@@ -338,8 +404,11 @@ public final class TemplateLibraryChecks {
 			"reusing a small/storage origin for a large house replaces its old positive marker and persists the village template");
 		Builder.markStorageTemplatePlan(ref, reused);
 		List<Long> reusedStorageMarkers = ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, List.<Long>of());
-		check(!reusedStorageMarkers.contains(reused.asLong()) && reusedStorageMarkers.contains(~reused.asLong()),
-			"reusing a large-house origin for storage clears the stale village-template marker");
+		check(!reusedStorageMarkers.contains(reused.asLong()) && !reusedStorageMarkers.contains(~reused.asLong())
+			&& Builder.storageTemplateV3(ref, reused),
+			"reusing a large-house origin for v3 storage clears both legacy markers");
+		Builder.markTemplatePlan(ref, reused, tallDesign);
+		check(!Builder.storageTemplateV3(ref, reused), "reusing a v3 warehouse origin for a house clears the warehouse marker");
 		ref.bellEntity().setAttached(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, savedMarkers);
 
 		// New storage plans opt into the shipped warehouse NBT. Unmarked saves retain their exact Architect cursor shape.
@@ -378,23 +447,20 @@ public final class TemplateLibraryChecks {
 		List<Step> v1Storage = Builder.stepsForCheck(level, ref, newStorage, Direction.SOUTH);
 		check(v1Storage != null && v1Storage.size() > 0, "positive legacy warehouse marker loads v1");
 		Builder.forgetStepsForCheck(newStorage);
-		Builder.markStorageTemplatePlan(ref, newStorage);
-		List<Step> storagePreview = Builder.storageTemplatePreviewForCheck(level, ref, newStorage, Direction.SOUTH);
+		ref.bellEntity().setAttached(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, List.of(~newStorage.asLong()));
 		Builder.forgetStepsForCheck(newStorage);
 		List<Step> firstStorage = Builder.stepsForCheck(level, ref, newStorage, Direction.SOUTH);
 		List<Step> storageChests = firstStorage == null ? List.of()
 			: firstStorage.stream().filter(step -> step.item() == Items.CHEST).toList();
 		check(ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, List.<Long>of()).contains(~newStorage.asLong())
-			&& samePlan(storagePreview, firstStorage) && storageChests.size() == 1 && storageChests.getFirst().cost() == 1
+			&& firstStorage != null && !samePlan(v1Storage, firstStorage) && storageChests.size() == 1 && storageChests.getFirst().cost() == 1
 			&& storageChests.getFirst().make().apply(Blocks.CHEST).getValue(ChestBlock.FACING) == Direction.SOUTH
 			&& firstStorage.stream().anyMatch(step -> Math.abs(step.pos().getX() - newStorage.getX()) > legacyStorageDesign.half()
 				|| Math.abs(step.pos().getZ() - newStorage.getZ()) > legacyStorageDesign.half()),
-			"neues Lager nutzt die groessere NBT-Form mit einer separat bezahlten, funktionsfaehigen Kiste"
+			"komplementmarkiertes v2-Lager behaelt die groessere NBT-Form mit separat bezahlter Kiste"
 				+ " [marked=" + ref.bellEntity().getAttachedOrElse(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, List.<Long>of()).contains(~newStorage.asLong())
-				+ ",preview=" + (storagePreview == null ? -1 : storagePreview.size()) + ",built=" + (firstStorage == null ? -1 : firstStorage.size())
-				+ ",same=" + samePlan(storagePreview, firstStorage) + ",chests=" + storageChests.size()
+				+ ",built=" + (firstStorage == null ? -1 : firstStorage.size()) + ",chests=" + storageChests.size()
 				+ ",facing=" + (storageChests.isEmpty() ? "missing" : storageChests.getFirst().make().apply(Blocks.CHEST).getValue(ChestBlock.FACING))
-				+ ",diff=" + firstDifference(storagePreview, firstStorage)
 				+ ",outside=" + (firstStorage != null && firstStorage.stream().anyMatch(step -> Math.abs(step.pos().getX() - newStorage.getX()) > legacyStorageDesign.half()
 					|| Math.abs(step.pos().getZ() - newStorage.getZ()) > legacyStorageDesign.half())) + "]");
 		Builder.forgetStepsForCheck(newStorage);
@@ -449,8 +515,57 @@ public final class TemplateLibraryChecks {
 		d.planOrigin = priorOrigin;
 		d.planSource = priorSource;
 		ref.bellEntity().setAttached(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, savedMarkers);
+		checkStorageV3(level, ref, newStorage, storageVariant, firstStorage);
 		persistedTemplatePalette(level, ref, fresh, newStorage);
 		return checks;
+	}
+
+	private static void checkStorageV3(ServerLevel level, VillageRef ref, BlockPos origin, int variant, List<Step> v2) {
+		var d = ref.data();
+		var savedMarker = ref.bellEntity().getAttached(de.villagerplus.VillagerPlus.WAREHOUSE_V3_PLANS);
+		var oldMarkers = ref.bellEntity().getAttached(de.villagerplus.VillagerPlus.TEMPLATE_PLANS);
+		var oldOrigin = d.planOrigin;
+		var oldSource = d.planSource;
+		int oldStep = d.planStep, oldDir = d.planDir, oldVariant = d.planVariant;
+		String oldType = d.planType;
+		try {
+			Direction dir = Direction.SOUTH;
+			List<Step> preview = Builder.storageTemplatePreviewForCheck(level, ref, origin, dir);
+			check(preview != null && preview.size() < v2.size() && !Builder.storageTemplateV3(ref, origin),
+				"new warehouse previews the smaller v3 without saving the unaccepted candidate");
+			Builder.markStorageTemplatePlan(ref, origin);
+			check(Builder.storageTemplateV3(ref, origin), "new warehouse records its exact v3 shape");
+			var attachment = de.villagerplus.VillagerPlus.WAREHOUSE_V3_PLANS;
+			var codec = BlockPos.CODEC.listOf();
+			var ops = com.mojang.serialization.JsonOps.INSTANCE;
+			var encoded = codec.encodeStart(ops, ref.bellEntity().getAttached(attachment)).getOrThrow();
+			ref.bellEntity().setAttached(attachment, codec.parse(ops, encoded).getOrThrow());
+			d.planType = Blueprints.STORAGE;
+			d.planVariant = variant;
+			d.planOrigin = java.util.Optional.of(origin);
+			d.planSource = java.util.Optional.empty();
+			d.planDir = dir.get2DDataValue();
+			d.planStep = 40;
+			Builder.forgetStepsForCheck(origin);
+			List<Step> resumed = Builder.stepsForCheck(level, ref, origin, dir);
+			Built building = new Built(Blueprints.STORAGE, origin, dir.get2DDataValue(), variant, List.of());
+			List<Step> repair = Builder.stepsOfBuilt(level, ref, building, null);
+			check(samePlan(preview, resumed) && repair.size() == resumed.size()
+				&& repair.stream().map(Step::pos).toList().equals(resumed.stream().map(Step::pos).toList())
+				&& resumed.stream().anyMatch(step -> step.item() == Items.BARREL && step.cost() == 1)
+				&& resumed.stream().noneMatch(step -> step.item() == Items.CHEST),
+				"v3 preview, persisted part-built plan and repair share the same paid barrel footprint");
+		} finally {
+			ref.bellEntity().setAttached(de.villagerplus.VillagerPlus.WAREHOUSE_V3_PLANS, savedMarker);
+			ref.bellEntity().setAttached(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, oldMarkers);
+			d.planOrigin = oldOrigin;
+			d.planSource = oldSource;
+			d.planStep = oldStep;
+			d.planDir = oldDir;
+			d.planType = oldType;
+			d.planVariant = oldVariant;
+			Builder.forgetStepsForCheck(origin);
+		}
 	}
 
 	private static void persistedTemplatePalette(net.minecraft.server.level.ServerLevel level,
@@ -458,6 +573,7 @@ public final class TemplateLibraryChecks {
 		var data = ref.data();
 		var savedConstruction = ref.bellEntity().getAttached(de.villagerplus.VillagerPlus.CONSTRUCTION);
 		var savedMarkers = ref.bellEntity().getAttached(de.villagerplus.VillagerPlus.TEMPLATE_PLANS);
+		var savedWarehouses = ref.bellEntity().getAttached(de.villagerplus.VillagerPlus.WAREHOUSE_V3_PLANS);
 		String savedType = data.planType;
 		int savedVariant = data.planVariant, savedDir = data.planDir, savedStep = data.planStep;
 		var savedOrigin = data.planOrigin;
@@ -490,7 +606,7 @@ public final class TemplateLibraryChecks {
 				data.planStep = 40;
 				Builder.forgetStepsForCheck(origin);
 				List<Step> resumed = Builder.stepsForCheck(level, ref, origin, dir);
-				check(initial != null && initial.stream().anyMatch(step -> step.item() == Items.BIRCH_DOOR)
+				check(initial != null && initial.stream().anyMatch(step -> step.item() == (warehouse ? Items.BARREL : Items.BIRCH_DOOR))
 					&& initial.stream().anyMatch(step -> step.item() == Items.ACACIA_PLANKS)
 					&& samePlan(initial, resumed)
 					&& TemplatePalette.saved(decoded.paletteIds()).equals(local),
@@ -499,7 +615,7 @@ public final class TemplateLibraryChecks {
 				Built decodedBuilt = Built.CODEC.parse(ops, Built.CODEC.encodeStart(ops, built).getOrThrow()).getOrThrow();
 				List<Step> completed = Builder.stepsOfBuilt(level, ref, decodedBuilt, null);
 				check(completed.stream().map(Step::pos).toList().equals(initial.stream().map(Step::pos).toList())
-					&& completed.stream().anyMatch(step -> step.item() == Items.BIRCH_DOOR)
+					&& completed.stream().anyMatch(step -> step.item() == (warehouse ? Items.BARREL : Items.BIRCH_DOOR))
 					&& completed.stream().anyMatch(step -> step.item() == Items.ACACIA_PLANKS),
 					type + " reconstructs completed buildings with the same NBT palette");
 			}
@@ -512,6 +628,7 @@ public final class TemplateLibraryChecks {
 			data.planSource = savedSource;
 			ref.bellEntity().setAttached(de.villagerplus.VillagerPlus.CONSTRUCTION, savedConstruction);
 			ref.bellEntity().setAttached(de.villagerplus.VillagerPlus.TEMPLATE_PLANS, savedMarkers);
+			ref.bellEntity().setAttached(de.villagerplus.VillagerPlus.WAREHOUSE_V3_PLANS, savedWarehouses);
 			Builder.forgetStepsForCheck(house);
 			Builder.forgetStepsForCheck(storage);
 		}
@@ -543,7 +660,7 @@ public final class TemplateLibraryChecks {
 				Optional.empty(), Optional.empty(), Optional.empty(), true, false);
 			data.putBuildProject(project);
 			data.planStep = project.step();
-			Builder.forgetStepsForCheck(storage.origin());
+			Builder.forgetRepairForCheck(storage.origin());
 			List<Step> resumed = Builder.stepsForCheck(level, ref, storage.origin(), Direction.from2DDataValue(storage.dir()));
 			check(resumed != null && data.planStep == 0 && resumed.size() == stillMissing.size()
 				&& resumed.stream().map(Step::pos).collect(java.util.stream.Collectors.toSet()).equals(stillMissing),
@@ -552,7 +669,7 @@ public final class TemplateLibraryChecks {
 			for (var original : oldStates.entrySet()) level.setBlock(original.getKey(), original.getValue(), 2);
 			data.removeBuildProject(storage.origin());
 			ref.bellEntity().setAttached(VillagerPlus.BUILDINGS, savedBuildings);
-			Builder.forgetStepsForCheck(storage.origin());
+			Builder.forgetRepairForCheck(storage.origin());
 		}
 	}
 

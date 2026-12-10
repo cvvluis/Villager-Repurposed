@@ -396,6 +396,7 @@ public final class StatusCommand {
 		}
 
 		dispatcher.register(Commands.literal("villagerplus")
+			.then(de.villagerplus.village.LagerCommand.command())
 
 			.then(Commands.literal("tafel").executes(ctx -> tafel(ctx.getSource(), "uebersicht"))
 

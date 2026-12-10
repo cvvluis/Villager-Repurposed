@@ -5,6 +5,7 @@ import de.villagerplus.VillagerPlus;
 import de.villagerplus.job.JobManager;
 import java.text.NumberFormat;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -104,22 +105,33 @@ public final class VillagerInfo {
 	}
 
 	private static Map<String, Long> publicStock(ServerLevel level, VillageRef ref, Set<String> requestedIds) {
-		Map<String, Long> stock = new TreeMap<>();
-		List<Container> storage = Balance.storage(level, ref);
+		return countRequestedStock(Balance.storage(level, ref), requestedIds);
+	}
+
+	/** One pass over public slots regardless of the number of active build materials. */
+	static Map<String, Long> countRequestedStock(List<Container> storage, Set<String> requestedIds) {
+		Map<String, Item> requested = new HashMap<>();
+		Map<Item, Long> totals = new HashMap<>();
 		for (String id : requestedIds) {
 			var identifier = net.minecraft.resources.Identifier.tryParse(id);
 			Item item = identifier == null ? null : net.minecraft.core.registries.BuiltInRegistries.ITEM.getOptional(identifier).orElse(null);
 			if (item == null) continue;
-			long count = 0;
-			for (Container box : storage) {
-				for (int slot = 0; slot < box.getContainerSize(); slot++) {
-					ItemStack stack = box.getItem(slot);
-					if (!stack.is(item)) continue;
-					count = saturatingAdd(count, stack.getCount());
-				}
-			}
-			if (count > 0) stock.put(id, count);
+			requested.put(id, item);
+			totals.put(item, 0L);
 		}
+		if (totals.isEmpty()) return Map.of();
+		for (Container box : storage) {
+			for (int slot = 0, size = box.getContainerSize(); slot < size; slot++) {
+				ItemStack stack = box.getItem(slot);
+				if (!stack.isEmpty()) totals.computeIfPresent(stack.getItem(),
+					(item, before) -> saturatingAdd(before, stack.getCount()));
+			}
+		}
+		Map<String, Long> stock = new TreeMap<>();
+		requested.forEach((id, item) -> {
+			long count = totals.get(item);
+			if (count > 0) stock.put(id, count);
+		});
 		return stock;
 	}
 

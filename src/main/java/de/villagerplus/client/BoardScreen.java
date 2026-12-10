@@ -5,6 +5,9 @@ import de.villagerplus.net.NetworkAction;
 import de.villagerplus.net.NetworkActionResult;
 import de.villagerplus.net.BoardData;
 import de.villagerplus.net.BoardRequest;
+import de.villagerplus.net.BuildingAction;
+import de.villagerplus.net.CityTeleport;
+import net.minecraft.core.BlockPos;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.HashMap;
@@ -76,6 +79,7 @@ public class BoardScreen extends Screen {
 	private int tab;
 	private int scroll;
 	private String neighborNotice;
+	private boolean neighborResultNotice;
 	private int left;
 	private int top;
 	private float uiScale = 1.0F;
@@ -90,8 +94,22 @@ public class BoardScreen extends Screen {
 	private int pendingNetworkActionRequestId;
 	private int pendingNetworkActionTicks;
 	private String pendingNetworkAction;
+	private UUID cityTeleportTicket;
+	private int cityTeleportPendingTicks;
+	private Button cityTeleportButton;
 	private int category;
-	public static List<String> stockRows = List.of();
+	private static List<String> stockRows = List.of();
+	private static java.util.Map<String, String> usableToolStock = java.util.Map.of();
+
+	static void updateStockRows(de.villagerplus.net.StockPolicyData payload) {
+		stockRows = payload.rows();
+		usableToolStock = java.util.Map.of();
+	}
+
+	static void updateStockRows(de.villagerplus.net.StockPolicyDataV2 payload) {
+		stockRows = payload.rows();
+		usableToolStock = payload.usableToolCounts();
+	}
 	private String stockItem = "", stockType = "material";
 	private int stockCategory;
 	private StockSlider stockSlider;
@@ -100,8 +118,28 @@ public class BoardScreen extends Screen {
 	private static final String[] STOCK_NAMES = {"gui.villagerplus.board_stock_material", "gui.villagerplus.board_stock_food", "gui.villagerplus.board_stock_tools"};
 	private int person = -1;
 	private Button filterCategory, filterPerson, cancelBuild, cancelVillager, renameButton, renameOk, demolishButton, zoneButton, moveButton;
-	/** Auf der Karte angeklicktes Gebaeude (Zeile aus den {@code @b}-Eintraegen), -1 = keins. */
-	private int pickedBuilding = -1;
+	/** The exact building selected on the map, independent of the order of the quota rows. */
+	private BuildingSelection pickedBuilding;
+
+	static record BuildingSelection(String type, BlockPos origin) {
+		static BlockPos originOf(String[] row) {
+			return new BlockPos(Integer.parseInt(row[3]), Integer.parseInt(row[4]), Integer.parseInt(row[5]));
+		}
+
+		int indexIn(List<String[]> rows) {
+			int index = -1;
+			boolean seenOrigin = false;
+			for (int i = 0; i < rows.size(); i++) {
+				String[] row = rows.get(i);
+				if (!originOf(row).equals(origin)) continue;
+				// The protocol sends only the origin, so any duplicate origin is ambiguous even if types differ.
+				if (seenOrigin) return -1;
+				seenOrigin = true;
+				if (row[1].equals(type)) index = i;
+			}
+			return index;
+		}
+	}
 	/** Auf der Karte ausgewaehlte benannte Markierung, falls sie kein abreißbares Gebaeude ist. */
 	private int pickedMapMarker = -1;
 	private int pickedMapMarkerCode;
@@ -129,6 +167,8 @@ public class BoardScreen extends Screen {
 	private final List<Button> networkButtons = new ArrayList<>();
 	/** Allows the client check to exercise real button callbacks without sending a fixture action to the world. */
 	private java.util.function.Consumer<NetworkAction> networkActionSender = ClientPlayNetworking::send;
+	/** Intercepts board building actions in the client contract check only. */
+	private java.util.function.Consumer<BuildingAction> buildingActionSender = ClientPlayNetworking::send;
 	/** Lets the map check exercise the actual zone drag dispatch without changing the connected world. */
 	private java.util.function.Consumer<de.villagerplus.net.SetZone> zoneActionSender = ClientPlayNetworking::send;
 	private Button approveProjectButton, mapCardButton, boardRelocateButton;
@@ -212,6 +252,10 @@ public class BoardScreen extends Screen {
 			approveProjectButton.setMessage(Component.translatable(approvalCaption));
 		}
 		if (mapCardButton != null) { mapCardButton.visible = tab == 4; mapCardButton.active = tab == 4 && pendingNetworkAction == null; }
+		if (cityTeleportButton != null) {
+			cityTeleportButton.visible = tab == 4 && cityTeleportTicket != null;
+			cityTeleportButton.active = cityTeleportButton.visible && cityTeleportPendingTicks == 0;
+		}
 		if (residentJobSlider != null) {
 			residentJobSlider.visible = tab == 1 && selected >= 0 && selected < data.residents().size();
 			residentJobSlider.active = residentJobSlider.visible;
@@ -249,6 +293,7 @@ public class BoardScreen extends Screen {
 	}
 
 	static int[] neighborActionBounds(int panelLeft, int panelTop, int index) {
+		if (index == NETWORK_ACTIONS.length) return new int[]{panelLeft + W - 51, panelTop + NEIGHBOR_ACTION_ROW_Y, 47, 18};
 		if (index < 0 || index >= NETWORK_ACTIONS.length) throw new IllegalArgumentException("Invalid neighbor action index: " + index);
 		return new int[]{panelLeft + 10 + index * 100, panelTop + NEIGHBOR_ACTION_ROW_Y, 97, 18};
 	}
@@ -277,7 +322,7 @@ public class BoardScreen extends Screen {
 	static boolean neighborControlsFit(int panelLeft, int panelTop, float scale, int screenWidth, int screenHeight) {
 		if (scale <= 0.0F) return false;
 		if (!neighborActionHitboxesDistinct(panelLeft, panelTop)) return false;
-		for (int i = 0; i < NETWORK_ACTIONS.length; i++) {
+		for (int i = 0; i <= NETWORK_ACTIONS.length; i++) {
 			if (!scaledBoundsFit(neighborActionBounds(panelLeft, panelTop, i), scale, screenWidth, screenHeight)) return false;
 		}
 		for (int i = 0; i < 4; i++) {
@@ -288,9 +333,9 @@ public class BoardScreen extends Screen {
 
 	/** Keeps each relationship action's click target separate from its siblings and the footer actions. */
 	static boolean neighborActionHitboxesDistinct(int panelLeft, int panelTop) {
-		for (int i = 0; i < NETWORK_ACTIONS.length; i++) {
+		for (int i = 0; i <= NETWORK_ACTIONS.length; i++) {
 			int[] action = neighborActionBounds(panelLeft, panelTop, i);
-			for (int j = i + 1; j < NETWORK_ACTIONS.length; j++) {
+			for (int j = i + 1; j <= NETWORK_ACTIONS.length; j++) {
 				if (boundsOverlap(action, neighborActionBounds(panelLeft, panelTop, j))) return false;
 			}
 			for (int footer = 0; footer < 4; footer++) {
@@ -350,7 +395,12 @@ public class BoardScreen extends Screen {
 			pendingNetworkAction = null;
 			pendingNetworkActionRequestId = 0;
 			pendingNetworkActionTicks = 0;
-			neighborNotice = "✕ Keine Serverantwort erhalten. Prüfe die Verbindung und versuche es erneut.";
+			setNeighborNotice("✕ Keine Serverantwort erhalten. Prüfe die Verbindung und versuche es erneut.");
+			networkVisibility();
+		}
+		if (cityTeleportPendingTicks > 0 && ++cityTeleportPendingTicks >= 280) {
+			cityTeleportPendingTicks = 0;
+			setNeighborNotice("✕ " + Component.translatable("gui.villagerplus.city_teleport_timeout").getString());
 			networkVisibility();
 		}
 		if (++liveTicks >= 40) {
@@ -369,6 +419,12 @@ public class BoardScreen extends Screen {
 	public void update(BoardData fresh) {
 		if (tab == 8 && talkRequestId > 0 && fresh.talkRequestId() != talkRequestId) return;
 		String[] selectedNeighbor = selectedNeighborRow();
+		if (!data.board().equals(fresh.board())) {
+			closeCityTeleport();
+			clearBuildingSelection();
+			selectedNeighbor = null;
+			setNeighborNotice(null);
+		}
 		this.data = fresh;
 		this.updatedAt = System.currentTimeMillis();
 		if (pickedMapMarker >= 0 && selectedMapMarkerCode() == 0) clearMapMarkerSelection();
@@ -380,12 +436,11 @@ public class BoardScreen extends Screen {
 		}
 		List<String> refreshedRelationships = relationshipRows(fresh.neighbors(), fresh.partners());
 		neighbor = neighborIndex(refreshedRelationships, selectedNeighbor);
-		if (neighbor >= 0 && neighbor < refreshedRelationships.size()) {
+		if (selectedNeighbor != null && neighbor < 0) {
+			setNeighborNotice(null);
+		} else if (!neighborResultNotice && neighbor >= 0 && neighbor < refreshedRelationships.size()) {
 			String[] row = refreshedRelationships.get(neighbor).split("\\|", -1);
-			boolean hasPending = row.length >= 15 && !row[14].isBlank();
-			if (hasPending || neighborNotice != null && neighborNotice.startsWith("⏳ ") && neighborNotice.contains("vorgemerkt")) {
-				neighborNotice = relationshipAvailabilityNotice(row, clientDimensionId());
-			}
+			setNeighborNotice(relationshipAvailabilityNotice(row, clientDimensionId()));
 		}
 		networkVisibility();
 	}
@@ -425,6 +480,10 @@ public class BoardScreen extends Screen {
 				.bounds(bounds[0], bounds[1], bounds[2], bounds[3]).build();
 			networkButtons.add(addRenderableWidget(b));
 		}
+		int[] teleportBounds = neighborActionBounds(left, top, NETWORK_ACTIONS.length);
+		cityTeleportButton = addRenderableWidget(Button.builder(Component.translatable("gui.villagerplus.city_teleport"), click -> sendCityTeleport())
+			.tooltip(net.minecraft.client.gui.components.Tooltip.create(Component.translatable("gui.villagerplus.city_teleport_help")))
+			.bounds(teleportBounds[0], teleportBounds[1], teleportBounds[2], teleportBounds[3]).build());
 		int[] approveBounds = footerButtonBounds(left, top, 0);
 		approveProjectButton = addRenderableWidget(Button.builder(Component.translatable("gui.villagerplus.board_approve_project"), click -> sendNeighborAction("approve"))
 			.bounds(approveBounds[0], approveBounds[1], approveBounds[2], approveBounds[3]).build());
@@ -462,7 +521,7 @@ public class BoardScreen extends Screen {
 		demolishButton = addRenderableWidget(Button.builder(Component.translatable("gui.villagerplus.board_demolish"), b -> {
 			String[] r = selectedBuildingRow();
 			if (r != null && !r[6].equals("1")) {
-				ClientPlayNetworking.send(new de.villagerplus.net.BuildingAction(data.board(), new net.minecraft.core.BlockPos(Integer.parseInt(r[3]), Integer.parseInt(r[4]), Integer.parseInt(r[5])), "demolish"));
+				buildingActionSender.accept(new BuildingAction(data.board(), BuildingSelection.originOf(r), BuildingAction.DEMOLISH));
 			}
 		}).bounds(left + 12, top + MAP_ACTION_ROW_Y, 86, 18).build());
 		zoneButton = addRenderableWidget(Button.builder(Component.translatable("gui.villagerplus.board_draw_zone"), b -> {
@@ -1045,9 +1104,36 @@ public class BoardScreen extends Screen {
 		return out;
 	}
 
+	/** Called on the client thread when the map rows in a refresh actually arrive. */
+	void acceptQuotaRows(List<String> rows) {
+		quota = rows;
+		networkVisibility();
+	}
+
+	private void clearBuildingSelection() {
+		pickedBuilding = null;
+		movePending = false;
+	}
+
+	private void selectBuilding(String[] row) {
+		pickedBuilding = new BuildingSelection(row[1], BuildingSelection.originOf(row));
+	}
+
+	int pickedBuildingIndex() {
+		return pickedBuildingIndex(buildingRows());
+	}
+
+	private int pickedBuildingIndex(List<String[]> rows) {
+		if (pickedBuilding == null) return -1;
+		int index = pickedBuilding.indexIn(rows);
+		if (index < 0) clearBuildingSelection();
+		return index;
+	}
+
 	private String[] selectedBuildingRow() {
-		java.util.List<String[]> rows = buildingRows();
-		return pickedBuilding >= 0 && pickedBuilding < rows.size() ? rows.get(pickedBuilding) : null;
+		List<String[]> rows = buildingRows();
+		int index = pickedBuildingIndex(rows);
+		return index < 0 ? null : rows.get(index);
 	}
 
 	private static boolean selectableMapMarker(int code) {
@@ -1204,7 +1290,7 @@ public class BoardScreen extends Screen {
 		pickedNeighborMapBell = pin.bell();
 		List<String> rows = relationshipRows(data.neighbors(), data.partners());
 		neighbor = neighborMapRelationshipIndex(rows, pin);
-		if (neighbor >= 0) neighborNotice = relationshipAvailabilityNotice(rows.get(neighbor).split("\\|", -1), clientDimensionId());
+		if (neighbor >= 0) setNeighborNotice(relationshipAvailabilityNotice(rows.get(neighbor).split("\\|", -1), clientDimensionId()));
 	}
 
 	private void clearNeighborMapPinSelection() {
@@ -1248,7 +1334,10 @@ public class BoardScreen extends Screen {
 
 	private void stock(GuiGraphicsExtractor g) {
 		label(g, "Gegenstand", left + 14, top + 72, INK);
-		label(g, "Gemeinsam / Soll", left + W - 145, top + 72, INK);
+		boolean tools = STOCK_TYPES[stockCategory].equals("tools");
+		String heading = tools
+			? Component.translatable("gui.villagerplus.board_tools_stock_heading").getString() : "Gemeinsam / Soll";
+		label(g, heading, left + W - 145, top + 72, INK);
 		List<String[]> rows = filteredStock();
 		int visible = 12; scroll = Math.min(scroll, Math.max(0, rows.size() - visible));
 		for (int i = scroll; i < Math.min(rows.size(), scroll + visible); i++) {
@@ -1258,7 +1347,9 @@ public class BoardScreen extends Screen {
 			var item = id == null ? java.util.Optional.<net.minecraft.world.item.Item>empty() : net.minecraft.core.registries.BuiltInRegistries.ITEM.getOptional(id);
 			String name = item.map(it -> new net.minecraft.world.item.ItemStack(it).getHoverName().getString()).orElse(row[0]);
 			label(g, font.plainSubstrByWidth(name, W - 175), left + 14, y, INK);
-			label(g, row[2] + " / " + (row[3].equals("-1") ? "unbegrenzt" : row[3]), left + W - 145, y, SOFT);
+			String target = row[3].equals("-1") ? "unbegrenzt" : row[3];
+			String quantity = tools ? usableToolStock.getOrDefault(row[0], "—") + " / " + row[2] + " / " + target : row[2] + " / " + target;
+			label(g, quantity, left + W - 145, y, SOFT);
 		}
 		if (rows.isEmpty()) label(g, "Noch keine Waren in dieser Lagergruppe.", left + 14, top + 90, SOFT);
 	}
@@ -1580,13 +1671,14 @@ public class BoardScreen extends Screen {
 		}
 		int[] org = mapOrigin();
 		if (org != null) {
-			java.util.List<String[]> rows = buildingRows();
+			List<String[]> rows = buildingRows();
+			int pickedIndex = pickedBuildingIndex(rows);
 			g.enableScissor(mx, my, mx + view, my + view);
 			for (int i = 0; i < rows.size(); i++) {
 				int cx = mx + mapPanX + worldToMapPixelOffset(Integer.parseInt(rows.get(i)[3]), org[0], data.cellSize(), cell);
 				int cy = my + mapPanY + worldToMapPixelOffset(Integer.parseInt(rows.get(i)[5]), org[1], data.cellSize(), cell);
 				if (cx < mx || cy < my || cx >= mx + view || cy >= my + view) continue;
-				boolean picked = i == pickedBuilding;
+				boolean picked = i == pickedIndex;
 				g.fill(cx - 1, cy - 1, cx + 1, cy + 1, picked ? 0xFFFFFFFF : 0xFFE8D08A);
 				if (picked) {
 					g.outline(cx - 5, cy - 5, 10, 10, 0xFFFFFFFF);
@@ -1826,14 +1918,18 @@ public class BoardScreen extends Screen {
 		}
 		if (tab == 0) {
 			if (movePending && event.button() == 0 && insideMap(event.x(), event.y())) {
-				int[] p = mapBlock(event.x(), event.y());
 				String[] row = selectedBuildingRow();
-				if (p != null && row != null) {
-					ClientPlayNetworking.send(new de.villagerplus.net.BuildingAction(data.board(),
-						new net.minecraft.core.BlockPos(Integer.parseInt(row[3]), Integer.parseInt(row[4]), Integer.parseInt(row[5])),
-						new net.minecraft.core.BlockPos(p[0], Integer.parseInt(row[4]), p[1]), "move"));
+				if (row != null) {
+					int[] p = mapBlock(event.x(), event.y());
+					BlockPos origin = BuildingSelection.originOf(row);
+					if (p != null) {
+						buildingActionSender.accept(new BuildingAction(data.board(), origin,
+							new BlockPos(p[0], origin.getY(), p[1]), BuildingAction.MOVE));
+					}
+					movePending = false;
+					networkVisibility();
+					return true;
 				}
-				movePending = false; networkVisibility(); return true;
 			}
 			if (zoneTool && event.button() == 0 && insideMap(event.x(), event.y())
 				&& !hasSelectableMapTarget(event.x(), event.y())) {
@@ -1879,18 +1975,19 @@ public class BoardScreen extends Screen {
 				int mapPixelY = (int)event.y() - my0 - mapPanY;
 				int mapCol = Math.floorDiv(mapPixelX, mapCell), mapRow = Math.floorDiv(mapPixelY, mapCell);
 				if (mapCol < 0 || mapRow < 0 || mapCol >= data.size() || mapRow >= data.size()) {
-					pickedBuilding = -1;
+					clearBuildingSelection();
 					clearMapMarkerSelection();
 					clearNeighborMapPinSelection();
 					networkVisibility();
 					return true;
 				}
 			NeighborMapPin neighborPin = neighborMapPinAtPointer(event.x(), event.y(), org);
+				List<String[]> rows = buildingRows();
+				int currentBuilding = pickedBuildingIndex(rows);
 				int best = -1, bestD = 49;
 				if (org != null) {
 					int wx = org[0] + mapPixelToWorldOffset(mapPixelX, data.cellSize(), mapCell);
 					int wz = org[1] + mapPixelToWorldOffset(mapPixelY, data.cellSize(), mapCell);
-					java.util.List<String[]> rows = buildingRows();
 					for (int i = 0; i < rows.size(); i++) {
 						int dx = Integer.parseInt(rows.get(i)[3]) - wx, dz = Integer.parseInt(rows.get(i)[5]) - wz;
 						int dd = dx * dx + dz * dz;
@@ -1901,25 +1998,25 @@ public class BoardScreen extends Screen {
 				if (insideMap(event.x(), event.y()) && doubleClick && markerIndex < 0 && neighborPin == null) {
 					mapCell = MAP_BASE_CELL; clampMap(); return true;
 				}
-				if (best >= 0 && neighborPin != null && pickedBuilding == best) {
-					pickedBuilding = -1;
+				if (best >= 0 && neighborPin != null && currentBuilding == best) {
+					clearBuildingSelection();
 					clearMapMarkerSelection();
 					selectNeighborMapPin(neighborPin);
-				} else if (best >= 0 && markerIndex >= 0 && pickedBuilding == best) {
-					pickedBuilding = -1;
+				} else if (best >= 0 && markerIndex >= 0 && currentBuilding == best) {
+					clearBuildingSelection();
 					clearNeighborMapPinSelection();
 					pickedMapMarker = markerIndex;
 					pickedMapMarkerCode = data.marks()[markerIndex] & 0xFF;
 				} else if (best >= 0) {
-					pickedBuilding = best;
+					selectBuilding(rows.get(best));
 					clearMapMarkerSelection();
 					clearNeighborMapPinSelection();
 				} else if (neighborPin != null) {
-					pickedBuilding = -1;
+					clearBuildingSelection();
 					clearMapMarkerSelection();
 					selectNeighborMapPin(neighborPin);
 				} else {
-					pickedBuilding = -1;
+					clearBuildingSelection();
 					clearNeighborMapPinSelection();
 					if (markerIndex >= 0) {
 						pickedMapMarker = markerIndex;
@@ -1940,7 +2037,7 @@ public class BoardScreen extends Screen {
 			List<String[]> rows = filteredStock();
 			if (index >= 0 && index < rows.size()) {
 				String[] row = rows.get(index); stockItem = row[0]; stockType = row[1];
-				stockSlider.target(row[3].equals("-1") ? Integer.parseInt(row[2]) : Integer.parseInt(row[3])); networkVisibility();
+				stockSlider.target(Integer.parseInt(de.villagerplus.net.StockPolicyData.initialTarget(row, usableToolStock))); networkVisibility();
 			}
 			return true;
 		}
@@ -1953,7 +2050,7 @@ public class BoardScreen extends Screen {
 			int row = neighborRowAt(event.x(), event.y(), left, top, scroll, rows.size());
 			if (row >= 0) {
 				neighbor = row;
-				neighborNotice = relationshipAvailabilityNotice(rows.get(row).split("\\|", -1), clientDimensionId());
+				setNeighborNotice(relationshipAvailabilityNotice(rows.get(row).split("\\|", -1), clientDimensionId()));
 				networkVisibility();
 				return true;
 			}
@@ -2360,13 +2457,19 @@ public class BoardScreen extends Screen {
 				else if (action.equals("greet")) labels.add("Gruß");
 			}
 			if (!labels.isEmpty()) return "⏳ " + name + ": " + String.join(" und ", labels)
-				+ " vorgemerkt; Abgleich bei geladener Glocke und bestätigter Rückverbindung.";
+				+ " vorgemerkt; " + (loadedReciprocalNeighbor(row) ? "wartet auf Abgleich oder Abklingzeit."
+					: "Abgleich bei geladener Glocke und bestätigter Rückverbindung.");
 		}
 		if (row.length < 7 || !"1".equals(row[6])) {
 			return "⏳ " + name + ": Route/Gruß werden dauerhaft vorgemerkt; Tausch und Gäste brauchen den geladenen Gegenort.";
 		}
 		if (row.length < 11 || !"1".equals(row[10])) return "✕ " + name + ": Rückverbindung fehlt; Zieltafel verknüpfen.";
-		return "✓ " + name + ": geladen und beidseitig verbunden; Aktionen bereit.";
+		if (row.length >= 17 && !row[16].isBlank()) return "⏳ " + name + ": Abklingzeit: " + row[16] + ".";
+		return "✓ " + name + ": geladen und beidseitig verbunden.";
+	}
+
+	private static boolean loadedReciprocalNeighbor(String[] row) {
+		return row.length >= 11 && "1".equals(row[6]) && "1".equals(row[10]);
 	}
 
 	static String caravanContactLabel(String[] fields) {
@@ -2450,7 +2553,8 @@ public class BoardScreen extends Screen {
 			return row[0] + ": Dorfaktionen und Großprojekte brauchen ein Nachbardorf in derselben Dimension.";
 		}
 		if (ACTION_GREET.equals(action) && row.length >= 15 && java.util.Arrays.asList(row[14].split(",")).contains("greet")) {
-			return row[0] + ": Ein Gruß ist bereits vorgemerkt und wartet auf die geladene Rückverbindung.";
+			return row[0] + ": Ein Gruß ist bereits vorgemerkt und wartet "
+				+ (loadedReciprocalNeighbor(row) ? "auf Abgleich oder Abklingzeit." : "auf die geladene Rückverbindung.");
 		}
 		boolean canQueueRemotely = ACTION_ROUTE.equals(action) || ACTION_GREET.equals(action);
 		if (!"approve".equals(action) && (row.length < 7 || !"1".equals(row[6])) && !canQueueRemotely) {
@@ -2533,9 +2637,15 @@ public class BoardScreen extends Screen {
 		return List.copyOf(visible);
 	}
 
+	private void setNeighborNotice(String notice) {
+		neighborNotice = notice;
+		neighborResultNotice = false;
+	}
+
 	public boolean acceptNetworkActionResult(NetworkActionResult result) {
 		if (pendingNetworkAction == null || !matchesNetworkActionResult(data.board(), pendingNetworkActionRequestId, result)) return false;
 		neighborNotice = networkActionNotice(result.success(), result.message());
+		neighborResultNotice = true;
 		pendingNetworkAction = null;
 		pendingNetworkActionRequestId = 0;
 		pendingNetworkActionTicks = 0;
@@ -2543,31 +2653,98 @@ public class BoardScreen extends Screen {
 		return true;
 	}
 
+	void acceptCityTeleport(CityTeleport.State state) {
+		if (!data.board().equals(state.board())) return;
+		if (state.status() == CityTeleport.State.READY) {
+			cityTeleportTicket = state.ticket();
+			cityTeleportPendingTicks = 0;
+		} else if (state.ticket().equals(cityTeleportTicket)) {
+			if (state.status() == CityTeleport.State.LOADING) {
+				cityTeleportPendingTicks = Math.max(1, cityTeleportPendingTicks);
+				setNeighborNotice("⏳ " + Component.translatable("gui.villagerplus.city_teleport_loading").getString());
+				networkVisibility();
+				return;
+			}
+			cityTeleportPendingTicks = 0;
+			if (state.status() == CityTeleport.State.ARRIVED) {
+				cityTeleportTicket = null;
+				onClose();
+				return;
+			}
+			String key = switch (state.status()) {
+				case CityTeleport.State.NO_LANDING -> "gui.villagerplus.city_teleport_no_landing";
+				case CityTeleport.State.LOAD_TIMEOUT -> "gui.villagerplus.city_teleport_timeout_load";
+				case CityTeleport.State.WAIT -> "gui.villagerplus.city_teleport_wait";
+				case CityTeleport.State.UNAVAILABLE -> "gui.villagerplus.city_teleport_unavailable";
+				default -> "gui.villagerplus.city_teleport_reopen";
+			};
+			if (state.status() == CityTeleport.State.REOPEN) cityTeleportTicket = null;
+			setNeighborNotice("✕ " + Component.translatable(key).getString());
+		}
+		networkVisibility();
+	}
+
+	private void sendCityTeleport() {
+		if (cityTeleportTicket == null || cityTeleportPendingTicks != 0
+			|| !ClientPlayNetworking.canSend(CityTeleport.TYPE)) return;
+		String[] row = selectedNeighborRow();
+		BlockPos destination = cityTeleportDestination(row, clientDimensionId());
+		if (destination == null) {
+			setNeighborNotice("✕ " + Component.translatable(hasNeighborIdentity(row) && !historicalRelationship(row)
+				? "gui.villagerplus.city_teleport_unavailable" : "gui.villagerplus.city_teleport_select").getString());
+			return;
+		}
+		cityTeleportPendingTicks = 1;
+		setNeighborNotice("⏳ " + Component.translatable("gui.villagerplus.city_teleport_pending").getString());
+		networkVisibility();
+		ClientPlayNetworking.send(new CityTeleport(data.board(), cityTeleportTicket, destination, false));
+	}
+
+	static BlockPos cityTeleportDestination(String[] row, String dimension) {
+		return hasNeighborIdentity(row) && !historicalRelationship(row) && row[11].equals(dimension)
+			? BlockPos.of(Long.parseLong(row[12])) : null;
+	}
+
+	private void closeCityTeleport() {
+		if (cityTeleportTicket != null && minecraft != null && minecraft.getConnection() != null
+			&& ClientPlayNetworking.canSend(CityTeleport.TYPE)) {
+			ClientPlayNetworking.send(new CityTeleport(data.board(), cityTeleportTicket, BlockPos.ZERO, true));
+		}
+		cityTeleportTicket = null;
+		cityTeleportPendingTicks = 0;
+	}
+
+	@Override
+	public void removed() {
+		closeCityTeleport();
+		super.removed();
+	}
+
 	private void sendNeighborAction(String action) {
 		String[] row = "card".equals(action) ? null : selectedNeighborRow();
 		if (pendingNetworkAction != null) {
-			neighborNotice = "Eine Dorfaktion wird noch vom Server geprüft.";
+			setNeighborNotice("Eine Dorfaktion wird noch vom Server geprüft.");
 			return;
 		}
 		String failure = row == null && !"card".equals(action) && data.neighbors().isEmpty()
 			? "Kein verknüpftes Dorf ausgewählt. Kontakte unten sind nur Historie; Dorfkarten an beiden Tafeln verwenden."
 			: neighborActionFailure(action, row, clientDimensionId());
 		if (failure != null) {
-			neighborNotice = "✕ " + failure;
+			setNeighborNotice("✕ " + failure);
 			return;
 		}
 		int requestId = nextNetworkActionRequestId(networkActionRequestSequence);
 		NetworkAction payload = neighborActionPayload(data.board(), action, "card".equals(action) ? -1 : neighbor, row, requestId);
 		if (payload == null) {
-			neighborNotice = "✕ Aktion konnte nicht zugeordnet werden. Dorftafel aktualisieren.";
+			setNeighborNotice("✕ Aktion konnte nicht zugeordnet werden. Dorftafel aktualisieren.");
 			return;
 		}
 		networkActionRequestSequence = requestId;
 		pendingNetworkActionRequestId = requestId;
 		pendingNetworkActionTicks = 0;
 		pendingNetworkAction = action;
-		neighborNotice = "⏳ " + ("card".equals(action) ? "Dorfkarte wird vorbereitet."
-			: neighborActionLabel(action) + " an " + row[0] + " wird vom Dorf geprüft.");
+		setNeighborNotice("⏳ " + ("card".equals(action) ? "Dorfkarte wird vorbereitet."
+			: neighborActionLabel(action) + " an " + row[0] + " wird vom Dorf geprüft."));
 		networkVisibility();
 		try {
 			networkActionSender.accept(payload);
@@ -2576,7 +2753,7 @@ public class BoardScreen extends Screen {
 				pendingNetworkAction = null;
 				pendingNetworkActionRequestId = 0;
 				pendingNetworkActionTicks = 0;
-				neighborNotice = "✕ Aktion konnte nicht gesendet werden. Verbindung prüfen und erneut versuchen.";
+				setNeighborNotice("✕ Aktion konnte nicht gesendet werden. Verbindung prüfen und erneut versuchen.");
 				networkVisibility();
 			}
 		}

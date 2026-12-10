@@ -2,6 +2,7 @@ package de.villagerplus.job;
 
 import de.villagerplus.VillagerPlus;
 import de.villagerplus.build.Blueprints;
+import de.villagerplus.build.PlanSupplyOrder;
 import de.villagerplus.village.Balance;
 import de.villagerplus.village.Lager;
 import de.villagerplus.village.Specials;
@@ -19,6 +20,8 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.crafting.AbstractCookingRecipe;
+import net.minecraft.world.item.crafting.CraftingInput;
+import net.minecraft.world.item.crafting.ShapedRecipe;
 import net.minecraft.world.item.crafting.RecipeHolder;
 import net.minecraft.world.item.crafting.RecipeType;
 import net.minecraft.world.item.crafting.SmeltingRecipe;
@@ -54,8 +57,8 @@ final class SmithSmelting {
 		return worker != Worker.SMITH;
 	}
 
-	/** Uses only a marked village-owned furnace next to the communal depot for the active plan's stone chain. */
-	static boolean workPlanStone(Ctx c, VillageRef ref, Container stock) {
+	/** Uses only a marked village-owned furnace next to the communal depot for paid plan-material batches. */
+	static boolean workPlanMaterials(Ctx c, VillageRef ref, Container stock) {
 		if (ref == null || stock == null) return false;
 		BlockPos depot = ref.chestPos(c.level());
 		if (depot == null || !de.villagerplus.world.LoadedColumns.ready(c.level(), depot)) return false;
@@ -66,8 +69,20 @@ final class SmithSmelting {
 		ItemStack claim = furnace.getAttached(VillagerPlus.SMITH_FURNACE);
 		if (claim == null) return false;
 		if (!claim.isEmpty()) {
-			if (!JobUtil.approach(c, pos, 3.0)) return true;
 			ItemStack output = furnace.getItem(2);
+			// A paid cobblestone batch already burning with no output has no job to dispatch.
+			// Keep its saved claim; a cold batch still gets refueled and ready output still gets collected.
+			if (ref.data().hasPlan() && claim.is(Items.STONE) && output.isEmpty()
+				&& furnace.getItem(0).is(Items.COBBLESTONE)
+				&& c.level().getBlockState(pos).getValue(net.minecraft.world.level.block.FurnaceBlock.LIT)) return false;
+			if (claim.is(Items.GLASS)) {
+				var state = c.level().getBlockState(pos);
+				if (output.isEmpty() && !furnace.getItem(0).isEmpty()
+					&& (state.getValue(net.minecraft.world.level.block.FurnaceBlock.LIT)
+						|| furnace.getItem(1).is(ItemTags.COALS))) return false;
+				var approach = RecipeCrafting.approachPaidPlanGlass(c, pos);
+				if (approach != RecipeCrafting.CraftApproach.READY) return approach == RecipeCrafting.CraftApproach.MOVING;
+			} else if (!JobUtil.approach(c, pos, 3.0)) return true;
 			if (output.isEmpty()) {
 				if (furnace.getItem(0).isEmpty()) {
 					furnace.setAttached(VillagerPlus.SMITH_FURNACE, ItemStack.EMPTY);
@@ -96,23 +111,55 @@ final class SmithSmelting {
 			int moved = deliverClaimedOutput(c.level(), ref, furnace);
 			if (moved <= 0) return false;
 			c.level().sendBlockUpdated(pos, c.level().getBlockState(pos), c.level().getBlockState(pos), 3);
-			c.setActivity("lagert planbezogene Steinverarbeitung ein");
+			c.setActivity("lagert geschmolzenes Baumaterial ein");
 			Anim.hold(c, claim.getItem());
 			JobUtil.swing(c.v());
 			c.mem().jobsDone++;
 			c.st().cooldownUntil = c.now() + 80;
 			return true;
 		}
-		if (!ref.data().hasPlan()) return false;
+		boolean wall = !ref.data().hasPlan();
+		Container inputs = wall ? ref.chest(c.level()) : stock;
+		if (inputs == null || wall && WallFunding.missingStone(c.level(), ref, inputs) <= 0) return false;
 		if (furnace.getAttached(VillagerPlus.COMMUNAL_FURNACE) != 0
 			|| !furnace.getItem(0).isEmpty() || !furnace.getItem(2).isEmpty()) return false;
-		PlanInput wanted = planInput(c.level(), ref, stock);
+		PlanInput wanted = wall ? wallStoneInput(c.level(), inputs) : planInput(c.level(), ref, stock);
 		if (wanted == null || !hasVillageStorageCapacity(c.level(), ref, wanted.output())
-			|| furnace.getItem(1).isEmpty() && count(Balance.storage(c.level(), ref), s -> s.is(ItemTags.COALS)) == 0
-			|| !JobUtil.approach(c, pos, 3.0)) return wanted != null;
-		if (!loadBatch(c.level(), furnace, stock, wanted.slot(), wanted.recipe(), Worker.SMITH)) return false;
+			|| !hasPlanMaterialFuel(c.level(), ref, furnace, wanted.output().is(Items.GLASS))) return false;
+		if (wall) {
+			if (de.villagerplus.village.ZonePolicy.blocksWork(ref, pos)
+				|| !WallFunding.unprotectedDepot(c.level(), ref, depot)) return false;
+			var approach = RecipeCrafting.approachCraftStock(c, pos);
+			if (approach != RecipeCrafting.CraftApproach.READY) return approach == RecipeCrafting.CraftApproach.MOVING;
+		} else if (wanted.output().is(Items.GLASS)) {
+			var approach = RecipeCrafting.approachPaidPlanGlass(c, pos);
+			if (approach != RecipeCrafting.CraftApproach.READY) return approach == RecipeCrafting.CraftApproach.MOVING;
+			// Re-check the physical source and the protected furnace before committing a new batch.
+			if (furnaceAt(c.level(), pos, Worker.SMITH) != furnace
+				|| furnace.getAttached(VillagerPlus.OWNER) != null || !hasPlanMaterialFuel(c.level(), ref, furnace, true)) return false;
+			inputs = ref.chest(c.level());
+			if (inputs == null || (wanted = planGlassInput(c.level(), ref, inputs)) == null) return false;
+		} else if (!JobUtil.approach(c, pos, 3.0)) return true;
+		int units = 1;
+		if (wall) {
+			// A plan, fulfilled wall shortage, changed public stock or a replaced furnace cancels before debit.
+			if (ref.data().hasPlan() || furnaceAt(c.level(), pos, Worker.SMITH) != furnace
+				|| furnace.getAttached(VillagerPlus.OWNER) != null || !hasPlanMaterialFuel(c.level(), ref, furnace)) return false;
+			inputs = ref.chest(c.level());
+			if (inputs == null) return false;
+			int missing = WallFunding.missingStone(c.level(), ref, inputs);
+			if (missing <= 0 || (wanted = wallStoneInput(c.level(), inputs)) == null) return false;
+			units = Math.min(4, Math.min(missing, inputs.getItem(wanted.slot()).getCount()));
+		} else if (wanted.output().is(Items.GLASS)) {
+			units = planGlassUnits(c.level(), ref, inputs, wanted);
+		} else if (wanted.input().is(Items.COBBLESTONE) && wanted.output().is(Items.STONE) && craftingRemainder(wanted.input()).isEmpty()) {
+			units = Math.min(stock.getItem(wanted.slot()).getCount(), PlanStoneSupply.planStoneBatchLimit(c.level(), ref.data(), stock));
+		}
+		while (units > 1 && !hasVillageStorageCapacity(c.level(), ref, wanted.output().copyWithCount(units))) units--;
+		if (units == 0 || (wall || wanted.output().is(Items.GLASS)) && !hasVillageStorageCapacity(c.level(), ref, wanted.output())
+			|| !loadBatch(c.level(), furnace, inputs, wanted.slot(), wanted.recipe(), Worker.SMITH, units)) return false;
 		c.level().sendBlockUpdated(pos, c.level().getBlockState(pos), c.level().getBlockState(pos), 3);
-		c.setActivity("beschickt den Dorfofen für den aktiven Bauplan");
+		c.setActivity(wall ? "beschickt den Dorfofen für die Stadtmauer" : "beschickt den Dorfofen für den aktiven Bauplan");
 		Anim.hold(c, wanted.input().getItem());
 		JobUtil.swing(c.v());
 		c.mem().jobsDone++;
@@ -120,20 +167,170 @@ final class SmithSmelting {
 		return true;
 	}
 
+	private static boolean hasPlanMaterialFuel(ServerLevel level, VillageRef ref, AbstractFurnaceBlockEntity furnace) {
+		return hasPlanMaterialFuel(level, ref, furnace, false);
+	}
+
+	private static boolean hasPlanMaterialFuel(ServerLevel level, VillageRef ref, AbstractFurnaceBlockEntity furnace, boolean allowExistingHeat) {
+		if (!furnace.getItem(1).isEmpty()) return furnace.getItem(1).is(ItemTags.COALS);
+		if (allowExistingHeat && level.getBlockState(furnace.getBlockPos()).getValue(net.minecraft.world.level.block.FurnaceBlock.LIT)) return true;
+		return count(Balance.storage(level, ref), stack -> stack.is(ItemTags.COALS)) > 0;
+	}
+
+	private static PlanInput wallStoneInput(ServerLevel level, Container stock) {
+		PlanInput input = selectPlanInput(level, stock, Items.COBBLESTONE, Items.STONE);
+		return input != null && craftingRemainder(input.input()).isEmpty() ? input : null;
+	}
+
 	private static PlanInput planInput(ServerLevel level, VillageRef ref, Container stock) {
 		for (Item input : new Item[] {Items.COBBLESTONE, Items.STONE_BRICKS}) {
 			Item expected = input == Items.COBBLESTONE ? Items.STONE : Items.CRACKED_STONE_BRICKS;
-			if (!PlanStoneSupply.planNeedsSmelting(level, ref.data(), stock, input, expected)) continue;
-			for (int slot = 0; slot < stock.getContainerSize(); slot++) {
-				ItemStack available = stock.getItem(slot);
-				if (available.isEmpty() || !available.is(input)) continue;
-				ItemStack one = available.copyWithCount(1);
-				AbstractCookingRecipe recipe = matchingRecipe(level, one, RecipeType.SMELTING);
-				if (recipe == null || !recipe.matches(new SingleRecipeInput(one), level)
-					|| !recipe.assemble(new SingleRecipeInput(one)).is(expected)
-					|| recipe.assemble(new SingleRecipeInput(one)).getCount() != 1) continue;
-				return new PlanInput(slot, one, recipe, recipe.assemble(new SingleRecipeInput(one)));
+			if (PlanStoneSupply.planNeedsSmelting(level, ref.data(), stock, input, expected)) {
+				PlanInput selected = selectPlanInput(level, stock, input, expected);
+				if (selected != null) return selected;
 			}
+		}
+		PlanInput anvil = planAnvilInput(level, ref, stock);
+		return anvil != null ? anvil : planGlassInput(level, ref, stock);
+	}
+
+	/** Satisfy actual plain house-window orders first; only then fund a pane batch. */
+	private static PlanInput planGlassInput(ServerLevel level, VillageRef ref, Container stock) {
+		if (stock == null) return null;
+		int direct = directHouseGlassDemand(level, ref);
+		if (direct == 0) return paneGlassInput(level, ref, stock);
+		int missing = direct - StockPolicy.communalCount(level, ref, Items.GLASS);
+		if (missing <= 0) return null;
+		for (Item sand : List.of(Items.SAND, Items.RED_SAND)) {
+			PlanInput input = selectPlanInput(level, stock, sand, Items.GLASS);
+			if (input != null && directHouseGlassUnits(ref, stock, input, missing) > 0) return input;
+		}
+		return null;
+	}
+
+	private static int planGlassUnits(ServerLevel level, VillageRef ref, Container stock, PlanInput input) {
+		int direct = directHouseGlassDemand(level, ref);
+		return direct > 0
+			? directHouseGlassUnits(ref, stock, input, direct - StockPolicy.communalCount(level, ref, Items.GLASS))
+			: paneGlassUnits(level, ref, stock, input, paidPaneDemand(level, ref));
+	}
+
+	private static int directHouseGlassUnits(VillageRef ref, Container stock, PlanInput input, int missing) {
+		if (missing <= 0 || !plain(input.input()) || !plain(input.output()) || !craftingRemainder(input.input()).isEmpty()) return 0;
+		Item sand = input.input().getItem();
+		int available = JobUtil.count(stock, stack -> stack.is(sand) && plain(stack));
+		int spare = Math.max(0, available - directPlanReservation(ref.data(), sand));
+		return Math.min(4, Math.min(missing, Math.min(spare, stock.getItem(input.slot()).getCount())));
+	}
+
+	static int directHouseGlassDemand(ServerLevel level, VillageRef ref) {
+		long total = 0;
+		for (var project : ref.data().buildProjects) {
+			if (!project.active() || project.repair() || !Blueprints.HOUSE.equals(project.type())
+				|| !de.villagerplus.world.LoadedColumns.ready(level, project.origin())) continue;
+			total += PlanSupplyOrder.shortages(project.wanted()).getOrDefault(Items.GLASS, 0);
+		}
+		return (int) Math.min(Integer.MAX_VALUE, total);
+	}
+
+	/** Prepare at most one funded pane recipe's glass inputs; never divert a direct material order. */
+	private static PlanInput paneGlassInput(ServerLevel level, VillageRef ref, Container stock) {
+		if (stock == null) return null;
+		int requestedPanes = paidPaneDemand(level, ref);
+		if (requestedPanes == 0) return null;
+		for (Item sand : List.of(Items.SAND, Items.RED_SAND)) {
+			PlanInput input = selectPlanInput(level, stock, sand, Items.GLASS);
+			if (input != null && paneGlassUnits(level, ref, stock, input, requestedPanes) > 0) return input;
+		}
+		return null;
+	}
+
+	private static int paidPaneDemand(ServerLevel level, VillageRef ref) {
+		int requestedPanes = 0;
+		var village = ref.data();
+		for (var project : village.buildProjects) {
+			if (!project.active() || project.repair()
+				|| !(Blueprints.SCHOOL.equals(project.type()) || Blueprints.KITCHEN.equals(project.type()))) continue;
+			if (!de.villagerplus.world.LoadedColumns.ready(level, project.origin())) continue;
+			requestedPanes = Math.max(requestedPanes, PlanSupplyOrder.shortages(project.wanted()).getOrDefault(Items.GLASS_PANE, 0));
+		}
+		if (village.buildProjects.isEmpty() && Blueprints.SCHOOL.equals(village.planType)
+			&& village.planOrigin.filter(origin -> de.villagerplus.world.LoadedColumns.ready(level, origin)).isPresent()) {
+			requestedPanes = PlanSupplyOrder.shortages(village).getOrDefault(Items.GLASS_PANE, 0);
+		}
+		return requestedPanes;
+	}
+
+	private static int paneGlassUnits(ServerLevel level, VillageRef ref, Container stock, PlanInput input, int requestedPanes) {
+		if (requestedPanes <= StockPolicy.communalCount(level, ref, Items.GLASS_PANE)) return 0;
+		var village = ref.data();
+		if (!plain(input.input()) || !plain(input.output()) || !craftingRemainder(input.input()).isEmpty()) return 0;
+		if (directPlanReservation(village, Items.GLASS) > 0) return 0;
+		int missing = 6 - JobUtil.count(stock, stack -> stack.is(Items.GLASS) && plain(stack));
+		if (missing <= 0 || !loadedPaneRecipe(level)
+			|| StockPolicy.deliveryRoom(level, ref, Items.GLASS) < missing
+			|| StockPolicy.deliveryRoom(level, ref, Items.GLASS_PANE) < 16) return 0;
+		int available = 0;
+		int selected = 0;
+		for (Item sand : List.of(Items.SAND, Items.RED_SAND)) {
+			PlanInput candidate = input.input().is(sand) ? input : selectPlanInput(level, stock, sand, Items.GLASS);
+			if (candidate == null || !plain(candidate.input()) || !plain(candidate.output()) || !craftingRemainder(candidate.input()).isEmpty()) continue;
+			int spare = Math.max(0, JobUtil.count(stock, stack -> stack.is(sand) && plain(stack)) - directPlanReservation(village, sand));
+			available += Math.min(missing, spare);
+			if (sand == input.input().getItem()) selected = Math.min(spare, stock.getItem(input.slot()).getCount());
+		}
+		return available < missing ? 0 : Math.min(4, Math.min(missing, selected));
+	}
+
+	private static boolean loadedPaneRecipe(ServerLevel level) {
+		var glass = new ItemStack(Items.GLASS);
+		var grid = CraftingInput.of(3, 2, java.util.Collections.nCopies(6, glass));
+		for (var holder : RecipeIndex.result(Items.GLASS_PANE)) {
+			if (!(holder.value() instanceof ShapedRecipe recipe) || !recipe.matches(grid, level)) continue;
+			var result = recipe.assemble(grid);
+			if (result.is(Items.GLASS_PANE) && result.getCount() == 16 && plain(result)
+				&& recipe.getRemainingItems(grid).stream().allMatch(ItemStack::isEmpty)) return true;
+		}
+		return false;
+	}
+
+	private static boolean plain(ItemStack stack) {
+		return ItemStack.isSameItemSameComponents(stack, new ItemStack(stack.getItem()));
+	}
+
+	private static int directPlanReservation(de.villagerplus.village.VillageData data, Item item) {
+		long sum = 0;
+		for (var project : data.buildProjects) {
+			if (project.active()) sum += PlanSupplyOrder.shortages(project.wanted()).getOrDefault(item, 0);
+		}
+		return (int) Math.min(Integer.MAX_VALUE, Math.max(sum, PlanSupplyOrder.shortages(data).getOrDefault(item, 0)));
+	}
+
+	static boolean hasPlanAnvilInput(ServerLevel level, VillageRef ref, Container stock) {
+		return planAnvilInput(level, ref, stock) != null;
+	}
+
+	private static PlanInput planAnvilInput(ServerLevel level, VillageRef ref, Container stock) {
+		// The shared anvil workstation's ordinary background demand is not enough to divert ore.
+		if (stock == null || !ref.data().hasPlan() || PlanStoneSupply.wanted(ref.data(), Items.ANVIL) == 0
+			|| Workstation.anvilIronShortage(level, ref, ref.data(), stock) <= 0) return null;
+		for (Item ore : new Item[] {Items.RAW_IRON, Items.IRON_ORE, Items.DEEPSLATE_IRON_ORE}) {
+			PlanInput selected = selectPlanInput(level, stock, ore, Items.IRON_INGOT);
+			if (selected != null) return selected;
+		}
+		return null;
+	}
+
+	private static PlanInput selectPlanInput(ServerLevel level, Container stock, Item input, Item expected) {
+		for (int slot = 0; slot < stock.getContainerSize(); slot++) {
+			ItemStack available = stock.getItem(slot);
+			if (!available.is(input) || expected == Items.GLASS && !plain(available)) continue;
+			ItemStack one = available.copyWithCount(1);
+			SingleRecipeInput sample = new SingleRecipeInput(one);
+			AbstractCookingRecipe recipe = matchingRecipe(level, one, RecipeType.SMELTING);
+			if (recipe == null || !recipe.matches(sample, level)) continue;
+			ItemStack output = recipe.assemble(sample);
+			if (output.is(expected) && output.getCount() == 1) return new PlanInput(slot, one, recipe, output);
 		}
 		return null;
 	}
@@ -148,7 +345,7 @@ final class SmithSmelting {
 		} else {
 			Container home = ref.chest(level);
 			if (home != null) stores.add(home);
-			stores.addAll(Lager.containers(level, ref.data()));
+			stores.addAll(Lager.warehouseSources(level, ref));
 		}
 		ItemStack left = output.copy();
 		for (Container store : stores) {
@@ -163,21 +360,30 @@ final class SmithSmelting {
 	private static BlockPos findPlanFurnace(ServerLevel level, BlockPos depot) {
 		BlockPos best = null;
 		double bestDistance = Double.MAX_VALUE;
+		boolean claimed = false;
 		for (BlockPos pos : BlockPos.betweenClosed(depot.offset(-8, -2, -8), depot.offset(8, 4, 8))) {
 			if (!de.villagerplus.world.LoadedColumns.ready(level, pos) || !level.getBlockState(pos).is(Blocks.FURNACE)
 				|| !(level.getBlockEntity(pos) instanceof AbstractFurnaceBlockEntity furnace)
-				|| furnace.getAttached(VillagerPlus.COMMUNAL_FURNACE) == null) continue;
+				|| furnace.getAttached(VillagerPlus.COMMUNAL_FURNACE) == null
+				|| furnace.getAttached(VillagerPlus.COMMUNAL_FURNACE) != 0
+				|| furnace.getAttached(VillagerPlus.OWNER) != null) continue;
 			ItemStack claim = furnace.getAttached(VillagerPlus.SMITH_FURNACE);
 			boolean emptyForNewBatch = furnace.getItem(0).isEmpty() && furnace.getItem(2).isEmpty()
 				&& (claim == null || claim.isEmpty());
-			boolean hasClaimedBatch = claim != null && (claim.is(Items.STONE) || claim.is(Items.CRACKED_STONE_BRICKS));
-			if (!emptyForNewBatch && !hasClaimedBatch) continue;
-			if (claim == null && emptyForNewBatch) {
-				furnace.setAttached(VillagerPlus.SMITH_FURNACE, ItemStack.EMPTY);
-				furnace.setChanged();
-			}
+			boolean hasClaimedBatch = claim != null && (claim.is(Items.STONE) || claim.is(Items.CRACKED_STONE_BRICKS)
+				|| claim.is(Items.IRON_INGOT) || claim.is(Items.GLASS));
+			if (!emptyForNewBatch && !hasClaimedBatch || claimed && !hasClaimedBatch) continue;
 			double distance = pos.distSqr(depot);
-			if (distance < bestDistance) { best = pos.immutable(); bestDistance = distance; }
+			if (hasClaimedBatch && !claimed || distance < bestDistance) {
+				best = pos.immutable();
+				bestDistance = distance;
+				claimed = hasClaimedBatch;
+			}
+		}
+		if (best != null && level.getBlockEntity(best) instanceof AbstractFurnaceBlockEntity furnace
+			&& furnace.getAttached(VillagerPlus.SMITH_FURNACE) == null) {
+			furnace.setAttached(VillagerPlus.SMITH_FURNACE, ItemStack.EMPTY);
+			furnace.setChanged();
 		}
 		return best;
 	}
@@ -304,13 +510,18 @@ final class SmithSmelting {
 
 	private static boolean loadBatch(ServerLevel level, AbstractFurnaceBlockEntity furnace, Container source, int slot,
 		AbstractCookingRecipe recipe, Worker worker) {
+		return loadBatch(level, furnace, source, slot, recipe, worker, 1);
+	}
+
+	private static boolean loadBatch(ServerLevel level, AbstractFurnaceBlockEntity furnace, Container source, int slot,
+		AbstractCookingRecipe recipe, Worker worker, int units) {
 		if (slot < 0 || slot >= source.getContainerSize()) return false;
 		ItemStack available = source.getItem(slot);
-		if (available.isEmpty()) return false;
+		if (available.isEmpty() || available.getCount() < units) return false;
 		ItemStack input = available.copyWithCount(1);
 		RecipeType<? extends AbstractCookingRecipe> type = recipeType(level.getBlockState(furnace.getBlockPos()));
 		if (type == null || recipe.getType() != type || matchingRecipe(level, input, type) != recipe) return false;
-		return commitBatch(source, slot, input, craftingRemainder(input), furnace, recipe, worker);
+		return commitBatch(source, slot, input, craftingRemainder(input), furnace, recipe, worker, units);
 	}
 
 	static boolean loadBatchForCheck(ServerLevel level, AbstractFurnaceBlockEntity furnace, Container source, int slot,
@@ -331,13 +542,19 @@ final class SmithSmelting {
 
 	private static boolean commitBatch(Container source, int slot, ItemStack input, ItemStack remainder,
 		AbstractFurnaceBlockEntity furnace, AbstractCookingRecipe recipe, Worker worker) {
+		return commitBatch(source, slot, input, remainder, furnace, recipe, worker, 1);
+	}
+
+	private static boolean commitBatch(Container source, int slot, ItemStack input, ItemStack remainder,
+		AbstractFurnaceBlockEntity furnace, AbstractCookingRecipe recipe, Worker worker, int units) {
 		if (remainder == null) remainder = ItemStack.EMPTY;
+		if (units > 1 && !remainder.isEmpty()) return false;
 		ItemStack[] snapshot = new ItemStack[source.getContainerSize()];
 		for (int i = 0; i < snapshot.length; i++) snapshot[i] = source.getItem(i).copy();
-		if (!claimBatch(furnace, input, recipe, worker)) return false;
+		if (!claimBatch(furnace, input, recipe, worker, units)) return false;
 
-		ItemStack removed = source.removeItem(slot, 1);
-		if (removed.getCount() != 1 || !ItemStack.isSameItemSameComponents(removed, input)) {
+		ItemStack removed = source.removeItem(slot, units);
+		if (removed.getCount() != units || !ItemStack.isSameItemSameComponents(removed, input)) {
 			rollbackBatch(source, snapshot, furnace);
 			return false;
 		}
@@ -368,11 +585,11 @@ final class SmithSmelting {
 	}
 
 	static boolean claimBatch(AbstractFurnaceBlockEntity furnace, ItemStack input, AbstractCookingRecipe recipe) {
-		return claimBatch(furnace, input, recipe, Worker.SMITH);
+		return claimBatch(furnace, input, recipe, Worker.SMITH, 1);
 	}
 
-	private static boolean claimBatch(AbstractFurnaceBlockEntity furnace, ItemStack input, AbstractCookingRecipe recipe, Worker worker) {
-		if (furnace.getAttached(VillagerPlus.COMMUNAL_FURNACE) == null
+	private static boolean claimBatch(AbstractFurnaceBlockEntity furnace, ItemStack input, AbstractCookingRecipe recipe, Worker worker, int units) {
+		if (units < 1 || units > 4 || furnace.getAttached(VillagerPlus.COMMUNAL_FURNACE) == null
 			|| furnace.getAttached(VillagerPlus.SMITH_FURNACE) == null
 			|| furnace.getAttached(VillagerPlus.COMMUNAL_FURNACE) != 0
 			|| !furnace.getAttached(VillagerPlus.SMITH_FURNACE).isEmpty()
@@ -380,10 +597,13 @@ final class SmithSmelting {
 			|| input.isEmpty() || input.getCount() != 1
 			|| !furnace.canPlaceItem(0, input)) return false;
 		ItemStack expected = recipe.assemble(new SingleRecipeInput(input));
-		if (!validOutput(expected, worker)) return false;
-		// Persist ownership before exposing the input to vanilla furnace ticking.
-		furnace.setAttached(VillagerPlus.SMITH_FURNACE, expected.copy());
-		furnace.setItem(0, input.copy());
+		boolean paidStone = input.is(Items.COBBLESTONE) && expected.is(Items.STONE) && expected.getCount() == 1;
+		boolean paidGlass = (input.is(Items.SAND) || input.is(Items.RED_SAND)) && plain(input)
+			&& expected.is(Items.GLASS) && expected.getCount() == 1 && plain(expected);
+		if (!validOutput(expected, worker) || (units > 1 && !paidStone && !paidGlass)) return false;
+		// Persist ownership before exposing the paid inputs to vanilla furnace ticking.
+		furnace.setAttached(VillagerPlus.SMITH_FURNACE, expected.copyWithCount(expected.getCount() * units));
+		furnace.setItem(0, input.copyWithCount(units));
 		furnace.setChanged();
 		return true;
 	}

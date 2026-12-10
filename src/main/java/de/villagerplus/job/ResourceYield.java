@@ -7,6 +7,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.Container;
 import net.minecraft.world.SimpleContainer;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 
 /** Calculates the full output of an extraction before any source block or inventory is changed. */
@@ -14,11 +15,26 @@ final class ResourceYield {
 	private ResourceYield() { }
 
 	static List<ItemStack> scale(Ctx context, BlockPos source, List<ItemStack> drops) {
-		var worker = context.v().getUUID();
-		// Successful jobs persist across restart. Capacity checks and failed removals do not advance this seed.
-		long seed = source.asLong() ^ worker.getMostSignificantBits() ^ worker.getLeastSignificantBits()
-			^ (0x9E3779B97F4A7C15L * context.mem().jobsDone);
-		return scale(drops, Config.RESOURCE_YIELD_PERCENT, seed);
+		return scale(drops, Config.RESOURCE_YIELD_PERCENT, extractionSeed(context, source));
+	}
+
+	static List<ItemStack> scaleExcavated(Ctx context, BlockPos source, Item unchangedBlock, List<ItemStack> drops) {
+		return scaleExcavated(unchangedBlock, drops, Config.RESOURCE_YIELD_PERCENT, extractionSeed(context, source));
+	}
+
+	static List<ItemStack> scaleExcavated(Item unchangedBlock, List<ItemStack> drops, int percent, long seed) {
+		// Native self-drops and Silk Touch blocks can be placed and mined again; never amplify them.
+		return drops.stream().anyMatch(stack -> stack.is(unchangedBlock)) ? drops : scale(drops, percent, seed);
+	}
+
+	private static long extractionSeed(Ctx context, BlockPos source) {
+		return extractionSeed(context.v().getUUID(), source, context.mem().jobsDone);
+	}
+
+	static long extractionSeed(java.util.UUID worker, BlockPos source, int jobsDone) {
+		// Failed or abandoned removals do not advance the extraction's fractional rounding seed themselves.
+		return source.asLong() ^ worker.getMostSignificantBits() ^ worker.getLeastSignificantBits()
+			^ (0x9E3779B97F4A7C15L * jobsDone);
 	}
 
 	static List<ItemStack> scale(List<ItemStack> drops, int percent, long seed) {

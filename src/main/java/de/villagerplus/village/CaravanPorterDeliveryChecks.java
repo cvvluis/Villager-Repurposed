@@ -190,13 +190,19 @@ public final class CaravanPorterDeliveryChecks {
 			granaryBox.clearContent();
 			check(cargo.set(new ItemStack(Items.WHEAT, 16)), "abort scenario cargo is loaded"); checks++;
 			st.cooldownUntil = 0;
-			boolean holding = false;
-			for (int tick = 0; tick < 2400 && !holding; tick++) {
+			Ctx fetching = null;
+			for (int tick = 0; tick < 2400 && fetching == null; tick++) {
 				porter.tick();
 				donkey.tick();
-				Caravan.porterDelivery(new Ctx(level, porter, st, mem, ref, now + 3000 + tick));
-				holding = Caravan.handCarrying(porter);
+				Ctx step = new Ctx(level, porter, st, mem, ref, now + 3000 + tick);
+				Caravan.porterDelivery(step);
+				// Stop in the real escort-to-fetch transition before the cargo slot is debited.
+				if (Caravan.porterDeliveryDiagnostic(level, porter).contains("fetching=true")
+					&& Caravan.carryingFor(porter) && !Caravan.handCarrying(porter)) fetching = step;
 			}
+			check(fetching != null && countDonkeyWheat(donkey) == 16, "real escorted delivery reaches its pending fetch leg");
+			checks += checkFetchVisibility(fetching, donkey, granary, granaryBox);
+			boolean holding = Caravan.handCarrying(porter);
 			check(holding && countDonkeyWheat(donkey) == 0 && Caravan.heldCount(porter) == 16
 				&& JobUtil.count(granaryBox, s -> s.is(Items.WHEAT)) == 0,
 				"K04: all sixteen wheat leave the donkey chest into the porter's hands before the depot gets them"); checks++;
@@ -319,6 +325,47 @@ public final class CaravanPorterDeliveryChecks {
 			porter.discard();
 			donkey.discard();
 			Villages.forget(porter.getUUID());
+		}
+	}
+
+	private static int checkFetchVisibility(Ctx fetching, net.minecraft.world.entity.animal.equine.Donkey donkey,
+			BlockPos granary, Container depot) {
+		ServerLevel level = fetching.level();
+		Villager porter = fetching.v();
+		var porterBefore = porter.position();
+		var donkeyBefore = donkey.position();
+		BlockPos porterFeet = granary.south(2), donkeyFeet = porterFeet.east(4), wall = porterFeet.east(2);
+		Map<BlockPos, BlockState> before = new LinkedHashMap<>();
+		try {
+			// Fixed positions only for this sight-line probe; the ordinary escort already walked.
+			for (int x = 0; x <= 4; x++) for (int y = 0; y <= 2; y++) {
+				BlockPos pos = porterFeet.offset(x, y, 0);
+				check(de.villagerplus.world.LoadedColumns.ready(level, pos) && level.getBlockEntity(pos) == null,
+					"the temporary sight-line fixture is loaded and does not overlap a container");
+				before.put(pos, level.getBlockState(pos));
+				level.setBlock(pos, x == 2 ? Blocks.STONE.defaultBlockState() : Blocks.AIR.defaultBlockState(), 3);
+			}
+			porter.getNavigation().stop();
+			donkey.getNavigation().stop();
+			porter.setPos(net.minecraft.world.phys.Vec3.atBottomCenterOf(porterFeet));
+			donkey.setPos(net.minecraft.world.phys.Vec3.atBottomCenterOf(donkeyFeet));
+			check(porter.distanceToSqr(donkey) > 4 && porter.distanceToSqr(donkey) <= 36 && !porter.hasLineOfSight(donkey),
+				"solid wall cuts sight inside the existing fallback reach");
+			Caravan.porterDelivery(new Ctx(level, porter, fetching.st(), fetching.mem(), fetching.village(), fetching.now() + 201));
+			check(Caravan.carryingFor(porter) && countDonkeyWheat(donkey) == 16 && Caravan.heldCount(porter) == 0
+				&& JobUtil.count(depot, stack -> stack.is(Items.WHEAT)) == 0,
+				"K04: even after the existing path grace period a wall leaves the exact donkey cargo untouched");
+			for (int y = 0; y <= 2; y++) level.setBlock(wall.above(y), Blocks.AIR.defaultBlockState(), 3);
+			check(porter.hasLineOfSight(donkey), "removing only the wall opens the actual sight line");
+			Caravan.porterDelivery(new Ctx(level, porter, fetching.st(), fetching.mem(), fetching.village(), fetching.now() + 202));
+			check(countDonkeyWheat(donkey) == 0 && Caravan.heldCount(porter) == 16
+				&& JobUtil.count(depot, stack -> stack.is(Items.WHEAT)) == 0,
+				"K04: opening sight resumes the same claim and takes exactly sixteen real wheat without depositing remotely");
+			return 2;
+		} finally {
+			before.forEach((pos, state) -> level.setBlock(pos, state, 3));
+			porter.setPos(porterBefore);
+			donkey.setPos(donkeyBefore);
 		}
 	}
 

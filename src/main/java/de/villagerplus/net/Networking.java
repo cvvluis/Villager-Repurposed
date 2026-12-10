@@ -17,8 +17,16 @@ public final class Networking {
 
 	public static void register() {
 		PayloadTypeRegistry.serverboundPlay().register(InfoRequest.TYPE, InfoRequest.CODEC);
+		PayloadTypeRegistry.serverboundPlay().register(OpenVillagerInventory.TYPE, OpenVillagerInventory.CODEC);
+		ServerPlayNetworking.registerGlobalReceiver(OpenVillagerInventory.TYPE, (payload, context) ->
+			de.villagerplus.job.VillagerInventoryMenu.openFromTrade(context.player(), payload.tradeMenuId()));
 		PayloadTypeRegistry.clientboundPlay().register(InfoResponse.TYPE, InfoResponse.CODEC);
 		PayloadTypeRegistry.serverboundPlay().register(BoardRequest.TYPE, BoardRequest.CODEC);
+		CityTeleportService.register();
+		PayloadTypeRegistry.serverboundPlay().register(CityTeleport.TYPE, CityTeleport.CODEC);
+		PayloadTypeRegistry.clientboundPlay().register(CityTeleport.State.TYPE, CityTeleport.State.CODEC);
+		ServerPlayNetworking.registerGlobalReceiver(CityTeleport.TYPE, (payload, context) ->
+			CityTeleportService.handle(context.player(), payload));
 		PayloadTypeRegistry.serverboundPlay().register(AssignJob.TYPE, AssignJob.CODEC);
 		PayloadTypeRegistry.serverboundPlay().register(NetworkAction.TYPE, NetworkAction.CODEC);
 		PayloadTypeRegistry.clientboundPlay().register(NetworkActionResult.TYPE, NetworkActionResult.CODEC);

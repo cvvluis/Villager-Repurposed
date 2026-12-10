@@ -17,6 +17,7 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.Container;
 import net.minecraft.world.entity.EntitySpawnReason;
@@ -30,7 +31,10 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BellBlockEntity;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * D08 end-to-end proof on a real two-village corridor, spread over real server restarts.
@@ -39,7 +43,7 @@ import net.minecraft.world.level.levelgen.Heightmap;
  * scheduler (not this class) creates the chest minecart, which loads wheat, logs and iron ingots and starts to
  * travel; the world is then saved. Phase 2 runs after a real restart: the same cart continues, unloads at the
  * peer, returns, is swapped for a passenger minecart by the station logic, boards the resident and travels.
- * Phase 3 runs after a second restart: the rider is still aboard, visits the peer village, rides home, is
+ * Phase 3 runs after a second restart: the rider is still aboard, walks to a peer stall and buys real goods, rides home, is
  * released, and the station swaps back to a chest minecart. Conservation of every cargo item is checked
  * across all phases. The fixture chunks are force-loaded as a stand-in for a player.
  */
@@ -66,10 +70,14 @@ public final class RailJourneyChecks {
 				case 3 -> phase3(level, state);
 				default -> throw new IllegalArgumentException("Unknown rail journey phase " + phase);
 			};
-			if (result >= 0) RUNS.remove(level);
+			if (result >= 0) {
+				restorePeerMarket(level, state);
+				RUNS.remove(level);
+			}
 			return result;
 		} catch (RuntimeException | Error failure) {
 			RUNS.remove(level);
+			restorePeerMarket(level, state);
 			wipe(level, state);
 			throw failure;
 		}
@@ -92,6 +100,7 @@ public final class RailJourneyChecks {
 			run.step = 2;
 			run.started = now;
 			run.firstBoundary = (now / 200 + 1) * 200;
+			sprintReadyJourney(level, 2000);
 			return -1;
 		}
 		if (now - run.started > 1500) {
@@ -239,6 +248,7 @@ public final class RailJourneyChecks {
 			run.stationInventory = findStationChest(level, run.home);
 			run.step = 2;
 			run.started = now;
+			sprintReadyJourney(level, 9500);
 		}
 		if (now - run.started > (run.stage >= 2 ? 3000 : 9000)) {
 			throw new IllegalStateException("Rail journey 2: stalled at stage " + run.stage + ": " + run.diagnostics(level));
@@ -333,8 +343,10 @@ public final class RailJourneyChecks {
 			check(rider != null && rider.getVehicle() == cart && rider.getAttached(RailTransport.RIDER) != null
 				&& cart.getAttached(RailTransport.RIDER_ID) != null && cart.getAttached(RailTransport.RIDER_ID).equals(rider.getUUID()),
 				"the rider is still aboard its original cart after the restart (vanilla passenger link + saved rider state)"); run.checkpoints++;
+			preparePeerMarket(level, run, rider);
 			run.step = 2;
 			run.started = now;
+			sprintReadyJourney(level, 9500);
 		}
 		if (now - run.started > 9000) {
 			throw new IllegalStateException("Rail journey 3: stalled at stage " + run.stage + ": " + run.diagnostics(level));
@@ -350,12 +362,34 @@ public final class RailJourneyChecks {
 				&& rider.blockPosition().distSqr(run.peer.bell()) < 40 * 40) {
 				check(!rider.isNoAi(), "after dismounting the visitor gets its walking AI back"); run.checkpoints++;
 				check(cart.getX() - run.home.bell().getX() > 48, "the visit happens at the peer station, 48+ blocks from home"); run.checkpoints++;
+				run.dismountPos = rider.position();
+				System.out.println("RAIL JOURNEY 3 dismounted: " + run.marketDiagnostics(level));
 				run.stage = 1;
 			}
 			return -1;
 		}
-		if (run.stage == 1) { // rides back
+		if (run.stage == 1) { // buys on foot, then rides back
+			if (!run.marketPurchased && Market.of(run.peer).sales() != run.peerSalesBefore) {
+				String details = run.marketDiagnostics(level);
+				check(rider.getVehicle() == null && state != null && state.visiting()
+					&& run.dismountPos.distanceToSqr(rider.position()) > 1.0,
+					"the original rider walked away from the platform before buying: " + details); run.checkpoints++;
+				check(Market.of(run.peer).sales() == run.peerSalesBefore + 1
+					&& Market.of(run.home).sales() == run.homeSalesBefore
+					&& Network.treasuryEmeralds(run.peer) == run.peerTreasuryBefore,
+					"only the peer stall records one private sale, without changing its public treasury: " + details); run.checkpoints++;
+				Container shelf = Market.stock(level, run.shop);
+				check(count(rider.getInventory(), Items.EMERALD) == 0 && count(run.seller.getInventory(), Items.EMERALD) == 1
+					&& count(rider.getInventory(), Items.STRING) == 4 && shelf != null && count(shelf, Items.STRING) == 0,
+					"exactly one carried emerald and four shelf strings transfer between the real inventories: " + details); run.checkpoints++;
+				run.marketPurchased = true;
+				System.out.println("RAIL JOURNEY 3 purchase: " + details);
+			} else if (!run.marketPurchased && now % 40 == 0) {
+				System.out.println("RAIL JOURNEY 3 market waiting: " + run.marketDiagnostics(level));
+			}
 			if (rider.getVehicle() == cart && trip != null && trip.travelling() && !trip.toOther()) {
+				check(run.marketPurchased, "the visiting rider must finish the physical peer market purchase before reboarding: "
+					+ run.marketDiagnostics(level));
 				check(rider.isNoAi() && state != null, "the visitor boards again for the return leg"); run.checkpoints++;
 				run.stage = 2;
 			}
@@ -375,6 +409,7 @@ public final class RailJourneyChecks {
 						+ total + " == " + run.initial.get(item) + ")"); run.checkpoints++;
 				}
 				int result = run.checkpoints;
+				restorePeerMarket(level, run);
 				cleanup(level, run, cart, rider);
 				return result;
 			}
@@ -384,6 +419,76 @@ public final class RailJourneyChecks {
 	}
 
 	// ---------------------------------------------------------------- helpers
+
+	private static void sprintReadyJourney(ServerLevel level, int ticks) {
+		if ("1".equals(System.getenv("VP_AUTOTEST_SPRINT_JOURNEY"))) level.getServer().tickRateManager().requestGameToSprint(ticks);
+	}
+
+	private static void preparePeerMarket(ServerLevel level, Run run, Villager rider) {
+		long now = level.getGameTime();
+		run.clockBeforeMarket = level.getOverworldClockTime();
+		run.dayAdvancingBeforeMarket = level.getGameRules().get(GameRules.ADVANCE_TIME);
+		run.marketCells = new RailTransportDispatchChecks.Fixture(now);
+		level.getGameRules().set(GameRules.ADVANCE_TIME, false, level.getServer());
+		setClock(level, 5200);
+		check(Market.open(level), "phase 3 fixture clock opens the peer market");
+		var bell = run.peer.bell();
+		for (int x = -10; x <= -5; x++) for (int z = -7; z <= -2; z++) {
+			BlockPos feet = bell.offset(x, 0, z);
+			RailTransportDispatchChecks.place(level, run.marketCells, feet.below(), Blocks.STONE.defaultBlockState());
+			for (int dy = 0; dy <= 2; dy++)
+				RailTransportDispatchChecks.place(level, run.marketCells, feet.above(dy), Blocks.AIR.defaultBlockState());
+		}
+		BlockPos origin = bell.offset(-7, 0, -5);
+		run.seller = EntityTypes.VILLAGER.spawn(level, origin, EntitySpawnReason.COMMAND);
+		check(run.seller != null, "peer market seller could not spawn");
+		run.seller.addTag("vp090_fixture");
+		run.seller.setNoAi(true);
+		run.seller.setInvulnerable(true);
+		run.shop = new MarketData.Shop(run.seller.getUUID(), origin, Direction.SOUTH.get2DDataValue(), 1,
+			0, Math.max(1L, now), now, List.of(), false, now + 9000L);
+		BlockPos stockPos = Market.stockPos(run.shop);
+		RailTransportDispatchChecks.place(level, run.marketCells, stockPos, Blocks.CHEST.defaultBlockState());
+		BlockEntity shelfEntity = level.getBlockEntity(stockPos);
+		check(shelfEntity != null, "peer market shelf chest has a block entity");
+		shelfEntity.setAttached(VillagerPlus.OWNER, run.seller.getUUID());
+		Container shelf = Market.stock(level, run.shop);
+		check(shelf != null, "peer market shelf belongs to its real seller");
+		shelf.setItem(0, new ItemStack(Items.STRING, 4));
+		shelf.setChanged();
+		run.previousPeerMarket = Market.of(run.peer);
+		run.peerSalesBefore = run.previousPeerMarket.sales();
+		run.homeSalesBefore = Market.of(run.home).sales();
+		run.peerTreasuryBefore = Network.treasuryEmeralds(run.peer);
+		Market.save(run.peer, new MarketData(run.previousPeerMarket.plaza(), List.of(run.shop), now + 9000, run.peerSalesBefore));
+		check(count(rider.getInventory(), Items.EMERALD) == 0 && count(rider.getInventory(), Items.STRING) == 0,
+			"original rail rider starts market fixture without currency or sale goods");
+		rider.getInventory().setItem(rider.getInventory().getContainerSize() - 1, new ItemStack(Items.EMERALD));
+		rider.setAttached(VillagerPlus.LAST_SHOP, now - 2401);
+		System.out.println("RAIL JOURNEY 3 market prepared: " + run.marketDiagnostics(level));
+	}
+
+	private static void setClock(ServerLevel level, long ticks) {
+		var server = level.getServer();
+		server.getCommands().performPrefixedCommand(server.createCommandSourceStack(), "time set " + ticks);
+	}
+
+	private static void restorePeerMarket(ServerLevel level, Run run) {
+		if (run.marketCells == null) return;
+		setClock(level, run.clockBeforeMarket);
+		level.getGameRules().set(GameRules.ADVANCE_TIME, run.dayAdvancingBeforeMarket, level.getServer());
+		if (run.shop != null) MarketDisplays.clear(level, run.peer.bell(), run.shop.origin());
+		if (run.previousPeerMarket != null) Market.save(run.peer, run.previousPeerMarket);
+		run.marketCells.cells.forEach((pos, cell) -> {
+			level.removeBlockEntity(pos);
+			level.setBlock(pos, cell.state(), 3);
+			if (cell.data() != null) {
+				BlockEntity restored = BlockEntity.loadStatic(pos, cell.state(), cell.data().copy(), level.registryAccess());
+				if (restored != null) level.setBlockEntity(restored);
+			}
+		});
+		run.marketCells = null;
+	}
 
 	/** Failure/restart cleanup: remove fixture entities and the structures above the ground line, then release the chunk force-load. */
 	private static void wipe(ServerLevel level, Run run) {
@@ -518,6 +623,13 @@ public final class RailJourneyChecks {
 		VillageRef home, peer;
 		Container stationInventory;
 		UUID cartId, commuter;
+		RailTransportDispatchChecks.Fixture marketCells;
+		MarketData previousPeerMarket;
+		MarketData.Shop shop;
+		Villager seller;
+		long clockBeforeMarket, peerSalesBefore, homeSalesBefore, peerTreasuryBefore;
+		boolean dayAdvancingBeforeMarket, marketPurchased;
+		Vec3 dismountPos;
 		final Map<Item, Integer> initial = new IdentityHashMap<>();
 		final Map<Item, Integer> peerBefore = new IdentityHashMap<>();
 		double lastX = Double.NaN, maxStep, minX = Double.MAX_VALUE;
@@ -564,7 +676,21 @@ public final class RailJourneyChecks {
 					.append(" walk=").append(v.getBrain().getMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.WALK_TARGET));
 			if (home != null && peer != null) for (Item item : CARGO)
 				out.append(" | ").append(id(item)).append(" home=").append(stock(level, home, item)).append(" peer=").append(stock(level, peer, item));
+			if (shop != null) out.append(" | ").append(marketDiagnostics(level));
 			return out.toString();
+		}
+
+		String marketDiagnostics(ServerLevel level) {
+			Villager rider = commuter(level, this);
+			Container shelf = shop == null ? null : Market.stock(level, shop);
+			return "tick=" + level.getGameTime() + " day=" + level.getOverworldClockTime()
+				+ " peerSales=" + Market.of(peer).sales() + " counter=" + (shop == null ? null : Market.counter(shop))
+				+ " shelfString=" + (shelf == null ? "missing" : count(shelf, Items.STRING))
+				+ " seller=" + (seller == null ? "missing" : seller.position() + " emeralds=" + count(seller.getInventory(), Items.EMERALD))
+				+ " dismount=" + dismountPos + " rider=" + (rider == null ? "missing" : rider.position()
+					+ " emeralds=" + count(rider.getInventory(), Items.EMERALD) + " string=" + count(rider.getInventory(), Items.STRING)
+					+ " navTarget=" + rider.getNavigation().getTargetPos() + " navDone=" + rider.getNavigation().isDone()
+					+ " walk=" + rider.getBrain().getMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.WALK_TARGET));
 		}
 	}
 }

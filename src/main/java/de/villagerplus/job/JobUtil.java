@@ -34,6 +34,7 @@ public final class JobUtil {
 	private static final long APPROACH_TASK_COOLDOWN = 4201L;
 	private static final long LONG_ROUTE_CACHE_TICKS = 40L;
 	private static final long SHARED_STAND_LEASE_TICKS = 80L;
+	private static final int MAX_SPECIAL_DELIVERY_STAND_PROBES = 3;
 	private static final int[][] DELIVERY_STAND_OFFSETS = {
 		{ 3, 0 }, { 2, 2 }, { 0, 3 }, { -2, 2 }, { -3, 0 }, { -2, -2 }, { 0, -3 }, { 2, -2 },
 		{ 3, 1 }, { 1, 3 }, { -1, 3 }, { -3, 1 }, { -3, -1 }, { -1, -3 }, { 1, -3 }, { 3, -1 }
@@ -43,6 +44,7 @@ public final class JobUtil {
 	private static final Map<ServerLevel, Map<UUID, SharedStandReservation>> SHARED_STAND_RESERVATIONS = new WeakHashMap<>();
 	private static long longRouteSearches;
 	private static long longRouteCacheReuses;
+	private static long longRouteMissCold, longRouteMissGoalChange, longRouteMissExpired, longRouteMissNearWaypoint;
 	private record LongRouteAttempt(BlockPos goal, BlockPos waypoint, long retryAt) { }
 	/** Consecutive failed long routes (unreachable, at most {@link #STRAND_MAX_ROUTE_NODES} nodes) while the worker stays in place. */
 	private record StrandWatch(BlockPos anchor, long firstFail, long lastFail, int failures) { }
@@ -87,7 +89,9 @@ public final class JobUtil {
 	}
 
 	static String longRoutePerf() {
-		return "Langweg A*-Suchen " + longRouteSearches + ", Cache-Wiederverwendungen " + longRouteCacheReuses;
+		return "Langweg A*-Suchen " + longRouteSearches + ", Cache-Wiederverwendungen " + longRouteCacheReuses
+			+ ", Cache-Fehlgründe [kalt=" + longRouteMissCold + ", Zielwechsel=" + longRouteMissGoalChange
+			+ ", abgelaufen=" + longRouteMissExpired + ", Wegpunkt erreicht=" + longRouteMissNearWaypoint + "]";
 	}
 
 	static void clearLongRoute(Villager villager) {
@@ -96,7 +100,29 @@ public final class JobUtil {
 		LONG_ROUTE_DIAGNOSTICS.remove(villager.getUUID());
 	}
 
-	static boolean failedLongRoute(Villager villager, BlockPos goal, long now) {
+	/** Cancel only navigation owned by the now-invalid job goal, not an unrelated brain task. */
+	static void stopRouteTo(Villager villager, BlockPos goal) {
+		LongRouteAttempt cached = LONG_ROUTE_ATTEMPTS.get(villager.getUUID());
+		BlockPos waypoint = cached != null && goal.equals(cached.goal()) ? cached.waypoint() : null;
+		var brain = villager.getBrain();
+		if (brain.getMemory(MemoryModuleType.WALK_TARGET).map(m -> m.getTarget().currentBlockPosition())
+				.filter(p -> p.equals(goal) || p.equals(waypoint)).isPresent()) {
+			villager.getNavigation().stop();
+			brain.eraseMemory(MemoryModuleType.WALK_TARGET);
+		}
+		if (cached != null && goal.equals(cached.goal())) clearLongRoute(villager);
+	}
+
+	/** Return only the current Brain waypoint of a real positive bounded route to this exact goal. */
+	static BlockPos currentReachableLongWaypoint(Villager villager, BlockPos goal, long now) {
+		LongRouteAttempt attempt = LONG_ROUTE_ATTEMPTS.get(villager.getUUID());
+		if (attempt == null || !goal.equals(attempt.goal()) || attempt.waypoint() == null
+			|| now < attempt.retryAt() - LONG_ROUTE_CACHE_TICKS || now >= attempt.retryAt()) return null;
+		var walk = villager.getBrain().getMemory(MemoryModuleType.WALK_TARGET).orElse(null);
+		return walk != null && attempt.waypoint().equals(walk.getTarget().currentBlockPosition()) ? attempt.waypoint() : null;
+	}
+
+	public static boolean failedLongRoute(Villager villager, BlockPos goal, long now) {
 		LongRouteAttempt attempt = LONG_ROUTE_ATTEMPTS.get(villager.getUUID());
 		return attempt != null && attempt.goal().equals(goal) && attempt.waypoint() == null && now < attempt.retryAt();
 	}
@@ -106,6 +132,7 @@ public final class JobUtil {
 		LONG_ROUTE_DIAGNOSTICS.clear();
 		longRouteSearches = 0L;
 		longRouteCacheReuses = 0L;
+		longRouteMissCold = longRouteMissGoalChange = longRouteMissExpired = longRouteMissNearWaypoint = 0L;
 		STRAND_WATCH.clear();
 		STRAND_QUIET_UNTIL.clear();
 		PERCH_NUDGE_AT.clear();
@@ -438,7 +465,7 @@ public final class JobUtil {
 			}
 
 			if (own != null && availableSharedStand(c, target, own.stand(), interactionPoint, interactionDistance,
-				reservations, occupied, resident)) {
+				reservations, occupied, resident, false)) {
 				reservations.put(resident, new SharedStandReservation(target.immutable(), own.stand(), now + SHARED_STAND_LEASE_TICKS));
 				return own.stand();
 			}
@@ -454,8 +481,9 @@ public final class JobUtil {
 				Vec3 safe = safeSpot(c.level(), Vec3.atBottomCenterOf(surface));
 				if (safe == null || safe.distanceToSqr(interactionPoint) > interactionDistance * interactionDistance) continue;
 				BlockPos stand = BlockPos.containing(safe);
+				// The freshly returned safeSpot is already the exact center of this stand.
 				if (!availableSharedStand(c, target, stand, interactionPoint, interactionDistance,
-					reservations, occupied, resident)) continue;
+					reservations, occupied, resident, true)) continue;
 				reservations.put(resident, new SharedStandReservation(target.immutable(), stand, now + SHARED_STAND_LEASE_TICKS));
 				return stand;
 			}
@@ -465,11 +493,14 @@ public final class JobUtil {
 	}
 
 	private static boolean availableSharedStand(Ctx c, BlockPos target, BlockPos stand, Vec3 interactionPoint,
-		double interactionDistance, Map<UUID, SharedStandReservation> reservations, Set<BlockPos> occupied, UUID resident) {
+		double interactionDistance, Map<UUID, SharedStandReservation> reservations, Set<BlockPos> occupied, UUID resident,
+			boolean freshGeometryProven) {
 		if (!de.villagerplus.world.LoadedColumns.ready(c.level(), stand) || occupied.contains(stand)
 			|| Vec3.atBottomCenterOf(stand).distanceToSqr(interactionPoint) > interactionDistance * interactionDistance) return false;
-		Vec3 safe = safeSpot(c.level(), Vec3.atBottomCenterOf(stand));
-		if (safe == null || !BlockPos.containing(safe).equals(stand)) return false;
+		if (!freshGeometryProven) {
+			Vec3 safe = safeSpot(c.level(), Vec3.atBottomCenterOf(stand));
+			if (safe == null || !BlockPos.containing(safe).equals(stand)) return false;
+		}
 		for (Map.Entry<UUID, SharedStandReservation> entry : reservations.entrySet()) {
 			SharedStandReservation reservation = entry.getValue();
 			if (!entry.getKey().equals(resident) && reservation.target().equals(target) && reservation.stand().equals(stand)) return false;
@@ -517,6 +548,11 @@ public final class JobUtil {
 			return false;
 		}
 		longRouteSearches++;
+		// Classify a search that was already going to run; never change cache/rescue policy.
+		if (cached == null) longRouteMissCold++;
+		else if (!cached.goal().equals(pos)) longRouteMissGoalChange++;
+		else if (c.now() >= cached.retryAt()) longRouteMissExpired++;
+		else longRouteMissNearWaypoint++;
 		var route=de.villagerplus.build.Builder.workPath(c,pos);
 		if(route==null||!route.canReach()) {
 			LONG_ROUTE_ATTEMPTS.put(workerId, new LongRouteAttempt(pos.immutable(), null, c.now() + LONG_ROUTE_CACHE_TICKS));
@@ -539,7 +575,7 @@ public final class JobUtil {
 		return false;
 	}
 
-	static BlockPos cacheReachableRoute(Ctx c, BlockPos pos, net.minecraft.world.level.pathfinder.Path route) {
+	public static BlockPos cacheReachableRoute(Ctx c, BlockPos pos, net.minecraft.world.level.pathfinder.Path route) {
 		BlockPos waypoint=pos;
 		for(int i=0;i<route.getNodeCount();i++) {
 			BlockPos node=route.getNodePos(i);
@@ -664,14 +700,6 @@ public final class JobUtil {
 		return de.villagerplus.village.Lager.publicContainerAt(level, pos) != null;
 	}
 
-	enum DepositOutcome {
-		UNAVAILABLE, EN_ROUTE, WAITING_FOR_ROUTE, COMPLETED;
-
-		boolean busy() {
-			return this != UNAVAILABLE;
-		}
-	}
-
 	/**
 	 * Bringt Ueberschuss zur Dorfkiste. Gibt true zurueck, solange der Dorfbewohner damit beschaeftigt ist.
 	 *
@@ -681,7 +709,23 @@ public final class JobUtil {
 		return depositSurplusOutcome(c, requestedMatches, threshold, keep).busy();
 	}
 
+	enum DepositOutcome {
+		UNAVAILABLE, EN_ROUTE, DELIVERED;
+
+		boolean busy() { return this != UNAVAILABLE; }
+	}
+
+	/** Keeps the final stand consistent with the physical one-block arrival test for held plan timber. */
+	public static boolean depositWarehousePlanTimber(Ctx c, Predicate<ItemStack> matches) {
+		return depositSurplusOutcome(c, matches, 0, 0, true).busy();
+	}
+
 	static DepositOutcome depositSurplusOutcome(Ctx c, Predicate<ItemStack> requestedMatches, int threshold, int keep) {
+		return depositSurplusOutcome(c, requestedMatches, threshold, keep, false);
+	}
+
+	private static DepositOutcome depositSurplusOutcome(Ctx c, Predicate<ItemStack> requestedMatches, int threshold, int keep,
+			boolean exactPlanTimber) {
 		// Construction freight has a persisted owner/project and may only use its dedicated delivery/refund transaction.
 		Predicate<ItemStack> allMatches = stack -> !BuildHaul.isMarkedCargo(stack) && requestedMatches.test(stack);
 		int total = count(c.v().getInventory(), allMatches);
@@ -729,57 +773,68 @@ public final class JobUtil {
 			toMove = Math.min(Math.min(toMove, kindTotal), policyAllowed);
 		}
 		if (toMove <= 0) return DepositOutcome.UNAVAILABLE;
-		BlockPos chest = c.village() == null ? chest(c) : communalDeliveryChest(c);
-		if (chest == null) {
-			return DepositOutcome.UNAVAILABLE;
-		}
-		// Meilenstein-Gebaeude haben Vorrang: Nahrung -> Kornspeicher, Werkzeug/Ruestung -> Werkzeugkammer.
+		BlockPos chest;
+		BlockPos preselectedStand = null;
+		// A registered milestone depot serves its own goods even while the central material chest is unavailable.
 		String depotLabel = null;
 		boolean foodBridge = false;
-		String destinationDepot = c.village() == null ? null : de.villagerplus.build.Blueprints.STORAGE;
-		if (c.village() != null) {
-			BlockPos special = depot == null ? null : de.villagerplus.village.Specials.depotWithRoom(c.level(), c.village(), depot, sample);
+		String destinationDepot = null;
+		if (c.village() == null) {
+			chest = chest(c);
+		} else {
+			SpecialDelivery special = depot == null ? null : specialDeliveryChest(c, depot, inv, matches, roomByItem);
 			if (special != null) {
-				chest = special;
+				// Real compatible depot space that cannot be approached is not a full granary:
+				// keep the load rather than opening the temporary food overflow lane.
+				if (special.stand() == null) return deferBlockedDeposit(c);
+				chest = special.chest();
+				preselectedStand = special.stand();
 				destinationDepot = depot;
 				depotLabel = depot.equals(de.villagerplus.build.Blueprints.GRANARY) ? "bringt Waren zum Kornspeicher" : "bringt Waren zur Werkzeugkammer";
-			} else if (de.villagerplus.build.Blueprints.GRANARY.equals(depot)) {
-				// Before the first granary exists, food (including starter seeds) uses the ordinary village chest.
-				// The controlled food bridge (StockPolicy.insertFoodBridge) lets this internal delivery pass the material-store filter;
-				// Hoppers and villager deliveries still follow the storage filters.
-				destinationDepot = de.villagerplus.build.Blueprints.GRANARY;
-				foodBridge = true;
+			} else {
+				chest = communalDeliveryChest(c);
+				foodBridge = de.villagerplus.build.Blueprints.GRANARY.equals(depot);
+				// Before a granary has room, the capped food bridge can accept crops in public material storage.
+				destinationDepot = foodBridge ? de.villagerplus.build.Blueprints.GRANARY : de.villagerplus.build.Blueprints.STORAGE;
 			}
 		}
+		if (chest == null) return DepositOutcome.UNAVAILABLE;
 		// Ist die Dorfkiste voll, geht der Ueberschuss in den Lagerschuppen (falls das Dorf einen hat).
 		boolean toLager = false;
+		boolean mergeOnlyLager = false;
 		Container home = HopperBlockEntity.getContainerAt(c.level(), chest);
 		if (depotLabel == null && home != null && !hasEmptySlot(home) && c.village() != null && c.village().data().extra.lager.isPresent()) {
 			BlockPos lagerChest = de.villagerplus.village.Lager.chestWithRoom(c.level(), c.village().data());
+			// A no-empty-slot warehouse can still merge a compatible public material stack.
+			// Keep the existing empty-slot preference and leave food/tool fallback untouched.
+			if (lagerChest == null && !foodBridge && !sample.isEmpty()
+					&& de.villagerplus.village.StockPolicy.category(sample.getItem())
+						== de.villagerplus.village.StockPolicy.Category.MATERIAL
+					&& de.villagerplus.village.StockPolicy.acceptsMaterialStoreItem(sample.getItem())) {
+				lagerChest = de.villagerplus.village.Lager.chestWithRoom(c.level(), c.village().data(), sample);
+				mergeOnlyLager = lagerChest != null;
+			}
 			if (lagerChest != null) {
 				chest = lagerChest;
 				toLager = true;
 				destinationDepot = de.villagerplus.build.Blueprints.STORAGE;
 			}
 		}
-		BlockPos stand = deliveryStandSpot(c, chest);
-		if (stand == null) {
-			// A missing or obstructed stand is not permission to insert remotely. Keep all
-			// carried goods and let the ordinary task retry cooldown choose when to try again.
-			c.st().depositBlockedUntil = Math.max(c.st().depositBlockedUntil, c.now() + APPROACH_RETRY_COOLDOWN);
-			return DepositOutcome.UNAVAILABLE;
-		}
+		BlockPos stand = preselectedStand != null ? preselectedStand : deliveryStandSpot(c, chest);
+		if (stand == null) return deferBlockedDeposit(c);
 		// Keep the walk/anti-stuck state for this destination across job ticks. Clearing it
 		// unconditionally here restarted the movement timer every tick, so a long route
 		// could never time out or accumulate the three stuck retries.
 		c.setActivity(depotLabel != null ? depotLabel : toLager ? "bringt Waren ins Lager" : "bringt Waren zur Dorfkiste");
-		if (!approachShared(c, stand, 1.0)) {
+		// A merge-only overflow stand has the same exact one-block interaction need as a specialist depot.
+		boolean exactDispatchStand = mergeOnlyLager || preselectedStand != null || exactPlanTimber;
+		if (!(exactDispatchStand ? approachRegisteredDepot(c, stand) : approachShared(c, stand, 1.0))) {
 			// A normal route attempt remains active. Anti-stuck abort clears the target;
 			// surface that as a completed attempt so routine stages do not restart it forever.
-			if (c.st().target == null) return DepositOutcome.UNAVAILABLE;
-			return failedLongRoute(c.v(), stand, c.now()) ? DepositOutcome.WAITING_FOR_ROUTE : DepositOutcome.EN_ROUTE;
+			return c.st().target == null ? DepositOutcome.UNAVAILABLE : DepositOutcome.EN_ROUTE;
 		}
-		Container box = HopperBlockEntity.getContainerAt(c.level(), chest);
+		Container box = preselectedStand == null ? HopperBlockEntity.getContainerAt(c.level(), chest)
+			: de.villagerplus.village.Lager.publicStorageContainerAt(c.level(), chest);
 		if (box == null) {
 			return DepositOutcome.UNAVAILABLE;
 		}
@@ -814,18 +869,87 @@ public final class JobUtil {
 			// A stack the depot refuses (saplings, a full slot run) must not keep the other stacks of the load in the pockets:
 			// the next stack may well fit (a refused sapling hand used to hold twenty cobblestones back for a whole delay).
 		}
-		inv.setChanged();
-		swing(c.v());
-		c.st().cooldownUntil = c.now() + 100;
-		if (toMove > 0 && toMove >= toMoveAtStart) {
+		if (toMoveAtStart <= 0) return DepositOutcome.UNAVAILABLE;
+		if (toMove >= toMoveAtStart) {
 			// Alles voll (Dorfkiste und ggf. Lager): nichts wird weggeworfen. Spaeter erneut versuchen statt alle Arbeit zu blockieren;
 			// das Dorf baut bei voller Kiste vorrangig einen Lagerschuppen.
 			c.st().depositBlockedUntil = c.now() + 2400;
 			return DepositOutcome.UNAVAILABLE;
-		} else {
-			c.mem().jobsDone++;
 		}
-		return DepositOutcome.COMPLETED;
+		inv.setChanged();
+		swing(c.v());
+		c.st().cooldownUntil = c.now() + 100;
+		c.mem().jobsDone++;
+		return DepositOutcome.DELIVERED;
+	}
+
+	/** A depot's final one-block reach must not contradict vanilla's one-cell walk tolerance. */
+	private static boolean approachRegisteredDepot(Ctx c, BlockPos stand) {
+		if (approachShared(c, stand, 1.0)) return true;
+		// Keep the long-route waypoint tolerance. Only the reserved, selected final stand is exact.
+		var brain = c.v().getBrain();
+		var walk = brain.getMemory(MemoryModuleType.WALK_TARGET);
+		if (walk.isPresent() && stand.equals(walk.get().getTarget().currentBlockPosition())) {
+			brain.setMemory(MemoryModuleType.WALK_TARGET, new WalkTarget(stand, walk.get().getSpeedModifier(), 0));
+		}
+		return false;
+	}
+
+	private static DepositOutcome deferBlockedDeposit(Ctx c) {
+		// A missing/obstructed stand is not permission to insert remotely. Retain the load.
+		c.st().depositBlockedUntil = Math.max(c.st().depositBlockedUntil, c.now() + APPROACH_RETRY_COOLDOWN);
+		return DepositOutcome.UNAVAILABLE;
+	}
+
+	private record SpecialDelivery(BlockPos chest, BlockPos stand) { }
+	private static final SpecialDelivery BLOCKED_SPECIAL_DELIVERY = new SpecialDelivery(null, null);
+
+	private static BlockPos existingDeliveryTarget(Ctx c) {
+		synchronized (SHARED_STAND_RESERVATIONS) {
+			var reservations = SHARED_STAND_RESERVATIONS.get(c.level());
+			var own = reservations == null ? null : reservations.get(c.v().getUUID());
+			return own != null && own.expiresAt() > c.now() && own.stand().equals(c.st().target)
+				? own.target() : null;
+		}
+	}
+
+	/** Try every compatible carried stack, but probe each physical depot stand at most once and cap probes. */
+	private static SpecialDelivery specialDeliveryChest(Ctx c, String depot, Container inventory, Predicate<ItemStack> matches,
+			Map<net.minecraft.world.item.Item, Integer> roomByItem) {
+		BlockPos origin = de.villagerplus.village.Specials.get(c.village(), depot);
+		if (origin == null) return null;
+		var depots = de.villagerplus.village.Specials.locatedContainers(c.level(), c.village(), depot);
+		if (depots.size() > 1) {
+			var ordered = new java.util.ArrayList<>(depots);
+			BlockPos preferred = existingDeliveryTarget(c);
+			// Stay on a still-reserved route instead of repeatedly releasing the same stand to
+			// try a closer blocked depot. Without a route, preserve nearest-first and old tie order.
+			ordered.sort(java.util.Comparator
+				.<de.villagerplus.village.Specials.LocatedContainer>comparingInt(d -> d.pos().equals(preferred) ? 0 : 1)
+				.thenComparingDouble(d -> origin.distSqr(d.pos())));
+			depots = ordered;
+		}
+		Set<BlockPos> tried = new HashSet<>();
+		for (int i = 0; i < inventory.getContainerSize(); i++) {
+			ItemStack carried = inventory.getItem(i);
+			if (carried.isEmpty() || !matches.test(carried) || roomByItem.getOrDefault(carried.getItem(), 0) <= 0) continue;
+			for (var candidate : depots) {
+				if (tried.contains(candidate.pos())) continue;
+				Container box = candidate.container();
+				for (int slot = 0; slot < box.getContainerSize(); slot++) {
+					ItemStack stored = box.getItem(slot);
+					if (stored.isEmpty() || (ItemStack.isSameItemSameComponents(stored, carried)
+							&& stored.getCount() < stored.getMaxStackSize())) {
+						tried.add(candidate.pos());
+						BlockPos stand = deliveryStandSpot(c, candidate.pos());
+						if (stand != null) return new SpecialDelivery(candidate.pos(), stand);
+						if (tried.size() >= MAX_SPECIAL_DELIVERY_STAND_PROBES) return BLOCKED_SPECIAL_DELIVERY;
+						break;
+					}
+				}
+			}
+		}
+		return tried.isEmpty() ? null : BLOCKED_SPECIAL_DELIVERY;
 	}
 
 	/** Resolves only village-owned storage; a nearby private house chest is never a communal delivery destination. */

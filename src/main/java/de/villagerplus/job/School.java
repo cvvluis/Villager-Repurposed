@@ -34,6 +34,7 @@ import net.minecraft.world.phys.Vec3;
 /** Children attend the real school room, with qualification XP awarded only for an active teacher-led lesson. */
 public final class School {
 	private static final int LESSON_TICKS = 200;
+	private static final String TEACHING_ACTIVITY = "unterrichtet die Kinder am Lehrerpult";
 	private static final int LESSON_WINDOW_TICKS = 400;
 	private static final int TEACHER_CACHE_TICKS = 100;
 	private static final int FURNISH_RETRY_TICKS = 40;
@@ -41,6 +42,18 @@ public final class School {
 	private record LocationKey(ResourceKey<Level> dimension, long position) {}
 	private record TeacherCache(long checkedAt, UUID teacher) {}
 	private record Lesson(UUID teacher, long gameTime, long lectern) {}
+	/** The last lecture controls cadence across restart; it is not a live lecture by itself. */
+	public record LessonClock(long lectern, long gameTime) {
+		public static final com.mojang.serialization.Codec<LessonClock> CODEC =
+			com.mojang.serialization.codecs.RecordCodecBuilder.create(instance -> instance.group(
+				com.mojang.serialization.Codec.LONG.fieldOf("lectern").forGetter(LessonClock::lectern),
+				com.mojang.serialization.Codec.LONG.fieldOf("game_time").forGetter(LessonClock::gameTime)
+			).apply(instance, LessonClock::new));
+		boolean blocks(long sameLectern, long now) {
+			return lectern == sameLectern && now >= gameTime && now - gameTime < LESSON_TICKS;
+		}
+	}
+
 	private record Seat(BlockPos bench, BlockPos stand) {}
 	private record StudentSeat(Villager child, Seat seat) {}
 	private record Classroom(BlockPos school, BlockPos lectern, Direction facing, List<Seat> seats) {}
@@ -145,7 +158,9 @@ public final class School {
 		if (registered.isEmpty()) return null;
 		BlockPos school = registered.get();
 		BlockPos lectern = lectern(level, school);
-		if (lectern == null || !schoolBox(school).isInside(lectern) || !insideClassroom(level, lectern)) return null;
+		// lectern() revalidates the shared loaded, enclosed classroom geometry on both cache hits
+		// and discovery. Do not impose a separate low-ceiling assumption on generated classrooms.
+		if (lectern == null) return null;
 		Direction facing = level.getBlockState(lectern).getValue(LecternBlock.FACING);
 		List<Seat> seats = classroomSeats(level, school, lectern);
 		return seats.isEmpty() ? null : new Classroom(school, lectern, facing, seats);
@@ -156,32 +171,6 @@ public final class School {
 		BoundingBox box = schoolBox(school);
 		return de.villagerplus.build.Furnisher.schoolBenchPlan(level, box).existing().stream()
 			.map(seat -> new Seat(seat.position(), seat.stand())).toList();
-	}
-
-	private static boolean insideClassroom(ServerLevel level, BlockPos position) {
-		boolean roofed = false;
-		for (int dy = 1; dy <= 5; dy++) {
-			BlockPos above = position.above(dy);
-			if (!de.villagerplus.world.LoadedColumns.ready(level, above)) return false;
-			var state = level.getBlockState(above);
-			if (!state.isAir() && !state.canBeReplaced()) {
-				roofed = true;
-				break;
-			}
-		}
-		if (!roofed) return false;
-		int enclosedSides = 0;
-		for (Direction direction : Direction.Plane.HORIZONTAL) {
-			boolean wall = false;
-			for (int distance = 1; distance <= 4 && !wall; distance++) {
-				BlockPos candidate = position.relative(direction, distance);
-				wall = de.villagerplus.world.LoadedColumns.ready(level, candidate)
-					&& level.getBlockState(candidate).isFaceSturdy(level, candidate, direction.getOpposite());
-			}
-			if (wall) enclosedSides++;
-		}
-		// One side may be the classroom entrance; three enclosed sides plus a roof distinguish it from outdoor stairs.
-		return enclosedSides >= 3;
 	}
 
 	private static boolean safeStand(ServerLevel level, BlockPos feet) {
@@ -290,22 +279,29 @@ public final class School {
 		if (ref == null || ref.data().extra.school.isEmpty() || phase.routine || phase == Phase.NIGHT) return false;
 		Villager teacher = teacher(c.level(), ref);
 		if (teacher == null || !teacher.getUUID().equals(c.v().getUUID())) return false;
-		if (ensureFurnished(c, ref)) return true;
 		Classroom classroom = classroom(c.level(), ref);
-		if (classroom == null) return false;
-		List<StudentSeat> pupils = roster(c.level(), ref, classroom);
-		if (pupils.stream().noneMatch(pupil -> pupil.child().isAlive() && !pupil.child().isSleeping() && atAssignedSeat(pupil.child(), pupil.seat()))) return false;
+		boolean seated = classroom != null && roster(c.level(), ref, classroom).stream()
+			.anyMatch(pupil -> pupil.child().isAlive() && !pupil.child().isSleeping() && atAssignedSeat(pupil.child(), pupil.seat()));
+		// A waiting pupil in a usable room takes priority over a new optional furniture pickup.
+		// Existing paid school cargo can finish, and unrelated construction cargo stays protected.
+		boolean schoolCargo = de.villagerplus.build.Furnisher.carriesSchoolCargo(c.v(), ref.data().extra.school.get(), c.level());
+		if ((schoolCargo || (!seated && !BuildHaul.carrying(c.v()))) && ensureFurnished(c, ref)) return true;
+		if (!seated) return false;
 
-		c.setActivity("unterrichtet die Kinder am Lehrerpult");
+		c.setActivity(TEACHING_ACTIVITY);
 		Anim.hold(c, Items.WRITTEN_BOOK);
 		BlockPos teacherStand = classroom.lectern().relative(classroom.facing());
-		if (!JobUtil.approachLong(c, teacherStand, 1.6)) return true;
+		if (!approachSchoolStand(c, teacherStand, 1.0)) return true;
 		c.v().getLookControl().setLookAt(classroom.lectern().getX() + 0.5, c.v().getEyeY(), classroom.lectern().getZ() + 0.5);
-		if (c.now() >= c.st().cooldownUntil) {
+		long lectern = classroom.lectern().asLong();
+		var receipt = ref.bellEntity().getAttached(VillagerPlus.LAST_SCHOOL_LESSON);
+		if (c.now() >= c.st().cooldownUntil && (receipt == null || !receipt.blocks(lectern, c.now()))) {
+			ref.bellEntity().setAttached(VillagerPlus.LAST_SCHOOL_LESSON, new LessonClock(lectern, c.now()));
+			ref.dirty();
 			JobUtil.swing(c.v());
 			c.mem().jobsDone++;
 			c.st().cooldownUntil = c.now() + LESSON_TICKS;
-			TAUGHT.put(villageKey(c.level(), ref), new Lesson(c.v().getUUID(), c.now(), classroom.lectern().asLong()));
+			TAUGHT.put(villageKey(c.level(), ref), new Lesson(c.v().getUUID(), c.now(), lectern));
 			c.level().sendParticles(net.minecraft.core.particles.ParticleTypes.ENCHANT,
 				classroom.lectern().getX() + 0.5, classroom.lectern().getY() + 1.4, classroom.lectern().getZ() + 0.5,
 				12, 0.3, 0.2, 0.3, 0.5);
@@ -319,6 +315,39 @@ public final class School {
 		return true;
 	}
 
+	/** Teacher cooldown limits the next lecture; it must not hand the current lecture back to vanilla wandering. */
+	static boolean holdTeaching(Ctx c, Phase phase) {
+		VillageRef ref = c.village();
+		if (ref == null || phase.routine || phase == Phase.NIGHT || !TEACHING_ACTIVITY.equals(c.st().activity)) return false;
+		Lesson lesson = TAUGHT.get(villageKey(c.level(), ref));
+		if (lesson == null || !lesson.teacher().equals(c.v().getUUID()) || c.now() < lesson.gameTime()
+			|| c.now() - lesson.gameTime() >= LESSON_TICKS || !eligibleTeacher(c.v()) || !assignedTo(c.v(), c.level(), ref)) return false;
+		Classroom classroom = classroom(c.level(), ref);
+		if (classroom == null || classroom.lectern().asLong() != lesson.lectern()) return false;
+		Anim.hold(c, Items.WRITTEN_BOOK);
+		if (approachSchoolStand(c, classroom.lectern().relative(classroom.facing()), 1.0)) {
+			c.v().getLookControl().setLookAt(classroom.lectern().getX() + 0.5, c.v().getEyeY(), classroom.lectern().getZ() + 0.5);
+		}
+		return true;
+	}
+
+	private static boolean approachSchoolStand(Ctx c, BlockPos stand, double reach) {
+		var brain = c.v().getBrain();
+		if (JobUtil.approachLong(c, stand, reach)) {
+			c.v().getNavigation().stop();
+			brain.eraseMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.WALK_TARGET);
+			return true;
+		}
+		// At an assigned bench vanilla's one-block Manhattan tolerance can stop outside the real reach.
+		// Preserve long route waypoints. Only the chosen final classroom cell has zero tolerance.
+		var target = brain.getMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.WALK_TARGET);
+		if (target.isPresent() && stand.equals(target.get().getTarget().currentBlockPosition())) {
+			brain.setMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.WALK_TARGET,
+				new net.minecraft.world.entity.ai.memory.WalkTarget(stand, target.get().getSpeedModifier(), 0));
+		}
+		return false;
+	}
+
 	/** Children use an actual bench, and earn XP once per fresh lesson only while their teacher is present. */
 	public static boolean attend(Ctx c, Phase phase) {
 		VillageRef ref = c.village();
@@ -330,19 +359,24 @@ public final class School {
 			ensureFurnished(c, ref);
 			return false;
 		}
-		if (ensureFurnished(c, ref)) return true;
 		StudentSeat assigned = roster(c.level(), ref, classroom).stream()
 			.filter(pupil -> pupil.child().getUUID().equals(c.v().getUUID())).findFirst().orElse(null);
-		if (assigned == null) return false;
-
 		Villager teacher = teacher(c.level(), ref);
+		// Once the actual pupil is already at its bench, don't start another trip
+		// for optional furniture while its own teacher is coming. Finish real paid cargo.
+		boolean seatedForTeacher = assigned != null && teacher != null && atAssignedSeat(c.v(), assigned.seat());
+		boolean alreadyCarrying = de.villagerplus.build.Furnisher.carriesSchoolCargo(
+			c.v(), ref.data().extra.school.get(), c.level());
+		if ((!seatedForTeacher || alreadyCarrying) && ensureFurnished(c, ref)) return true;
+		if (assigned == null) return false;
 		Lesson lesson = activeLesson(c.level(), ref, classroom, teacher);
 		String apprenticeship = Apprentices.activity(c.level(), c.v());
 		c.setActivity(apprenticeship != null ? apprenticeship
 			: lesson != null ? teacherActivity(teacher)
 			: teacher == null ? "lernt in der Schule (Lehrer fehlt)" : "lernt in der Schule (wartet auf Unterricht)");
 		Anim.hold(c, Items.BOOK);
-		if (!JobUtil.approachLong(c, assigned.seat().stand(), 0.75)) return true;
+		if (!(teacher == null ? JobUtil.approachLong(c, assigned.seat().stand(), 0.75)
+			: approachSchoolStand(c, assigned.seat().stand(), 0.75))) return true;
 		c.v().getLookControl().setLookAt(classroom.lectern().getX() + 0.5, c.v().getEyeY(), classroom.lectern().getZ() + 0.5);
 		if (lesson == null || c.now() < c.st().cooldownUntil) return true;
 

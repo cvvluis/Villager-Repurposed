@@ -46,6 +46,15 @@ public final class EquipmentMaintenanceChecks {
 		level.setBlock(publicSupplyPos, Blocks.BARREL.defaultBlockState(), 3);
 		level.setBlock(anvil.below(), Blocks.STONE.defaultBlockState(), 3);
 		level.setBlock(anvil, Blocks.ANVIL.defaultBlockState(), 3);
+		// Provide a real loaded approach strip instead of asking the pathfinder to walk in the fixture's void.
+		for (int x = 1; x <= 8; x++) {
+			BlockPos feet = anvil.east(x);
+			level.getChunk(feet);
+			level.setBlock(feet.below(), Blocks.STONE.defaultBlockState(), 3);
+			level.setBlock(feet, Blocks.AIR.defaultBlockState(), 3);
+			level.setBlock(feet.above(), Blocks.AIR.defaultBlockState(), 3);
+		}
+
 		Specials.set(ref, de.villagerplus.build.Blueprints.TOOLSHED, shed);
 		BarrelBlockEntity depot = (BarrelBlockEntity) level.getBlockEntity(barrel);
 		BarrelBlockEntity publicSupply = (BarrelBlockEntity) level.getBlockEntity(publicSupplyPos);
@@ -59,6 +68,7 @@ public final class EquipmentMaintenanceChecks {
 		Villager smith = EntityTypes.VILLAGER.spawn(level, anvil.east(1), EntitySpawnReason.COMMAND);
 		smith.addTag("vp090_fixture");
 		smith.setNoAi(true);
+		smith.setOnGround(true);
 		var memory = smith.getAttachedOrCreate(VillagerPlus.MEMORY);
 		JobState state = JobManager.state(smith);
 		int before = pickaxe.getDamageValue();
@@ -68,6 +78,21 @@ public final class EquipmentMaintenanceChecks {
 			"smith repairs one quarter durability at the toolshed anvil");
 		check(count == depot.getItem(1).getCount() + 1,
 			"toolshed repair consumes exactly one compatible repair material");
+
+		// Old distance-only service reached through a wall two blocks from the anvil.
+		int walledDamage = pickaxe.getDamageValue(), walledStock = depot.getItem(1).getCount();
+		level.setBlock(anvil.east(), Blocks.BRICKS.defaultBlockState(), 3);
+		level.setBlock(anvil.east().above(), Blocks.BRICKS.defaultBlockState(), 3);
+		smith.setPos(net.minecraft.world.phys.Vec3.atBottomCenterOf(anvil.east(2)));
+		smith.setOnGround(true);
+		state.toolRepairNextWorkAt = 0;
+		EquipmentMaintenance.repairAtToolshed(new Ctx(level, smith, state, memory, ref, level.getGameTime() + 180));
+		check(pickaxe.getDamageValue() == walledDamage && depot.getItem(1).getCount() == walledStock,
+			"anvil repairs cannot spend durability and material through a wall within the old radius");
+		level.setBlock(anvil.east(), Blocks.AIR.defaultBlockState(), 3);
+		level.setBlock(anvil.east().above(), Blocks.AIR.defaultBlockState(), 3);
+		smith.setPos(net.minecraft.world.phys.Vec3.atBottomCenterOf(anvil.east()));
+		smith.setOnGround(true);
 
 		depot.clearContent();
 		ItemStack helmet = new ItemStack(Items.LEATHER_HELMET);

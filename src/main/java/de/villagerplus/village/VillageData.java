@@ -12,6 +12,9 @@ import java.util.TreeMap;
 import java.util.UUID;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.UUIDUtil;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 
 /** Pro Dorf gespeicherte Daten (haengen als Attachment an der Dorfglocke). */
@@ -161,6 +164,24 @@ public class VillageData {
 		}
 	}
 
+	/** Preparatory wall stock demand expires unless a live builder observes the shortage again. */
+	public static final long MAX_WALL_STOCK_REQUEST_TTL = 2400L;
+
+	public record WallStockRequest(int radius, Identifier itemId, long expiresAt) {
+		public static final Codec<WallStockRequest> CODEC = RecordCodecBuilder.create(i -> i.group(
+			Codec.intRange(1, Development.MAX_WALL_RADIUS).fieldOf("radius").forGetter(WallStockRequest::radius),
+			Identifier.CODEC.fieldOf("item").forGetter(WallStockRequest::itemId),
+			Codec.LONG.fieldOf("expires_at").forGetter(WallStockRequest::expiresAt)
+		).apply(i, WallStockRequest::new));
+		private static final MapCodec<Optional<WallStockRequest>> OPTIONAL_CODEC = CODEC.lenientOptionalFieldOf("wall_stock_request");
+
+		private boolean activeAt(long now) {
+			return now >= 0L && expiresAt > now && expiresAt - now <= MAX_WALL_STOCK_REQUEST_TTL
+				&& radius > 0 && radius <= Development.MAX_WALL_RADIUS
+				&& itemId != null && BuiltInRegistries.ITEM.getOptional(itemId).orElse(null) instanceof BlockItem;
+		}
+	}
+
 	/** Weitere Dorfdaten: Tiergehege, Abklingzeiten fuer Felder und Handelskarawanen. */
 	public static class Extra {
 		private static final MapCodec<Extra> BASE_CODEC = RecordCodecBuilder.mapCodec(i -> i.group(
@@ -192,6 +213,10 @@ public class VillageData {
 			Codec.STRING.optionalFieldOf("plan_material_wait"),
 			extra -> com.mojang.datafixers.util.Pair.of(extra.planMaterialWait, Codec.STRING.optionalFieldOf("plan_material_wait")),
 			(extra, wait) -> { extra.planMaterialWait = wait; return extra; }
+		).dependent(
+			WallStockRequest.OPTIONAL_CODEC,
+			extra -> com.mojang.datafixers.util.Pair.of(extra.wallStockRequest, WallStockRequest.OPTIONAL_CODEC),
+			(extra, request) -> { extra.wallStockRequest = request; return extra; }
 		).dependent(
 			CivicSiteSearch.CODEC.optionalFieldOf("civic_site_search"),
 			extra -> com.mojang.datafixers.util.Pair.of(extra.civicSiteSearch, CivicSiteSearch.CODEC.optionalFieldOf("civic_site_search")),
@@ -305,6 +330,8 @@ public class VillageData {
 		public Optional<BuilderPlan> planBuilder = Optional.empty();
 		/** Diagnostic for a blocked material chain, including the plan identity; absent in older saves. */
 		public Optional<String> planMaterialWait = Optional.empty();
+		/** Single exact-block request before a wall project exists; independent of all project and market rows. */
+		private Optional<WallStockRequest> wallStockRequest = Optional.empty();
 		/** Resumable pre-plan civic site search; absent when no civic search is in progress. */
 		public Optional<CivicSiteSearch> civicSiteSearch = Optional.empty();
 		/** Resumable step-wise house site search (cursor only); absent when none is running or in older saves. */
@@ -543,6 +570,26 @@ public class VillageData {
 			if (wanted.size() >= 256) break;
 			wanted.add(entry.getKey() + "#" + Math.min(Integer.MAX_VALUE, Math.max(0L, entry.getValue())));
 		}
+	}
+
+	/** An expired or invalid saved request is never offered to suppliers. */
+	public Optional<WallStockRequest> wallStockRequest(long now) {
+		return extra.wallStockRequest.filter(request -> request.activeAt(now));
+	}
+
+	/** Returns whether the attachment changed; caller marks the village dirty. */
+	public boolean setWallStockRequest(int radius, Identifier itemId, long now, long expiresAt) {
+		WallStockRequest next = new WallStockRequest(radius, itemId, expiresAt);
+		if (!next.activeAt(now) || extra.wallStockRequest.filter(next::equals).isPresent()) return false;
+		extra.wallStockRequest = Optional.of(next);
+		return true;
+	}
+
+	/** Returns whether the attachment changed; caller marks the village dirty. */
+	public boolean clearWallStockRequest() {
+		if (extra.wallStockRequest.isEmpty()) return false;
+		extra.wallStockRequest = Optional.empty();
+		return true;
 	}
 
 	public void addMarketDemand(Optional<UUID> owner, String item, int amount) {

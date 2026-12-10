@@ -1,5 +1,11 @@
 package de.villagerplus.job;
 
+import de.villagerplus.VillagerPlus;
+import de.villagerplus.build.Blueprints;
+import de.villagerplus.build.Builder;
+import de.villagerplus.build.Built;
+import de.villagerplus.village.VillageRef;
+import de.villagerplus.village.ZonePolicy;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -13,6 +19,7 @@ import net.minecraft.sounds.SoundSource;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.levelgen.Heightmap;
 
 /**
@@ -38,6 +45,8 @@ public final class SurfaceStone {
 	static final long HAND_COOLDOWN_TICKS = 100L;
 	static final long PICKAXE_COOLDOWN_TICKS = 24L;
 	private static final Map<UUID, BlockPos> TARGETS = new HashMap<>();
+	/** Retain only the changed zone cell, so lifting protection bypasses a stale empty-search cooldown. */
+	private static final Map<UUID, BlockPos> DEFERRED_BY_ZONE = new HashMap<>();
 	private static final Map<UUID, Long> NEXT_FIND = new HashMap<>();
 	private static final Map<UUID, Long> NEXT_LOG = new HashMap<>();
 	/** Quarry cells whose stand spot no walker could reach (pits, funnels): not chosen again this session. */
@@ -55,7 +64,20 @@ public final class SurfaceStone {
 		boolean hasPickaxe = !Mining.pickaxe(c.v().getInventory()).isEmpty();
 		ServerLevel level = c.level();
 		UUID id = c.v().getUUID();
+		BlockPos deferred = DEFERRED_BY_ZONE.get(id);
+		if (deferred != null && !ZonePolicy.blocksWork(c.village(), deferred)) {
+			DEFERRED_BY_ZONE.remove(id);
+			NEXT_FIND.remove(id);
+		}
 		BlockPos target = TARGETS.get(id);
+		if (target != null && ZonePolicy.blocksWork(c.village(), target)) {
+			if (DEFERRED_BY_ZONE.size() >= 128 && !DEFERRED_BY_ZONE.containsKey(id)) DEFERRED_BY_ZONE.clear();
+			DEFERRED_BY_ZONE.put(id, target);
+			TARGETS.remove(id);
+			BlockPos formerStand = standFor(level, target);
+			if (formerStand != null) JobUtil.stopRouteTo(c.v(), formerStand);
+			return false;
+		}
 		BlockPos stand = target == null ? null : standFor(level, target);
 		if (target != null && stand == null) {
 			TARGETS.remove(id);
@@ -96,6 +118,12 @@ public final class SurfaceStone {
 		c.setActivity("bricht Stein für den Bauplan");
 		Anim.hold(c, hasPickaxe ? Items.IRON_PICKAXE : Items.AIR);
 		if (!JobUtil.approachLong(c, stand, 2.8)) return true;
+		// Path admission may be several ticks old. Never break a newly protected or built-up source.
+		if (!stand.equals(standFor(level, target)) || ZonePolicy.blocksWork(c.village(), target)
+			|| withinRegisteredPlot(Builder.builtOf(c.village()), target) || nearBuilt(level, target)) {
+			TARGETS.remove(id);
+			return false;
+		}
 		List<ItemStack> drops = ResourceYield.scale(c, target, List.of(new ItemStack(Items.COBBLESTONE)));
 		if (!ResourceYield.fits(c.v().getInventory(), drops)) {
 			c.setActivity("wartet auf freien Inventarplatz");
@@ -164,6 +192,7 @@ public final class SurfaceStone {
 	/** Test hook: forget everything remembered between ticks. */
 	static void resetMemory() {
 		TARGETS.clear();
+		DEFERRED_BY_ZONE.clear();
 		NEXT_FIND.clear();
 		NEXT_LOG.clear();
 		UNREACHABLE.clear();
@@ -226,6 +255,42 @@ public final class SurfaceStone {
 		return false;
 	}
 
+	private static boolean withinRegisteredPlot(List<Built> buildings, BlockPos pos) {
+		for (Built built : buildings) {
+			int half = Blueprints.half(built.type()) + 1;
+			BlockPos origin = built.origin();
+			if (Math.abs(pos.getX() - origin.getX()) <= half && Math.abs(pos.getZ() - origin.getZ()) <= half
+				&& pos.getY() >= origin.getY() - 2 && pos.getY() <= origin.getY() + Blueprints.headroom(built.type())) return true;
+		}
+		return false;
+	}
+
+	/** Snapshot once per search; a candidate only inspects the buildings overlapping its own chunk. */
+	private static Map<Long, List<Built>> registeredPlots(VillageRef ref, BlockPos bell, int radius) {
+		Map<Long, List<Built>> byChunk = new HashMap<>();
+		for (Built built : Builder.builtOf(ref)) {
+			BlockPos origin = built.origin();
+			if (origin.getY() - 2 > bell.getY() + 14 || origin.getY() + Blueprints.headroom(built.type()) < bell.getY() - 4) continue;
+			int half = Blueprints.half(built.type()) + 1;
+			int minX = Math.max(bell.getX() - radius, origin.getX() - half);
+			int maxX = Math.min(bell.getX() + radius, origin.getX() + half);
+			int minZ = Math.max(bell.getZ() - radius, origin.getZ() - half);
+			int maxZ = Math.min(bell.getZ() + radius, origin.getZ() + half);
+			if (minX > maxX || minZ > maxZ) continue;
+			for (int x = minX >> 4; x <= maxX >> 4; x++) for (int z = minZ >> 4; z <= maxZ >> 4; z++) {
+				byChunk.computeIfAbsent(ChunkPos.pack(x, z), key -> new ArrayList<>()).add(built);
+			}
+		}
+		return byChunk;
+	}
+
+	private static boolean protectedColumn(List<ZonePolicy.Zone> zones, int x, int z) {
+		for (ZonePolicy.Zone zone : zones) {
+			if (x >= zone.minX() && x <= zone.maxX() && z >= zone.minZ() && z <= zone.maxZ()) return true;
+		}
+		return false;
+	}
+
 	private static boolean isManMade(net.minecraft.world.level.block.state.BlockState state) {
 		net.minecraft.world.level.block.Block b = state.getBlock();
 		return state.is(BlockTags.PLANKS) || state.is(BlockTags.DOORS) || state.is(BlockTags.STAIRS) || state.is(BlockTags.SLABS)
@@ -252,7 +317,12 @@ public final class SurfaceStone {
 
 	private static List<BlockPos> scan(Ctx c, BlockPos anchor, int radius) {
 		ServerLevel level = c.level();
-		BlockPos bell = c.village().bell();
+		VillageRef ref = c.village();
+		BlockPos bell = ref.bell();
+		var protectedZones = ref.bellEntity().getAttachedOrElse(VillagerPlus.ZONES, List.<ZonePolicy.Zone>of()).stream()
+			.filter(zone -> "protected".equals(zone.kind()) && ZonePolicy.validBounds(ref, zone.kind(),
+				zone.minX(), zone.minZ(), zone.maxX(), zone.maxZ())).toList();
+		var buildings = registeredPlots(ref, bell, radius);
 		BlockPos.MutableBlockPos probe = new BlockPos.MutableBlockPos();
 		List<Candidate> best = new ArrayList<>(CANDIDATES + 1);
 		for (int dx = -radius; dx <= radius; dx++) {
@@ -261,10 +331,11 @@ public final class SurfaceStone {
 				if (best.size() >= CANDIDATES && flat >= best.get(best.size() - 1).score()) continue;
 				int x = anchor.getX() + dx, z = anchor.getZ() + dz;
 				// Never leave the village's quarry area, whichever point the search is anchored at.
-				if (Math.abs(x - bell.getX()) > RADIUS || Math.abs(z - bell.getZ()) > RADIUS) continue;
+				if (Math.abs(x - bell.getX()) > RADIUS || Math.abs(z - bell.getZ()) > RADIUS || protectedColumn(protectedZones, x, z)) continue;
 				if (!de.villagerplus.world.LoadedColumns.readyChunk(level, x >> 4, z >> 4)) continue;
 				// The village bounds are large (they cover the whole search area); only keep clear of the bell itself.
 				if (Math.abs(x - bell.getX()) <= 8 && Math.abs(z - bell.getZ()) <= 8) continue;
+				List<Built> localBuildings = buildings.getOrDefault(ChunkPos.pack(x >> 4, z >> 4), List.of());
 				int top = de.villagerplus.world.LoadedColumns.heightOrMinY(level, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z) - 1;
 				for (int dy = 0; dy <= DEPTH; dy++) {
 					int y = top - dy;
@@ -272,7 +343,7 @@ public final class SurfaceStone {
 					// A quarry far below the village is a pit the walker cannot climb out of again (unreachable route home).
 					if (y < bell.getY() - 4 || y > bell.getY() + 14) continue;
 					probe.set(x, y, z);
-					if (standFor(level, probe) == null) continue;
+					if (withinRegisteredPlot(localBuildings, probe) || standFor(level, probe) == null) continue;
 					if (claimed(probe) || UNREACHABLE.contains(probe) || inRejectedRegion(probe, c.now()) || nearBuilt(level, probe)) continue;
 					long score = flat + (long) dy * dy;
 					int at = best.size();

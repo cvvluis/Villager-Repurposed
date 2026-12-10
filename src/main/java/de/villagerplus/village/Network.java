@@ -408,9 +408,9 @@ public final class Network {
 		TradeNetwork.Link targetLink = targetIndex >= 0 ? targetLinks.get(targetIndex)
 			: new TradeNetwork.Link(dimension, sourceBell, sourceName, relation, route, sourcePopulation, populationDay);
 		TradeNetwork.Link refreshedSource = new TradeNetwork.Link(dimension, targetBell, targetName,
-			sourceLink.relation(), sourceLink.route(), targetPopulation, populationDay, sourceLink.lastVisitDay());
+			sourceLink.relation(), sourceLink.route(), targetPopulation, populationDay, sourceLink.lastVisitDay(), sourceLink.mapped());
 		TradeNetwork.Link refreshedTarget = new TradeNetwork.Link(dimension, sourceBell, sourceName,
-			targetLink.relation(), targetLink.route(), sourcePopulation, populationDay, targetLink.lastVisitDay());
+			targetLink.relation(), targetLink.route(), sourcePopulation, populationDay, targetLink.lastVisitDay(), targetLink.mapped());
 		if (sourceIndex >= 0) sourceLinks.set(sourceIndex, refreshedSource);
 		else sourceLinks.add(refreshedSource);
 		if (targetIndex >= 0) targetLinks.set(targetIndex, refreshedTarget);
@@ -645,6 +645,7 @@ public final class Network {
 	// --- Registrierung: Dorfkarte an einer Dorftafel einloesen -------------------------------------
 
 	public static void register() {
+		VillageMapLinks.register();
 		UseBlockCallback.EVENT.register((player, world, hand, hit) -> {
 			if (player.isSpectator() || hand != InteractionHand.MAIN_HAND || !(world instanceof ServerLevel level) || !(player instanceof ServerPlayer sp)) {
 				return InteractionResult.PASS;
@@ -653,7 +654,7 @@ public final class Network {
 			if (!held.is(de.villagerplus.block.ModItems.DORFKARTE) || !(level.getBlockState(hit.getBlockPos()).getBlock() instanceof DorftafelBlock)) {
 				return InteractionResult.PASS;
 			}
-			redeem(level, sp, hit.getBlockPos(), held);
+			VillageMapLinks.redeem(level, sp, hit.getBlockPos(), held);
 			return InteractionResult.SUCCESS_SERVER;
 		});
 	}
@@ -664,7 +665,7 @@ public final class Network {
 		VillageMessages.system(player, Component.translatable("message.villagerplus.map_picked_up", villageName(ref)));
 	}
 
-	private static void giveCardWithoutMessage(ServerLevel level, ServerPlayer player, VillageRef ref) {
+	static ItemStack createCard(ServerLevel level, VillageRef ref) {
 		ItemStack card = new ItemStack(de.villagerplus.block.ModItems.DORFKARTE);
 		CompoundTag tag = new CompoundTag();
 		tag.putString("dim", dim(level));
@@ -672,44 +673,19 @@ public final class Network {
 		tag.putInt("y", ref.bell().getY());
 		tag.putInt("z", ref.bell().getZ());
 		tag.putString("name", villageName(ref));
+		VillageMapLinks.sign(level, ref.bellEntity(), tag);
 		card.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
 		card.set(DataComponents.CUSTOM_NAME, Component.literal("Dorfkarte: " + villageName(ref)));
-		if (!player.getInventory().add(card)) {
-			player.drop(card, false);
-		}
+		return card;
 	}
 
-	private static void redeem(ServerLevel level, ServerPlayer player, BlockPos board, ItemStack card) {
-		CustomData data = card.get(DataComponents.CUSTOM_DATA);
-		CompoundTag tag = data == null ? new CompoundTag() : data.copyTag();
-		if (!tag.contains("dim")) {
-			VillageMessages.system(player, Component.translatable("message.villagerplus.map_empty"));
-			return;
-		}
-		String cardDim = tag.getStringOr("dim", "");
-		BlockPos srcPos = new BlockPos(tag.getIntOr("x", 0), tag.getIntOr("y", 0), tag.getIntOr("z", 0));
-		VillageRef target = Villages.villageNear(level, board, 96);
-		if (target == null) {
-			VillageMessages.system(player, Component.translatable("message.villagerplus.map_board_no_village"));
-			return;
-		}
-		if (!cardDim.equals(dim(level))) {
-			VillageMessages.system(player, Component.translatable("message.villagerplus.map_other_dimension"));
-			return;
-		}
-		if (srcPos.equals(target.bell())) {
-			VillageMessages.system(player, Component.translatable("message.villagerplus.map_same_bell"));
-			return;
-		}
-		if (!de.villagerplus.world.LoadedColumns.ready(level, srcPos) || !(level.getBlockEntity(srcPos) instanceof BellBlockEntity srcBell)) {
-			VillageMessages.system(player, Component.translatable("message.villagerplus.map_home_missing"));
-			return;
-		}
-		if (Math.sqrt(srcPos.distSqr(target.bell())) > MAX_DISTANCE) {
-			VillageMessages.system(player, Component.translatable("message.villagerplus.map_too_far"));
-			return;
-		}
-		VillageRef source = new VillageRef(srcPos, srcBell.getAttachedOrCreate(VillagerPlus.VILLAGE), srcBell);
+	private static void giveCardWithoutMessage(ServerLevel level, ServerPlayer player, VillageRef ref) {
+		ItemStack card = createCard(level, ref);
+		if (!player.getInventory().add(card)) player.drop(card, false);
+	}
+
+	static void linkByMap(ServerLevel level, ServerPlayer player, VillageRef source, VillageRef target, ItemStack card) {
+		if (!validVillageRef(level, source) || !validVillageRef(level, target) || source.bell().equals(target.bell())) return;
 		TradeNetwork a = of(source.bellEntity());
 		TradeNetwork b = of(target.bellEntity());
 		String dim = dim(level);
@@ -722,9 +698,9 @@ public final class Network {
 			return;
 		}
 		List<TradeNetwork.Link> la = new ArrayList<>(a.links());
-		la.add(new TradeNetwork.Link(dim, target.bell(), villageName(target), 10, false, -1, -1L));
+		la.add(new TradeNetwork.Link(dim, target.bell(), villageName(target), 10, false, -1, -1L, -1L, true));
 		List<TradeNetwork.Link> lb = new ArrayList<>(b.links());
-		lb.add(new TradeNetwork.Link(dim, source.bell(), villageName(source), 10, false, -1, -1L));
+		lb.add(new TradeNetwork.Link(dim, source.bell(), villageName(source), 10, false, -1, -1L, -1L, true));
 		save(source.bellEntity(), a.withLinks(la));
 		save(target.bellEntity(), b.withLinks(lb));
 		card.shrink(1);
@@ -811,7 +787,7 @@ public final class Network {
 			}
 			if (action.equals(ACTION_GREET)) {
 				long until = net.cooldowns().getOrDefault(key, 0L);
-				if (now < until) return ActionOutcome.failure("Das geht erst wieder in " + ((until - now) / 1200 + 1) + " Minuten Spielzeit.");
+				if (now < until) return ActionOutcome.failure(cooldownMessage(now, until));
 				TradeNetwork queued = queueRemoteGreeting(net, link.dimension(), link.bell(), now);
 				if (queued == null) return ActionOutcome.failure("Für dieses Dorf ist bereits ein Gruß vorgemerkt oder die Warteliste ist voll.");
 				save(source.bellEntity(), queued);
@@ -839,9 +815,9 @@ public final class Network {
 		link = net.links().get(selected);
 		key = pairKey(source, target, action);
 		TradeNetwork tnet = reconciled.changed() ? reconciled.target() : of(target.bellEntity());
-		long until = Math.max(net.cooldowns().getOrDefault(key, 0L), tnet.cooldowns().getOrDefault(key, 0L));
+		long until = bilateralCooldownUntil(net, tnet, key);
 		if (!action.equals(ACTION_ROUTE) && now < until) {
-			return ActionOutcome.failure("Das geht erst wieder in " + ((until - now) / 1200 + 1) + " Minuten Spielzeit.");
+			return ActionOutcome.failure(cooldownMessage(now, until));
 		}
 		return switch (action) {
 			case ACTION_SWAP -> swap(level, source, target, key, now);
@@ -850,6 +826,41 @@ public final class Network {
 			case ACTION_GREET -> greet(level, source, target, key, now);
 			default -> ActionOutcome.failure("Unbekannte Dorfaktion.");
 		};
+	}
+
+	private static long bilateralCooldownUntil(TradeNetwork local, TradeNetwork peer, String key) {
+		return Math.max(local.cooldowns().getOrDefault(key, 0L), peer.cooldowns().getOrDefault(key, 0L));
+	}
+
+	/** Read-only snapshot for a live reciprocal row. Route, approval, card and teleport do not use these timers. */
+	static String actionCooldownSummary(TradeNetwork local, TradeNetwork peer, BlockPos from, BlockPos to, long now) {
+		if (peer == null) return "";
+		List<String> active = new ArrayList<>(3);
+		appendActionCooldown(active, "Tausch", local, peer, from, to, now, ACTION_SWAP);
+		appendActionCooldown(active, "Gäste", local, peer, from, to, now, ACTION_INVITE);
+		appendActionCooldown(active, "Gruß", local, peer, from, to, now, ACTION_GREET);
+		return String.join(", ", active);
+	}
+
+	private static void appendActionCooldown(List<String> active, String name, TradeNetwork local, TradeNetwork peer,
+			BlockPos from, BlockPos to, long now, String action) {
+		long seconds = remainingCooldownSeconds(now, bilateralCooldownUntil(local, peer, pairKey(from, to, action)));
+		if (seconds == 0L) return;
+		long remainder = seconds % 60L;
+		active.add(name + " " + seconds / 60L + ":" + (remainder < 10L ? "0" : "") + remainder);
+	}
+
+	/** Use simulation ticks once; the exact last tick is still blocked, never the first eligible tick. */
+	static long remainingCooldownSeconds(long now, long until) {
+		if (until <= now) return 0L;
+		long ticks = until - now;
+		return 1L + (ticks - 1L) / 20L;
+	}
+
+	static String cooldownMessage(long now, long until) {
+		long seconds = remainingCooldownSeconds(now, until);
+		return "Diese Aktion ist noch " + String.format(java.util.Locale.ROOT, "%d:%02d", seconds / 60L, seconds % 60L)
+			+ " Min. gesperrt (bei normalem Spieltempo).";
 	}
 
 	private static boolean validApprovalBoard(ServerLevel level, ServerPlayer player, BlockPos board, VillageRef source) {
@@ -946,7 +957,7 @@ public final class Network {
 		if (box != null) {
 			out.add(box);
 		}
-		out.addAll(Lager.containers(level, v.data()));
+		out.addAll(Lager.warehouseSources(level, v));
 		return out;
 	}
 
@@ -1041,12 +1052,18 @@ public final class Network {
 		return u;
 	}
 
-	private static ActionOutcome swap(ServerLevel level, VillageRef a, VillageRef b, String key, long now) {
+	static ActionOutcome swap(ServerLevel level, VillageRef a, VillageRef b, String key, long now) {
 		if (!loadedStores(level,a) || !loadedStores(level,b)) return ActionOutcome.failure("Das Nachbardorf ist nicht erreichbar; ein Kisten-Chunk ist nicht geladen.");
 		List<Container> sa = stores(level, a);
 		List<Container> sb = stores(level, b);
 		if (sa.isEmpty() || sb.isEmpty()) {
 			return ActionOutcome.failure("Eines der Dörfer hat keine erreichbare Dorfkiste.");
+		}
+		// Both sides must be physically distinct before simulating or committing independent copies.
+		for (Container source : sa) for (Container target : sb) {
+			if (Lager.sharesSlots(source, target)) {
+				return ActionOutcome.failure("Beide Dörfer greifen auf dieselbe Kiste zu; es wurde nichts getauscht.");
+			}
 		}
 		Map<Item, Integer> surA = surplus(sa);
 		Map<Item, Integer> surB = surplus(sb);
@@ -1130,7 +1147,8 @@ public final class Network {
 		List<String> rows = new ArrayList<>();
 		List<TradeNetwork.Link> links = new ArrayList<>(n.links());
 		boolean changed = false;
-		long day = level.getGameTime() / 24000L;
+		long now = level.getGameTime();
+		long day = now / 24000L;
 		for (int i = 0; i < links.size(); i++) {
 			TradeNetwork.Link l = links.get(i);
 			VillageRef other = resolve(level, l);
@@ -1154,17 +1172,20 @@ public final class Network {
 				: !linkedBothWays ? "Rückverbindung fehlt · lokale Bilanz: " + localBalance : localBalance;
 			String approval = approvalSummary(n, peer, ref.bell(), l.bell(), linkedBothWays);
 			int roadPercent = Roads.progress(ref, l, Market.of(ref).plaza().orElse(ref.bell()));
-			String road = roadStatus(l, roadPercent);
-			String rail = railStatus(level, ref, l, other, linkedBothWays);
+			boolean newRouteTooFar = newRouteTooFar(level, ref, l, other);
+			String road = newRouteTooFar && Roads.roadLinkActive(l) ? "zu weit für Neubau (X+Z über 640)" : roadStatus(l, roadPercent);
+			String rail = railStatus(level, ref, l, other, linkedBothWays, newRouteTooFar);
 			String neighborName = other == null ? l.name() : villageName(other);
 			if (neighborName == null || neighborName.isBlank()) {
 				neighborName = "Nachbardorf bei " + l.bell().getX() + ", " + l.bell().getZ();
 			}
 			String relation = l.relation() + " (" + stage(l.relation()) + ") · " + linkVisitLabel(day, l.lastVisitDay());
 			String pending = pendingActionIds(n, l.dimension(), l.bell());
+			String cooldown = linkedBothWays ? actionCooldownSummary(n, peer, ref.bell(), l.bell(), now) : "";
 			rows.add(displayCell(neighborName) + "|" + (int) Math.sqrt((double) dx * dx + (double) dz * dz) + " Blöcke " + dir + "|" + dir + "|" + pop + "|" + relation + "|"
 				+ road + "|" + (loaded ? "1" : "0") + "|" + trade + "|" + approval + "|" + rail + "|" + (linkedBothWays ? "1" : "0")
-				+ "|" + l.dimension() + "|" + l.bell().asLong() + "||" + pending + "|" + (l.route() ? "an" : "aus"));
+				+ "|" + l.dimension() + "|" + l.bell().asLong() + "||" + pending + "|" + (l.route() ? "an" : "aus")
+				+ (cooldown.isEmpty() ? "" : "|" + cooldown));
 		}
 		if (changed) {
 			save(ref.bellEntity(), n.withLinks(links));
@@ -1235,7 +1256,19 @@ public final class Network {
 		return bounded >= 100 ? "fertig" : "im Bau " + bounded + " %";
 	}
 
-	private static String railStatus(ServerLevel level, VillageRef ref, TradeNetwork.Link link, VillageRef other, boolean linkedBothWays) {
+	private static boolean newRouteTooFar(ServerLevel level, VillageRef ref, TradeNetwork.Link link, VillageRef other) {
+		if (!dim(level).equals(link.dimension()) || !RoadRoute.freshRouteBeyondLimit(ref.bell(), link.bell())) return false;
+		Map<String, Long> ours = ref.bellEntity().getAttachedOrElse(VillagerPlus.ROADS, Map.of());
+		if (RoadRoute.existingRouteCanResume(ours, link.dimension() + link.bell().asLong(), ref.bell(), link.bell())) return false;
+		if (other != null) {
+			Map<String, Long> peer = other.bellEntity().getAttachedOrElse(VillagerPlus.ROADS, Map.of());
+			if (RoadRoute.existingRouteCanResume(peer, link.dimension() + ref.bell().asLong(), ref.bell(), link.bell())) return false;
+		}
+		return true;
+	}
+
+	static String railStatus(ServerLevel level, VillageRef ref, TradeNetwork.Link link, VillageRef other,
+			boolean linkedBothWays, boolean newRouteTooFar) {
 		if (other == null) return "Nachbar nicht geladen";
 		if (!linkedBothWays) return "Verbindung unvollständig";
 		TradeNetwork peer = of(other.bellEntity());
@@ -1248,24 +1281,49 @@ public final class Network {
 		Map<String, Long> peerRoads = other.bellEntity().getAttachedOrElse(VillagerPlus.ROADS, Map.of());
 		String ownRouteKey = dim(level) + other.bell().asLong();
 		String peerRouteKey = dim(level) + ref.bell().asLong();
-		int length = RoadRoute.length(ownRoads, ownRouteKey, ref.bell(), other.bell());
-		int last = length / 2 + 1;
-		int ownStart = stationStartForStatus(level, ref, other, ownRoads, ownRouteKey);
-		int peerStart = stationStartForStatus(level, other, ref, peerRoads, peerRouteKey);
 		int ownCursor = railCursor(ownRoads, ref.bell(), other.bell());
 		int peerCursor = railCursor(peerRoads, other.bell(), ref.bell());
+		if (newRouteTooFar && ownCursor == 0 && peerCursor == 0) return "zu weit für Neubau";
+		var ownRoute = RoadRoute.decodeSavedPoints(ownRoads, ownRouteKey, ref.bell(), other.bell());
+		var peerRoute = RoadRoute.decodeSavedPoints(peerRoads, peerRouteKey, other.bell(), ref.bell());
+		int length = ownRoute == null ? Roads.routeLength(ref.bell(), other.bell()) : ownRoute.length();
+		int last = length / 2 + 1;
 		boolean complete = length > 0 && ownCursor > last && peerCursor > last;
+		if (complete) return railStatus(metropolis, approved, false, 100, true);
+		int ownStart = stationStartForStatus(level, ref, other, ownRoute);
+		int peerStart = stationStartForStatus(level, other, ref, peerRoute);
 		int ownPercent = railPercent(ownCursor, ownStart, last);
 		int peerPercent = railPercent(peerCursor, peerStart, last);
 		int percent = Math.min(ownPercent, peerPercent);
-		boolean ready = approved && Roads.railReady(level, ref) && Roads.railReady(level, other);
-		return railStatus(metropolis, approved, ready, percent, complete);
+		if (!approved) return railStatus(metropolis, false, false, percent, false);
+		String localBlocker = Roads.railReadinessBlocker(level, ref);
+		if (localBlocker != null) return railReadinessStatus(percent, false, localBlocker);
+		String peerBlocker = Roads.railReadinessBlocker(level, other);
+		if (peerBlocker != null) return railReadinessStatus(percent, true, peerBlocker);
+		return railRouteStatus(percent, ownStart, peerStart);
 	}
 
-	private static int stationStartForStatus(ServerLevel level, VillageRef from, VillageRef to, Map<String, Long> state, String routeKey) {
+	static String railReadinessStatus(int progress, boolean peer, String blocker) {
+		return (progress > 0 ? "pausiert · " : "") + (peer ? "Nachbar: " : "Hier: ") + blocker;
+	}
+
+	private static final int UNKNOWN_RAIL_START = -2;
+
+	static String railRouteStatus(int percent, int ownStart, int peerStart) {
+		String blocker = "kein aktuell nutzbarer Bahnhofszugang zur Strecke";
+		if (ownStart == -1) return railReadinessStatus(percent, false, blocker);
+		if (peerStart == -1) return railReadinessStatus(percent, true, blocker);
+		if (ownStart == UNKNOWN_RAIL_START || peerStart == UNKNOWN_RAIL_START) {
+			return (percent > 0 ? "pausiert · " : "") + "Strecke noch nicht vorbereitet";
+		}
+		return railStatus(true, true, true, percent, false);
+	}
+
+	private static int stationStartForStatus(ServerLevel level, VillageRef from, VillageRef to, RoadRoute.PointSequence route) {
+		if (route == null || route.length() == 0) return UNKNOWN_RAIL_START;
 		BlockPos station = Specials.get(from, de.villagerplus.build.Blueprints.STATION);
-		if (station == null || !de.villagerplus.world.LoadedColumns.ready(level, station)) return 0;
-		return Math.max(0, Roads.stationRailStartForCheck(level, from.bell(), to.bell(), station, state, routeKey));
+		if (station == null || !de.villagerplus.world.LoadedColumns.ready(level, station)) return UNKNOWN_RAIL_START;
+		return Roads.findStationRailStart(level, from.bell(), to.bell(), station, route);
 	}
 
 	private static int railCursor(Map<String, Long> state, BlockPos from, BlockPos to) {
@@ -1287,9 +1345,9 @@ public final class Network {
 		if (!metropolis) return "erst ab Metropolen-Verbund";
 		if (complete) return approved ? "fertig" : "fertig · Zustimmung widerrufen";
 		int bounded = Math.max(0, Math.min(100, progress));
-		if (bounded > 0) return approved ? "im Bau " + bounded + " %" : "pausiert · Zustimmung fehlt";
-		if (!approved) return "Zustimmung offen";
-		return prerequisitesMet ? "bereit" : "Voraussetzungen offen";
+		if (!approved) return bounded > 0 ? "pausiert · Zustimmung fehlt" : "Zustimmung offen";
+		if (!prerequisitesMet) return bounded > 0 ? "pausiert · Voraussetzungen fehlen" : "Voraussetzungen offen";
+		return bounded > 0 ? "im Bau " + bounded + " %" : "bereit · wartet auf Baustart";
 	}
 
 	/** Zeilen fuer die Partnerorte: {@code name|spezialitaet|beziehung|besuch}. */

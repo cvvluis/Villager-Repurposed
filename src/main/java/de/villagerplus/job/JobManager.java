@@ -386,7 +386,7 @@ public final class JobManager {
 		return STATES.computeIfAbsent(v.getUUID(), id -> new JobState());
 	}
 
-	/** Read-only lookup for development diagnostics; unlike {@link #state(Villager)}, this never creates state. */
+	/** Read-only lookup; unlike {@link #state(Villager)}, this never creates state. */
 	public static JobState stateIfKnown(Villager v) {
 		return STATES.get(v.getUUID());
 	}
@@ -483,25 +483,40 @@ public final class JobManager {
 		Job job = jobFor(v);
 		JobState st = state(v);
 		Ctx ctx = new Ctx(level, v, st, mem, village, now);
+		// A new work turn must earn its own portal navigation; another job can take this one.
+		if (now >= st.cooldownUntil) st.mineIngress = null;
 		de.villagerplus.dev.G02SupplyTrace.jobSelected(level, v, village, job, phase, st, now);
 		// A compact trading stall may have no usable home route. Eat directly from a nearby player-authorized chest
 		// before weather, navigation, or work-phase early exits can defer the next scheduled meal.
 		if (Meals.eatFromAssignedChest(ctx)) {
+			st.mineIngress = null;
 			Anim.apply(v, st, now);
 			return;
 		}
 		if (LooseItemPickup.offerNearby(ctx)) {
+			st.mineIngress = null;
 			Anim.apply(v, st, now);
 			return;
 		}
 		boolean badWeather = adverseWeather(level.isRaining(), level.isThundering());
 		if (shouldShelterForWeather(level, phase, job, v.blockPosition())) {
+			st.mineIngress = null;
 			pauseForWeather(ctx);
 			return;
 		}
 		resumeAfterWeather(ctx);
 		if (job != PORTER) Caravan.releasePorter(v);
 		if (now < st.cooldownUntil) {
+			if (School.holdTeaching(ctx, phase)) {
+				Caravan.releasePorter(v);
+				Anim.apply(v, st, now);
+				return;
+			}
+			// Only the deliberate watch wait yields to a real raid, not general rest or work.
+			if (job == GUARD && isWorkPeriod(phase) && GuardDuty.interruptWatchForRaid(ctx)) {
+				Anim.apply(v, st, now);
+				return;
+			}
 			Caravan.releasePorter(v);
 			Anim.apply(v, st, now);
 			return;
@@ -603,7 +618,7 @@ public final class JobManager {
 			return;
 		}
 		// Fertigkeit: Pausen zwischen den Handgriffen werden mit der Stufe kuerzer.
-		if (st.cooldownUntil > cooldownBefore && st.cooldownUntil > now) {
+		if (st.cooldownUntil > cooldownBefore && st.cooldownUntil > now && !GuardDuty.watching(ctx)) {
 			st.cooldownUntil = now + (long) ((st.cooldownUntil - now) / Skills.speed(mem));
 		}
 		announceLevelUp(ctx);
@@ -670,6 +685,13 @@ public final class JobManager {
 		if (!adverseWeather(level.isRaining(), level.isThundering())) return false;
 		if (!isWorkPeriod(phase) || !job.indoorsDuringStorm()) return true;
 		return !isShelteredStand(level, workerStand);
+	}
+
+	/** Only ordinary work may defer vanilla's profession POI walk at a mine portal. */
+	static boolean mayHoldMineIngress(ServerLevel level, Villager v) {
+		return v.isAlive() && !v.isBaby() && !v.isSleeping() && !v.isTrading() && !busy(v)
+			&& isWorkPeriod(Phase.of(level.getOverworldClockTime()))
+			&& !adverseWeather(level.isRaining(), level.isThundering()) && !WEATHER_PAUSES.containsKey(v.getUUID());
 	}
 
 	private static boolean isWorkPeriod(Phase phase) {

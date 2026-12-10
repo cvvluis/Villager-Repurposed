@@ -14,11 +14,19 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.Display.ItemDisplay;
+import net.minecraft.world.entity.ai.goal.RunAroundLikeCrazyGoal;
+import net.minecraft.world.entity.animal.equine.AbstractHorse;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.entity.npc.wanderingtrader.WanderingTrader;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BellBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.pathfinder.Node;
+import net.minecraft.world.level.pathfinder.Path;
 import net.fabricmc.fabric.api.attachment.v1.AttachmentType;
 
 /** Isolated world-backed regression checks for caravan navigation over completed roads. */
@@ -70,6 +78,7 @@ public final class CaravanRoadChecks {
 			pave(level, roadState, source, south, southKey);
 			a.bellEntity().setAttached(VillagerPlus.ROADS, Map.copyOf(roadState));
 			a.dirty();
+			checks += checkCosmeticRiderGoal(level, source, east, eastKey);
 
 			dummy = EntityTypes.WANDERING_TRADER.create(level, EntitySpawnReason.COMMAND);
 			if (dummy == null) throw new IllegalStateException("Could not create caravan navigation fixture trader");
@@ -135,6 +144,26 @@ public final class CaravanRoadChecks {
 			int returningCursor = indexOf(roadState, eastKey, source, east, returning);
 			check(returningCursor > returningIndex && returningCursor <= eastLength
 				&& returning.distSqr(east) < returningCurrent.distSqr(east), "departing caravan advances along the same road in the reverse direction"); checks++;
+
+			Caravan.State exitLeg = (Caravan.State) returningState;
+			exitLeg.routeBell = east;
+			exitLeg.routeDimension = dimension;
+			BlockPos pavedEnd = null;
+			for (int i = eastLength; i >= 0 && pavedEnd == null; i--) {
+				pavedEnd = RoadRoute.walkablePavedFeet(level, RoadRoute.point(roadState, eastKey, source, east, i));
+			}
+			BlockPos savedOffRoadSpawn = east.offset(-18, 0, -18);
+			check(pavedEnd != null && Caravan.roadWaypoint(level, a, pavedEnd, savedOffRoadSpawn, exitLeg, true) == null
+				&& exitLeg.roadCursor > eastLength,
+				"reaching the real paved return endpoint completes the road leg"); checks++;
+			var priorDummyPosition = dummy.position();
+			BlockPos awayFromPaving = east.offset(-12, 0, -7);
+			dummy.setPos(awayFromPaving.getX() + .5, awayFromPaving.getY(), awayFromPaving.getZ() + .5);
+			check(Caravan.roadWaypoint(level, a, awayFromPaving, savedOffRoadSpawn, exitLeg, true) == null
+				&& Caravan.routeEndpointNearby(dummy, savedOffRoadSpawn, exitLeg, true),
+				"the final safe local leg can leave the endpoint radius without snapping back onto the completed road"); checks++;
+			dummy.setPos(priorDummyPosition);
+
 
 			// A route flag and geometry alone are insufficient: without any paved surface the navigator falls back.
 			unpave(level, roadState, source, east, eastKey);
@@ -220,6 +249,94 @@ public final class CaravanRoadChecks {
 			}
 		}
 		return checks;
+	}
+
+	private static int checkCosmeticRiderGoal(ServerLevel level, BlockPos source, BlockPos peer, String roadKey) {
+		var trader = de.villagerplus.entity.ModEntities.CARAVAN_TRADER.create(level, EntitySpawnReason.COMMAND);
+		var donkey = EntityTypes.DONKEY.create(level, EntitySpawnReason.COMMAND);
+		var foreignDisplay = EntityTypes.ITEM_DISPLAY.create(level, EntitySpawnReason.COMMAND);
+		var ordinaryHorse = EntityTypes.HORSE.create(level, EntitySpawnReason.COMMAND);
+		var rider = EntityTypes.VILLAGER.create(level, EntitySpawnReason.COMMAND);
+		if (trader == null || donkey == null || foreignDisplay == null || ordinaryHorse == null || rider == null) {
+			throw new IllegalStateException("Could not create cosmetic cargo rider fixtures");
+		}
+		int checks = 0;
+		try {
+			trader.setPos(Vec3.atBottomCenterOf(source.east(3)));
+			donkey.setPos(Vec3.atBottomCenterOf(source.east(6)));
+			ordinaryHorse.setPos(Vec3.atBottomCenterOf(source.east(14)));
+			foreignDisplay.setPos(trader.position());
+			rider.setPos(trader.position());
+			for (var fixture : List.of(trader, donkey, foreignDisplay, ordinaryHorse, rider)) {
+				if (!level.addFreshEntity(fixture)) throw new IllegalStateException("Could not add cargo rider fixture " + fixture.getType());
+			}
+			var visit = new Caravan.State(trader.getUUID(), level.dimension(), source, source, -1, level.getGameTime());
+			visit.routeBell = peer;
+			visit.routeDimension = Network.dim(level);
+			visit.roadKey = roadKey;
+			visit.llamas.add(donkey.getUUID());
+			Caravan.registerActiveStateForChecks(visit);
+			donkey.setLeashedTo(trader, true);
+			check(donkey.getSlot(AbstractHorse.CHEST_SLOT_OFFSET).set(new ItemStack(Items.CHEST))
+				&& donkey.getSlot(AbstractHorse.INVENTORY_SLOT_OFFSET + 2).set(new ItemStack(Items.BRICK, 3)),
+				"real chest-backed cargo prepares a cosmetic display"); checks++;
+			Caravan.syncCargoVisual(level, donkey);
+			if (!(donkey.getFirstPassenger() instanceof ItemDisplay display)) throw new IllegalStateException("Cargo sync did not mount its own display");
+			Path path = installGoalFixturePath(level, donkey, source.east(6));
+			check(!donkey.isTamed() && donkey.getNavigation().getPath() == path && !donkey.getNavigation().isDone(),
+				"untamed pack has an installed controlled two-node path before checking its native goal"); checks++;
+			var goal = new RunAroundLikeCrazyGoal(donkey, 1.2);
+			check(Caravan.hasOnlyManagedCargoRider(donkey) && !goal.canUse() && !goal.canContinueToUse()
+				&& donkey.getNavigation().getPath() == path && !donkey.isTamed() && display.getVehicle() == donkey
+				&& donkey.getSlot(AbstractHorse.INVENTORY_SLOT_OFFSET + 2).get().getCount() == 3,
+				"native untamed-rider goal yields only to tracked cosmetic cargo, without changing navigation, taming or the real freight"); checks++;
+			visit.roadKey = null;
+			check(!Caravan.hasOnlyManagedCargoRider(donkey) && goal.canContinueToUse(),
+				"the same tracked visual outside managed linked travel does not change the native goal"); checks++;
+			visit.roadKey = roadKey;
+			check(rider.startRiding(donkey, true, true) && rider.getVehicle() == donkey
+				&& donkey.getPassengers().size() == 2 && donkey.getPassengers().contains(rider)
+				&& donkey.getPassengers().contains(display) && display.getVehicle() == donkey
+				&& !Caravan.hasOnlyManagedCargoRider(donkey) && goal.canContinueToUse(),
+				"an additional actual living rider preserves the vanilla goal even with the tracked visual"); checks++;
+			rider.stopRiding();
+			display.stopRiding();
+			foreignDisplay.addTag("vp_caravan_cargo_visual");
+			foreignDisplay.addTag("vp_caravan_cargo_owner:" + donkey.getUUID());
+			check(foreignDisplay.startRiding(donkey, true, true) && donkey.getPassengers().size() == 1
+				&& donkey.getFirstPassenger() == foreignDisplay && !Caravan.hasOnlyManagedCargoRider(donkey) && goal.canContinueToUse(),
+				"an untracked lookalike passenger is never accepted from tags alone"); checks++;
+			foreignDisplay.stopRiding();
+			installGoalFixturePath(level, ordinaryHorse, source.east(14));
+			check(foreignDisplay.startRiding(ordinaryHorse, true, true) && ordinaryHorse.getPassengers().size() == 1
+				&& ordinaryHorse.getFirstPassenger() == foreignDisplay && !Caravan.hasOnlyManagedCargoRider(ordinaryHorse)
+				&& new RunAroundLikeCrazyGoal(ordinaryHorse, 1.2).canContinueToUse(),
+				"the same native goal still runs on an ordinary untamed horse"); checks++;
+			return checks;
+		} finally {
+			Caravan.removeActiveStateForChecks(trader.getUUID());
+			foreignDisplay.discard();
+			rider.discard();
+			var cargo = donkey.getSlot(AbstractHorse.INVENTORY_SLOT_OFFSET + 2);
+			if (cargo != null) cargo.set(ItemStack.EMPTY);
+			Caravan.syncCargoVisual(level, donkey);
+			donkey.discard();
+			ordinaryHorse.discard();
+			trader.discard();
+		}
+	}
+
+	/** Direct goal test: install a short synthetic path only on the already prepared, loaded road fixture. */
+	private static Path installGoalFixturePath(ServerLevel level, AbstractHorse actor, BlockPos start) {
+		BlockPos end = start.east();
+		check(actor.blockPosition().equals(start) && CaravanSites.canStand(level, actor, start, List.of())
+			&& CaravanSites.canStand(level, actor, end, List.of()), "controlled goal path uses two loaded, supported road cells");
+		actor.setOnGround(true);
+		Path path = new Path(List.of(new Node(start.getX(), start.getY(), start.getZ()),
+			new Node(end.getX(), end.getY(), end.getZ())), end, true);
+		check(actor.getNavigation().moveTo(path, 1.0) && actor.getNavigation().getPath() == path && !actor.getNavigation().isDone(),
+			"vanilla navigation accepts the controlled path for the direct goal test");
+		return path;
 	}
 
 	private static Set<BlockPos> fixturePositions(BlockPos a, BlockPos b, BlockPos c) {

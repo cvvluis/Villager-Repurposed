@@ -75,6 +75,9 @@ public final class Architect {
 	private static final int MULTI_STOREY_DECO = 4;
 	private static final int ROLE_MARKER_DECO = 8;
 	private static final int ROLE_MARKER_VARIANT = 1;
+	/** Bit 1 is unused by generated role granaries (legacy source templates use separate decoding). */
+	// Used only in the civic site-search list, never to recover a committed footprint.
+	private static final int COMPACT_GRANARY_VARIANT = 2;
 
 	/** Breite (inkl. Aussenwand) eines seitlichen Anbaus. */
 
@@ -155,9 +158,25 @@ public final class Architect {
 
 	/** Reconstructs a generated plan from its saved variant, retaining its historical feature version. */
 	public static Design designForPlan(Kind kind, int planVariant) {
+		return designForPlan(kind, planVariant, false);
+	}
+
+	static Design designForPlan(Kind kind, int planVariant, boolean compactGranary) {
 		long seed = planVariant >>> 2;
 		if (!hasRoleMarkerVersion(kind, planVariant)) return design(kind, seed, false);
-		return HouseDesignCatalog.jobHutDesign(kind, seed, design(kind, seed));
+		Design role = HouseDesignCatalog.jobHutDesign(kind, seed, design(kind, seed));
+		if (kind != Kind.GRANARY || !compactGranary) return role;
+		// Narrow, shallow granary for tight slopes. It retains the gable, paid hay crest and usable interior.
+		return new Design(kind, 3, 2, 3, role.ridgeAlongPerp(), role.overhang(), role.useBase(), role.frameBeams(),
+			role.halfTimber(), false, false, 2, 0, 0, role.secondWallUpper(), 0, role.deco());
+	}
+
+	static int compactGranaryVariant(int variant) {
+		return variant | ROLE_MARKER_VARIANT | COMPACT_GRANARY_VARIANT;
+	}
+
+	static boolean isCompactGranaryVariant(int variant) {
+		return (variant & (ROLE_MARKER_VARIANT | COMPACT_GRANARY_VARIANT)) == (ROLE_MARKER_VARIANT | COMPACT_GRANARY_VARIANT);
 	}
 
 	private static boolean roleMarkerKind(Kind kind) {

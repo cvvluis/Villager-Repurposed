@@ -4,16 +4,25 @@ import de.villagerplus.Config;
 import de.villagerplus.VillagerMemory;
 import de.villagerplus.VillagerPlus;
 import de.villagerplus.build.HouseTemplate;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import it.unimi.dsi.fastutil.longs.LongSet;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.Direction;
 import net.minecraft.core.GlobalPos;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.resources.Identifier;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.ProblemReporter;
+import net.minecraft.util.RandomSource;
 import net.minecraft.world.Container;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityTypes;
@@ -22,6 +31,9 @@ import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.StructureManager;
+import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.block.BedBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -31,6 +43,14 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
 import net.minecraft.world.level.block.state.properties.BedPart;
 import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
+import net.minecraft.world.level.chunk.ChunkGenerator;
+import net.minecraft.world.level.levelgen.structure.BoundingBox;
+import net.minecraft.world.level.levelgen.structure.Structure;
+import net.minecraft.world.level.levelgen.structure.StructurePiece;
+import net.minecraft.world.level.levelgen.structure.StructureStart;
+import net.minecraft.world.level.levelgen.structure.pieces.PiecesContainer;
+import net.minecraft.world.level.levelgen.structure.pieces.StructurePieceSerializationContext;
+import net.minecraft.world.level.levelgen.structure.pieces.StructurePieceType;
 import net.minecraft.world.level.storage.TagValueInput;
 import net.minecraft.world.level.storage.TagValueOutput;
 
@@ -66,13 +86,34 @@ public final class PrivateChestProvisioningChecks {
 		BlockPos unverifiedBed = bed.north(16);
 		BlockPos unverifiedDoor = unverifiedBed.south(4);
 		BlockPos granaryChestPos = bed.west(20);
+		BlockPos wideBed = bed.east(15).north(24);
+		BlockPos wideDoor = wideBed.west(6);
+		BoundingBox wideBounds = new BoundingBox(wideDoor.getX(), wideBed.getY() - 1, wideBed.getZ() - 4,
+			wideBed.getX() + 4, wideBed.getY() + 3, wideBed.getZ() + 5);
+		BlockPos upstairsBed = bed.east(34).north(24);
+		BlockPos lowerDoor = upstairsBed.offset(-7, -5, 1);
+		var stairBounds = new BoundingBox(upstairsBed.getX() - 8, upstairsBed.getY() - 6, upstairsBed.getZ() - 4,
+			upstairsBed.getX() + 4, upstairsBed.getY() + 3, upstairsBed.getZ() + 5);
+		BlockPos sharedFloorBed = bed.east(33).south(18);
+		BlockPos freestanding = bed.east(52).south(18);
+		BoundingBox compactBounds = new BoundingBox(freestanding.getX() - 3, freestanding.getY() - 1, freestanding.getZ() - 5,
+			freestanding.getX() + 3, freestanding.getY() + 3, freestanding.getZ() + 3);
 		List<BlockPos> fixture = new ArrayList<>(fixturePositions(bed));
+		fixture.addAll(fixturePositions(sharedFloorBed));
+		for (BlockPos pos : BlockPos.betweenClosed(compactBounds.minX(), compactBounds.minY(), compactBounds.minZ(),
+				compactBounds.maxX(), compactBounds.maxY(), compactBounds.maxZ())) fixture.add(pos.immutable());
 		fixture.addAll(fixturePositions(movedBed));
 		fixture.addAll(fixturePositions(secondBed));
 		fixture.addAll(fixturePositions(thirdBed));
 		fixture.addAll(fixturePositions(doorlessBed));
 		fixture.addAll(fixturePositions(unverifiedBed));
 		fixture.add(granaryChestPos.immutable());
+		for (BlockPos pos : BlockPos.betweenClosed(wideBounds.minX(), wideBounds.minY(), wideBounds.minZ(),
+				wideBounds.maxX(), wideBounds.maxY(), wideBounds.maxZ())) fixture.add(pos.immutable());
+		fixture.add(wideBed.north(5).below());
+		for (BlockPos pos : BlockPos.betweenClosed(stairBounds.minX(), stairBounds.minY(), stairBounds.minZ(),
+				stairBounds.maxX(), stairBounds.maxY(), stairBounds.maxZ())) fixture.add(pos.immutable());
+		fixture.add(lowerDoor.west(2).below());
 		for (BlockPos pos : fixture) {
 			level.getChunkAt(pos);
 			if (!level.getBlockState(pos).isAir() || level.getBlockEntity(pos) != null) {
@@ -82,6 +123,11 @@ public final class PrivateChestProvisioningChecks {
 		}
 		int[] passed = {0};
 		try {
+			checkWideMetadataRoom(level, wideBed, wideDoor, wideBounds, passed);
+			checkMetadataStairRoom(level, upstairsBed, lowerDoor, stairBounds, passed);
+			checkSharedFloorExit(level, sharedFloorBed, passed);
+			checkFreestandingRoom(level, village, villager, originalMemory, stocks, freestanding, compactBounds, passed);
+			checkReverseStairThroatProtection(level, village.bell(), passed);
 			BlockPos boundaryBed = new BlockPos(15, bed.getY(), 15);
 			check(passed, PrivateChestProvisioning.homeScanComplete(boundaryBed, ignored -> true)
 				&& !PrivateChestProvisioning.homeScanComplete(boundaryBed,
@@ -294,6 +340,7 @@ public final class PrivateChestProvisioningChecks {
 			}
 			check(passed, openPlacementCells == 0 && PrivateChestProvisioning.findPlacement(level, bed, door) == null,
 				"blocked-room fixture has no safe bounded chest-placement cell");
+			villager.setCustomName(Component.literal("Fixture resident"));
 			Housing.update(level, villager, memory);
 			check(passed, memory.homeChest.isEmpty() && chestCount(stocks) == 1 && PrivateChestProvisioning.isPending(villager)
 				&& chestBlocksNear(level, bed) == 0 && level.getBlockState(bed.east(1)).is(Blocks.STONE),
@@ -357,12 +404,57 @@ public final class PrivateChestProvisioningChecks {
 				&& total(foodDepot, Items.BREAD) == 0,
 				"verified private home storage receives a small food reserve paid from the actual public granary");
 			BlockEntity provisionedEntity = level.getBlockEntity(placed);
+			Component generatedTitle = Component.translatable("gui.villagerplus.private_home_chest", Component.literal("Fixture resident"));
+			check(passed, provisionedEntity instanceof net.minecraft.world.level.block.entity.ChestBlockEntity labeled
+				&& generatedTitle.equals(labeled.getCustomName()), "verified chest shows a durable localized resident title");
+			var reloadedTitle = provisionedEntity == null ? null : BlockEntity.loadStatic(placed, level.getBlockState(placed),
+				provisionedEntity.saveWithFullMetadata(level.registryAccess()), level.registryAccess());
+			// Vanilla's codec normalizes a plain literal argument to a string without changing the translated content.
+			Component normalizedTitle = Component.translatable("gui.villagerplus.private_home_chest", "Fixture resident");
+			check(passed, reloadedTitle instanceof net.minecraft.world.level.block.entity.ChestBlockEntity labeled
+				&& (generatedTitle.equals(labeled.getCustomName()) || normalizedTitle.equals(labeled.getCustomName()))
+				&& labeled.getCustomName().equals(labeled.getDisplayName())
+				&& villager.getUUID().equals(labeled.getAttached(VillagerPlus.OWNER)) && total(labeled, Items.BREAD) == 3,
+				"serialized private chest retains the actual menu title, verified owner and paid reserve without a live label overlay");
+			Component customTitle = Component.literal("Keep the existing title");
+			if (provisionedEntity instanceof net.minecraft.world.level.block.entity.ChestBlockEntity labeled) {
+				labeled.applyComponents(labeled.collectComponents(),
+					net.minecraft.core.component.DataComponentPatch.builder().set(DataComponents.CUSTOM_NAME, customTitle).build());
+			}
+			int[] roomProofs = {0};
+			boolean reused = PrivateChestProvisioning.ensure(level, villager, memory, village, (world, chest, home, entrance, owner) -> {
+				roomProofs[0]++;
+				return PrivateChestProvisioning.validOwnedHomeChest(world, chest, home, entrance, owner);
+			});
+			check(passed, reused && roomProofs[0] == 1
+				&& provisionedEntity instanceof net.minecraft.world.level.block.entity.ChestBlockEntity labeled
+				&& customTitle.equals(labeled.getCustomName()) && total(provisionedHome, Items.BREAD) == 3,
+				"reusing a chest proves real room geometry once, preserves the title, and retains paid food");
 			check(passed, provisionedHome != null && total(provisionedHome, Items.EMERALD) == 0
 				&& provisionedEntity != null && !provisionedEntity.getAttachedOrElse(VillagerPlus.PRIVATE_CHEST_PERSONAL_ITEMS, false),
 				"an initially empty resident inventory does not prematurely complete private-item provisioning");
+			UUID foreign = UUID.randomUUID();
+			villager.getInventory().setItem(0, new ItemStack(Items.EMERALD, 1));
+			try {
+				boolean finished = PrivateChestProvisioning.ensure(level, villager, memory, village, (world, chest, home, entrance, owner) -> {
+					boolean valid = PrivateChestProvisioning.validOwnedHomeChest(world, chest, home, entrance, owner);
+					provisionedEntity.setAttached(VillagerPlus.OWNER, foreign);
+					return valid;
+				});
+				check(passed, !finished && PrivateChestProvisioning.isPending(villager)
+					&& total(villager.getInventory(), Items.EMERALD) == 1 && total(provisionedHome, Items.EMERALD) == 0,
+					"an owner change after room proof still protects private cargo and leaves provisioning retryable");
+			} finally {
+				provisionedEntity.setAttached(VillagerPlus.OWNER, villager.getUUID());
+			}
 			villager.getInventory().setItem(0, new ItemStack(Items.EMERALD, 3));
 			villager.getInventory().setItem(1, new ItemStack(Items.RAW_IRON, 2));
-			PrivateChestProvisioning.ensure(level, villager, memory, village);
+			roomProofs[0] = 0;
+			check(passed, PrivateChestProvisioning.ensure(level, villager, memory, village, (world, chest, home, entrance, owner) -> {
+				roomProofs[0]++;
+				return PrivateChestProvisioning.validOwnedHomeChest(world, chest, home, entrance, owner);
+			}) && roomProofs[0] == 1, "personal goods and private food use the same validated room in one synchronous call");
+			System.out.println("VP_B05_PRIVATE_ROOM reuseBefore=3 reuseNow=" + roomProofs[0]);
 			check(passed, total(provisionedHome, Items.EMERALD) == 3 && total(villager.getInventory(), Items.EMERALD) == 0
 				&& total(villager.getInventory(), Items.RAW_IRON) == 2
 				&& provisionedEntity.getAttachedOrElse(VillagerPlus.PRIVATE_CHEST_PERSONAL_ITEMS, false)
@@ -400,6 +492,8 @@ public final class PrivateChestProvisioningChecks {
 				loadedMemory = loadedResident.getAttachedOrCreate(VillagerPlus.MEMORY);
 				check(passed, loadedEntity != null && villager.getUUID().equals(loadedEntity.getAttached(VillagerPlus.OWNER))
 					&& loadedEntity.getAttachedOrElse(VillagerPlus.PRIVATE_CHEST_PERSONAL_ITEMS, false)
+					&& loadedEntity instanceof net.minecraft.world.level.block.entity.ChestBlockEntity labeled
+					&& customTitle.equals(labeled.getCustomName())
 					&& loadedMemory.homeChest.equals(Optional.of(placed)) && !PrivateChestProvisioning.isPending(loadedResident)
 					&& loadedResident.getBrain().getMemory(MemoryModuleType.HOME).filter(home -> home.equals(GlobalPos.of(level.dimension(), bed))).isPresent(),
 					"owner, home, and provisioned chest survive block-entity and villager entity save/load round trips");
@@ -497,8 +591,16 @@ public final class PrivateChestProvisioningChecks {
 				&& Ownership.isOwnedBy(level, movedChest, villager.getUUID()) && chestCount(stocks) == migrationStockBefore
 				&& level.getBlockState(placed).isAir() && level.getBlockEntity(placed) == null
 				&& currentPrivate != null && contentsMatch(currentPrivate, oldHomeContents)
+				&& level.getBlockEntity(movedChest) instanceof net.minecraft.world.level.block.entity.ChestBlockEntity labeled
+				&& customTitle.equals(labeled.getCustomName())
 				&& !PrivateChestProvisioning.isPending(villager),
 				"migration preserves every item slot and component in a verified in-home chest without charging stock");
+			var migratedEntity = level.getBlockEntity(movedChest);
+			var reloadedMoved = migratedEntity == null ? null : BlockEntity.loadStatic(movedChest, level.getBlockState(movedChest),
+				migratedEntity.saveWithFullMetadata(level.registryAccess()), level.registryAccess());
+			check(passed, reloadedMoved instanceof net.minecraft.world.level.block.entity.ChestBlockEntity labeled
+				&& customTitle.equals(labeled.getDisplayName()) && villager.getUUID().equals(labeled.getAttached(VillagerPlus.OWNER))
+				&& contentsMatch(labeled, oldHomeContents), "player title, exact owner and slot contents survive migration and a saved NBT reload");
 			Housing.update(level, villager, memory);
 			check(passed, memory.homeChest.equals(Optional.of(movedChest))
 				&& chestCount(stocks) == migrationStockBefore
@@ -644,6 +746,443 @@ public final class PrivateChestProvisioningChecks {
 				villager.getInventory().setItem(slot, originalInventory.get(slot).copy());
 			}
 			villager.getInventory().setChanged();
+		}
+	}
+
+	/** A small exact 11×10 village piece with the bed-facing threshold five blocks west of the bed. */
+	private static void checkWideMetadataRoom(ServerLevel level, BlockPos bed, BlockPos door, BoundingBox bounds, int[] passed) {
+		var registry = level.registryAccess().lookupOrThrow(Registries.STRUCTURE);
+		Structure village = null;
+		for (Structure structure : registry) {
+			if (Identifier.withDefaultNamespace("village_plains").equals(registry.getKey(structure))) {
+				village = structure;
+				break;
+			}
+		}
+		if (village == null) throw new IllegalStateException("Private chest fixture needs a registered plains village");
+		var source = level.getChunkAt(bed);
+		var sourcePos = ChunkPos.containing(bed);
+		Map<Structure, StructureStart> beforeStarts = new HashMap<>(source.getAllStarts());
+		Map<Structure, LongSet> beforeRefs = new HashMap<>();
+		source.getAllReferences().forEach((key, set) -> beforeRefs.put(key, new LongOpenHashSet(set)));
+		try {
+			source.setAllStarts(new HashMap<>());
+			source.setAllReferences(new HashMap<>());
+			source.setStartForStructure(village, new StructureStart(village, sourcePos, 0,
+				new PiecesContainer(List.of(new HomeTestPiece(bounds)))));
+			source.addReferenceForStructure(village, sourcePos.pack());
+			for (BlockPos pos : BlockPos.betweenClosed(bounds.minX(), bounds.minY(), bounds.minZ(),
+					bounds.maxX(), bounds.maxY(), bounds.maxZ())) {
+				boolean shell = pos.getX() == bounds.minX() || pos.getX() == bounds.maxX()
+					|| pos.getZ() == bounds.minZ() || pos.getZ() == bounds.maxZ()
+					|| pos.getY() == bounds.minY() || pos.getY() == bounds.maxY();
+				if (shell && !pos.equals(door) && !pos.equals(door.above())) level.setBlock(pos, Blocks.STONE_BRICKS.defaultBlockState(), 3);
+			}
+			installBed(level, bed);
+			var lower = Blocks.OAK_DOOR.defaultBlockState().setValue(DoorBlock.FACING, Direction.WEST)
+				.setValue(DoorBlock.HALF, DoubleBlockHalf.LOWER);
+			level.setBlock(door, lower, 3);
+			level.setBlock(door.above(), lower.setValue(DoorBlock.HALF, DoubleBlockHalf.UPPER), 3);
+			for (int dy = 0; dy <= 2; dy++) level.setBlock(bed.offset(-1, dy, 2), Blocks.STONE_BRICKS.defaultBlockState(), 3);
+			BlockPos threshold = door.east();
+			BlockPos chest = bed.south(2);
+			check(passed, PrivateChestProvisioning.connectedInterior(level, bed, threshold)
+				&& PrivateChestProvisioning.validPlacement(level, chest, bed, door)
+				&& PrivateChestProvisioning.findPlacement(level, bed, door) != null,
+				"an enclosed exact village piece connects the verified door threshold beyond the old bedroom scan");
+			BlockPos side = bed.north(4);
+			level.setBlock(side, Blocks.AIR.defaultBlockState(), 3);
+			level.setBlock(side.above(), Blocks.AIR.defaultBlockState(), 3);
+			check(passed, PrivateChestProvisioning.connectedInterior(level, bed, threshold)
+				&& !PrivateChestProvisioning.validPlacement(level, side, bed, door)
+				&& PrivateChestProvisioning.findPlacement(level, bed, door) != null,
+				"an unsupported outer aperture is never eligible for a chest, but does not disqualify interior cells");
+			level.setBlock(side.north().below(), Blocks.STONE_BRICKS.defaultBlockState(), 3);
+			check(passed, !PrivateChestProvisioning.connectedInterior(level, bed, threshold)
+				&& !PrivateChestProvisioning.validPlacement(level, chest, bed, door)
+				&& PrivateChestProvisioning.findPlacement(level, bed, door) == null,
+				"the same registered house with a reachable opening in its outer shell cannot authorize any private chest");
+		} finally {
+			source.setAllStarts(beforeStarts);
+			source.setAllReferences(beforeRefs);
+		}
+	}
+
+	/** An inset wooden entrance, real five-step stair flight and separately bounded upper room. */
+	private static void checkMetadataStairRoom(ServerLevel level, BlockPos bed, BlockPos door, BoundingBox box, int[] passed) {
+		var registry = level.registryAccess().lookupOrThrow(Registries.STRUCTURE);
+		Structure village = null;
+		for (Structure structure : registry) {
+			if (Identifier.withDefaultNamespace("village_plains").equals(registry.getKey(structure))) {
+				village = structure;
+				break;
+			}
+		}
+		if (village == null) throw new IllegalStateException("Private stair fixture needs a registered plains village");
+		var source = level.getChunkAt(bed);
+		var sourcePos = ChunkPos.containing(bed);
+		Map<Structure, StructureStart> beforeStarts = new HashMap<>(source.getAllStarts());
+		Map<Structure, LongSet> beforeRefs = new HashMap<>();
+		source.getAllReferences().forEach((key, set) -> beforeRefs.put(key, new LongOpenHashSet(set)));
+		try {
+			source.setAllStarts(new HashMap<>());
+			source.setAllReferences(new HashMap<>());
+			source.setStartForStructure(village, new StructureStart(village, sourcePos, 0,
+				new PiecesContainer(List.of(new HomeTestPiece(box)))));
+			source.addReferenceForStructure(village, sourcePos.pack());
+			var brick = Blocks.STONE_BRICKS.defaultBlockState();
+			BlockPos porch = door.west();
+			for (BlockPos pos : BlockPos.betweenClosed(box.minX(), box.minY(), box.minZ(), box.maxX(), box.maxY(), box.maxZ())) {
+				boolean shell = pos.getX() == box.minX() || pos.getX() == box.maxX()
+					|| pos.getZ() == box.minZ() || pos.getZ() == box.maxZ()
+					|| pos.getY() == box.minY() || pos.getY() == box.maxY();
+				boolean upperFloor = pos.getY() == bed.getY() - 1
+					&& (pos.getX() >= bed.getX() || pos.getZ() != door.getZ() || pos.getX() < bed.getX() - 5);
+				if ((shell || upperFloor) && !pos.equals(porch) && !pos.equals(porch.above())) level.setBlock(pos, brick, 3);
+			}
+			level.setBlock(porch.west().below(), brick, 3);
+			installBed(level, bed);
+			var lower = Blocks.OAK_DOOR.defaultBlockState().setValue(DoorBlock.FACING, Direction.WEST)
+				.setValue(DoorBlock.HALF, DoubleBlockHalf.LOWER);
+			level.setBlock(door, lower, 3);
+			level.setBlock(door.above(), lower.setValue(DoorBlock.HALF, DoubleBlockHalf.UPPER), 3);
+			var step = Blocks.OAK_STAIRS.defaultBlockState().setValue(net.minecraft.world.level.block.StairBlock.FACING, Direction.EAST);
+			BlockPos stairStart = bed.offset(-5, -5, 1);
+			for (int i = 0; i < 5; i++) level.setBlock(stairStart.east(i).above(i), step, 3);
+			// A covered first step below the higher living-room ceiling.
+			level.setBlock(stairStart.above(3), brick, 3);
+			for (int dy = 0; dy <= 2; dy++) level.setBlock(bed.offset(1, dy, 2), brick, 3);
+			// Probe the east side of the partition. On its west side the actual exterior wall is
+			// eight blocks away, beyond the existing seven-block wall ray even in a valid room.
+			BlockPos upperChest = bed.east(2).south(2);
+			BlockPos downstairs = door.east().south();
+			boolean withDoor = PrivateChestProvisioning.validPlacement(level, upperChest, bed, door);
+			boolean withoutDoor = PrivateChestProvisioning.validPlacement(level, upperChest, bed, null);
+			BlockPos best = PrivateChestProvisioning.findPlacement(level, bed, null);
+			boolean downstairsAccepted = PrivateChestProvisioning.validPlacement(level, downstairs, bed, door);
+			check(passed, withDoor && withoutDoor && best != null && !downstairsAccepted,
+				"an inset real downstairs door authorizes only the upper room via five dry stairs, even without saved door memory"
+					+ " [withDoor=" + withDoor + ", withoutDoor=" + withoutDoor + ", candidate=" + best
+					+ ", downstairs=" + downstairsAccepted + "]");
+
+			BlockPos roommateBed = bed.east(3).north(2), onlyExit = roommateBed.south();
+			// A nearby west wall segment satisfies the same bounded-wall test as the safe east alcove.
+			level.setBlock(bed.east().north(), brick, 3);
+			level.setBlock(bed.east().north().above(), brick, 3);
+			boolean exitWasCandidate = PrivateChestProvisioning.validPlacement(level, onlyExit, bed, null);
+			installBed(level, roommateBed);
+			for (BlockPos side : List.of(roommateBed.west(), roommateBed.north().west())) {
+				level.setBlock(side, brick, 3);
+				level.setBlock(side.above(), brick, 3);
+			}
+			boolean exitRejected = !PrivateChestProvisioning.validPlacement(level, onlyExit, bed, null);
+			boolean safeAlternate = PrivateChestProvisioning.validPlacement(level, upperChest, bed, null);
+			check(passed, exitWasCandidate && exitRejected && safeAlternate,
+				"new upstairs chests preserve the only stair route from a roommate's real bed without rejecting a safe alternate"
+					+ " [original=" + exitWasCandidate + ", blocked=" + exitRejected + ", alternate=" + safeAlternate + "]");
+
+			BlockPos missingStair = stairStart.east(2).above(2);
+			level.setBlock(missingStair, Blocks.AIR.defaultBlockState(), 3);
+			check(passed, PrivateChestProvisioning.findPlacement(level, bed, null) == null,
+				"an air gap cannot stand in for the missing interior stair or teleport to a higher landing");
+			level.setBlock(missingStair, step, 3);
+
+			// Remove the porch bridge. The actual door still exists, but it no longer has a real outside threshold.
+			level.setBlock(porch.west().below(), Blocks.AIR.defaultBlockState(), 3);
+			check(passed, !PrivateChestProvisioning.validPlacement(level, upperChest, bed, door),
+				"a stair route to an irregular unsupported exterior doorway cannot establish a trusted entrance");
+		} finally {
+			source.setAllStarts(beforeStarts);
+			source.setAllReferences(beforeRefs);
+		}
+	}
+
+	private static final class HomeTestPiece extends StructurePiece {
+		private HomeTestPiece(BoundingBox bounds) {
+			super(StructurePieceType.JIGSAW, 0, bounds);
+		}
+
+		@Override
+		protected void addAdditionalSaveData(StructurePieceSerializationContext context, CompoundTag tag) { }
+
+		@Override
+		public void postProcess(WorldGenLevel level, StructureManager structureManager, ChunkGenerator chunkGenerator,
+			RandomSource random, BoundingBox bounds, ChunkPos chunkPos, BlockPos pivot) { }
+	}
+
+	private static void checkSharedFloorExit(ServerLevel level, BlockPos bed, int[] passed) {
+		BlockPos door = bed.south(4);
+		installRoom(level, bed, door);
+		BlockPos roommate = bed.east(3).north(2), soleExit = roommate.south(), safe = bed.east(3).south(2);
+		boolean acceptedWithoutRoommate = PrivateChestProvisioning.validPlacement(level, soleExit, bed, door);
+		installBed(level, roommate);
+		for (BlockPos wall : List.of(roommate.west(), roommate.north().west())) {
+			level.setBlock(wall, Blocks.STONE_BRICKS.defaultBlockState(), 3);
+			level.setBlock(wall.above(), Blocks.STONE_BRICKS.defaultBlockState(), 3);
+		}
+		boolean blocked = !PrivateChestProvisioning.validPlacement(level, soleExit, bed, door);
+		boolean alternate = PrivateChestProvisioning.validPlacement(level, safe, bed, door);
+		check(passed, acceptedWithoutRoommate && blocked && alternate,
+			"a wall position cannot cut another bed's sole route to the same-floor door; a safe alternative remains"
+				+ " [without roommate=" + acceptedWithoutRoommate + ", protected=" + blocked + ", alternate=" + alternate + "]");
+	}
+
+	/** Green regression: ordinary downstairs walls cannot interrupt a proven upstairs exit. */
+	private static void checkReverseStairThroatProtection(ServerLevel level, BlockPos bell, int[] passed) {
+		var origin = new BlockPos(((bell.getX()+160)>>4)<<4, level.getMaxY()-24, (((bell.getZ()+96)>>4)<<4)+5);
+		var min = origin.offset(0,-1,-3);
+		var max = origin.offset(15,8,4);
+		var box = new BoundingBox(min.getX(),min.getY(),min.getZ(),max.getX(),max.getY(),max.getZ());
+		var door = origin;
+		var throat = origin.east(4);
+		var outside = origin.west(2);
+		var lowerBed = origin.offset(2,0,3);
+		var upperBed = origin.offset(12,5,2);
+		var lowerStart = origin.offset(2,0,1);
+		var upperStart = origin.offset(12,5,0);
+		var lowerAlternate = origin.offset(1,0,-2);
+		var upperAlternate = origin.offset(14,5,2);
+		var previous = new java.util.LinkedHashMap<BlockPos,net.minecraft.world.level.block.state.BlockState>();
+		var registry = level.registryAccess().lookupOrThrow(Registries.STRUCTURE);
+		var type = registry.getValue(Identifier.withDefaultNamespace("village_plains"));
+		if (type == null) throw new IllegalStateException("Reverse stair fixture needs a registered plains village");
+		// Adjacent columns are already available to Vanilla, wall rays and the structure reference lookup.
+		for(int x=(min.getX()-8)>>4; x<=(max.getX()+8)>>4; x++)
+			for(int z=(min.getZ()-8)>>4; z<=(max.getZ()+8)>>4; z++)
+				level.getChunkAt(new BlockPos(x<<4,min.getY(),z<<4));
+		var source = level.getChunkAt(lowerBed);
+		var sourcePos = ChunkPos.containing(lowerBed);
+		var starts = new HashMap<>(source.getAllStarts());
+		Map<Structure,LongSet> refs = new HashMap<>();
+		source.getAllReferences().forEach((key,set)->refs.put(key,new LongOpenHashSet(set)));
+		Villager lowerActor = null, upperActor = null;
+		try {
+			for (BlockPos p : BlockPos.betweenClosed(min.west(2),max)) {
+				if (!level.getBlockState(p).isAir() || level.getBlockEntity(p)!=null)
+					throw new IllegalStateException("Reverse stair fixture needs completely empty elevated space at "+p);
+				previous.put(p.immutable(),level.getBlockState(p));
+			}
+			source.setAllStarts(new HashMap<>());
+			source.setAllReferences(new HashMap<>());
+			source.setStartForStructure(type,new StructureStart(type,sourcePos,0,new PiecesContainer(List.of(new HomeTestPiece(box)))));
+			source.addReferenceForStructure(type,sourcePos.pack());
+			var brick=Blocks.STONE_BRICKS.defaultBlockState();
+			for(int x=0;x<=15;x++) for(int y=-1;y<=8;y++) for(int z=-3;z<=4;z++) {
+				boolean shell=x==0 || x==15 || y==-1 || y==8 || z==-3 || z==4;
+				boolean upstairsFloor=x>=11 && y==4;
+				boolean stairSide=x>=4 && x<=10 && z!=0 && y>=0 && y<=7;
+				boolean underStair=x>=7 && x<=10 && z==0 && y>=0 && y<x-6;
+				boolean lowerRoof=x>=1 && x<=3 && y==3;
+				// Full headroom on the supported x=5 landing separates the hood from the lowest stair.
+				boolean hood=(x==4 || x==5) && z==0 && y==3;
+				if((shell||upstairsFloor||stairSide||underStair||lowerRoof||hood) && !(x==0 && z==0 && (y==0 || y==1)))
+					level.setBlock(origin.offset(x,y,z),brick,2);
+			}
+			// A top slab leaves 2.5 blocks under the throat hood, too low to hop past a chest.
+			// The separate x=5 landing lets Vanilla descend before entering that low throat.
+			level.setBlock(throat.above(2),Blocks.SPRUCE_SLAB.defaultBlockState()
+				.setValue(net.minecraft.world.level.block.SlabBlock.TYPE,net.minecraft.world.level.block.state.properties.SlabType.TOP),2);
+			level.setBlock(outside.below(),brick,2);
+			level.setBlock(outside.east().below(),brick,2);
+			var step=Blocks.SPRUCE_STAIRS.defaultBlockState().setValue(net.minecraft.world.level.block.StairBlock.FACING,Direction.EAST);
+			for(int i=0;i<5;i++) level.setBlock(origin.offset(6+i,i,0),step,2);
+			var entry=Blocks.SPRUCE_DOOR.defaultBlockState().setValue(DoorBlock.FACING,Direction.WEST)
+				.setValue(DoorBlock.OPEN,true).setValue(DoorBlock.HALF,DoubleBlockHalf.LOWER);
+			level.setBlock(door,entry,2);
+			level.setBlock(door.above(),entry.setValue(DoorBlock.HALF,DoubleBlockHalf.UPPER),2);
+			installBed(level,lowerBed);
+			installBed(level,upperBed);
+			lowerActor=spawnStairProbe(level,lowerStart);
+			upperActor=spawnStairProbe(level,upperStart);
+
+			boolean lowerOpen=completeStairPath(lowerActor,outside,"lower-open"), upperOpen=completeStairPath(upperActor,outside,"upper-open");
+			if (!upperOpen) for (BlockPos goal : List.of(origin.offset(11,5,0),origin.offset(10,5,0),origin.offset(9,4,0),
+					origin.offset(6,1,0),origin.offset(5,0,0),throat,door.east())) completeStairPath(upperActor,goal,"upper-open-segment");
+			boolean lowerSafe=PrivateChestProvisioning.validPlacement(level,lowerAlternate,lowerBed,door);
+			boolean upperSafe=PrivateChestProvisioning.validPlacement(level,upperAlternate,upperBed,door);
+			boolean admitted=PrivateChestProvisioning.validPlacement(level,throat,lowerBed,door);
+			System.out.println("VP_B05_REVERSE_STAIR BASE lowerOpen="+lowerOpen+" upperOpen="+upperOpen+" lowerSafe="+lowerSafe
+				+" upperSafe="+upperSafe+" lowerAdmission="+admitted+" throat="+throat.toShortString());
+			check(passed,lowerOpen && upperOpen && lowerSafe && upperSafe,
+				"reverse stair control establishes two genuinely walkable bed-adjacent routes, verified real house and safe furniture controls");
+
+			level.setBlock(throat,Blocks.CHEST.defaultBlockState(),2);
+			level.getPathTypeCache().invalidate(throat);
+			level.getPathTypeCache().invalidate(throat.above());
+			var physical=level.getBlockEntity(throat);
+			if(physical==null) throw new IllegalStateException("Reverse stair candidate failed to place the fixture-only chest");
+			physical.setAttached(VillagerPlus.OWNER,lowerActor.getUUID());
+			boolean upperBlocked=!completeStairPath(upperActor,outside,"upper-occupied");
+			boolean lowerRemains=completeStairPath(lowerActor,outside,"lower-occupied");
+			boolean upperGeometryBlocked=!PrivateChestProvisioning.validPlacement(level,upperAlternate,upperBed,door);
+			System.out.println("VP_B05_REVERSE_STAIR OCCUPIED upperBlocked="+upperBlocked+" lowerRemains="+lowerRemains
+				+" upperGeometryBlocked="+upperGeometryBlocked+" lowerAdmission="+admitted);
+			check(passed,upperBlocked && lowerRemains && upperGeometryBlocked,
+				"one exact physical chest blocks only the upper door/stair route without disrupting the lower bed/door");
+			level.removeBlockEntity(throat);
+			level.setBlock(throat,Blocks.AIR.defaultBlockState(),2);
+			level.getPathTypeCache().invalidate(throat);
+			level.getPathTypeCache().invalidate(throat.above());
+			check(passed,completeStairPath(upperActor,outside,"upper-restored") && completeStairPath(lowerActor,outside,"lower-restored"),
+				"removing only the fixture chest restores both exact Java paths");
+			check(passed,!admitted && PrivateChestProvisioning.validPlacement(level,lowerAlternate,lowerBed,door),
+				"lower wall placement protects the only proven upstairs stair approach, leaving the safe lower site");
+			System.out.println("VP_B05_REVERSE_STAIR PROTECTED lowerAdmission=false upperRouteCut=true lowerRoutePreserved=true");
+		} finally {
+			if(lowerActor!=null) lowerActor.discard();
+			if(upperActor!=null) upperActor.discard();
+			for(var cell:new ArrayList<>(previous.entrySet()).reversed()) {
+				var p=cell.getKey();
+				if(level.getBlockState(p).equals(cell.getValue()) && level.getBlockEntity(p)==null) continue;
+				level.removeBlockEntity(p);
+				level.setBlock(p,cell.getValue(),2);
+				level.getPathTypeCache().invalidate(p);
+			}
+			source.setAllStarts(starts);
+			source.setAllReferences(refs);
+		}
+	}
+
+	private static Villager spawnStairProbe(ServerLevel level,BlockPos start) {
+		var actor=EntityTypes.VILLAGER.create(level,EntitySpawnReason.COMMAND);
+		if(actor==null) throw new IllegalStateException("Reverse stair navigation probe could not be created");
+		actor.setPos(start.getX()+0.5,start.getY(),start.getZ()+0.5);
+		actor.setOnGround(true);
+		if(!level.addFreshEntity(actor)) { actor.discard(); throw new IllegalStateException("Reverse stair actor could not join fixture"); }
+		return actor;
+	}
+
+	private static boolean completeStairPath(Villager actor,BlockPos outside,String label) {
+		actor.getNavigation().stop();
+		var path=actor.getNavigation().createPath(outside,0);
+		var end=path==null ? null : path.getEndNode();
+		boolean exact=path!=null && path.canReach() && outside.equals(path.getTarget())
+			&& end!=null && outside.equals(end.asBlockPos());
+		System.out.println("VP_B05_REVERSE_STAIR PATH "+label+" start="+actor.blockPosition().toShortString()
+			+" goal="+outside.toShortString()+" exact="+exact+" reached="+(path!=null&&path.canReach())
+			+" target="+(path==null?"-":path.getTarget().toShortString())+" last="
+			+(end==null?"-":end.asBlockPos().toShortString())+" nodes="+(path==null?0:path.getNodeCount()));
+		return exact;
+	}
+
+	/** Reproduces the small generated two-bed house with one safe freestanding cell and an adjacent articulation. */
+	private static void checkFreestandingRoom(ServerLevel level, VillageRef village, Villager villager,
+			VillagerMemory memory, List<ContainerSnapshot> stocks, BlockPos safe, BoundingBox bounds, int[] passed) {
+		BlockPos bed = safe.east().south(), otherBed = safe.west().south();
+		BlockPos cut = safe.north(), door = cut.east(2);
+		BlockPos generatedChest = cut.west().north();
+		var registry = level.registryAccess().lookupOrThrow(Registries.STRUCTURE);
+		Structure type = registry.getValue(Identifier.withDefaultNamespace("village_plains"));
+		if (type == null) throw new IllegalStateException("Private compact fixture needs a registered plains village");
+		var source = level.getChunkAt(bed);
+		var sourcePos = ChunkPos.containing(bed);
+		Map<Structure, StructureStart> beforeStarts = new HashMap<>(source.getAllStarts());
+		Map<Structure, LongSet> beforeRefs = new HashMap<>();
+		source.getAllReferences().forEach((key, set) -> beforeRefs.put(key, new LongOpenHashSet(set)));
+		Optional<BlockPos> oldBed = memory.homeBed, oldDoor = memory.homeDoor, oldChest = memory.homeChest;
+		var oldHome = villager.getBrain().getMemory(MemoryModuleType.HOME);
+		var oldInventory = snapshotContents(villager.getInventory());
+		boolean oldPending = PrivateChestProvisioning.isPending(villager);
+		try {
+			source.setAllStarts(new HashMap<>());
+			source.setAllReferences(new HashMap<>());
+			var brick = Blocks.STONE_BRICKS.defaultBlockState();
+			for (int x = -2; x <= 2; x++) for (int z = -4; z <= 2; z++) {
+				level.setBlock(safe.offset(x, -1, z), brick, 3);
+				level.setBlock(safe.offset(x, 3, z), brick, 3);
+				if (x == -2 || x == 2 || z == -4 || z == 2) for (int y = 0; y <= 2; y++) {
+					BlockPos pos = safe.offset(x, y, z);
+					if (!pos.equals(door) && !pos.equals(door.above())) level.setBlock(pos, brick, 3);
+				}
+			}
+			var head = Blocks.BED.red().defaultBlockState().setValue(BedBlock.FACING, Direction.SOUTH)
+				.setValue(BedBlock.PART, BedPart.HEAD);
+			for (BlockPos anchor : List.of(bed, otherBed)) {
+				level.setBlock(anchor.north(), head.setValue(BedBlock.PART, BedPart.FOOT), 2);
+				level.setBlock(anchor, head, 2);
+			}
+			var lower = Blocks.SPRUCE_DOOR.defaultBlockState().setValue(DoorBlock.FACING, Direction.EAST)
+				.setValue(DoorBlock.HALF, DoubleBlockHalf.LOWER);
+			level.setBlock(door, lower, 2);
+			level.setBlock(door.above(), lower.setValue(DoorBlock.HALF, DoubleBlockHalf.UPPER), 2);
+			level.setBlock(generatedChest, Blocks.CHEST.defaultBlockState(), 3);
+			level.setBlock(generatedChest.north(), Blocks.CHEST.defaultBlockState(), 3);
+			level.setBlock(cut.east().north(2), Blocks.CRAFTING_TABLE.defaultBlockState(), 3);
+			level.setBlock(safe.south(), Blocks.OAK_SLAB.defaultBlockState(), 3);
+			check(passed, !PrivateChestProvisioning.validPlacement(level, safe, bed, door),
+				"the freestanding slot is not authorized by local room geometry without generated piece metadata");
+			source.setStartForStructure(type, new StructureStart(type, sourcePos, 0,
+				new PiecesContainer(List.of(new HomeTestPiece(bounds)))));
+			source.addReferenceForStructure(type, sourcePos.pack());
+			check(passed, PrivateChestProvisioning.validPlacement(level, safe, bed, door)
+					&& !PrivateChestProvisioning.validPlacement(level, cut, bed, door)
+					&& safe.equals(PrivateChestProvisioning.findPlacement(level, bed, door)),
+				"fully loaded generated piece permits the safe freestanding slot, not the nearby sole roommate exit"
+					+ " [selected=" + PrivateChestProvisioning.findPlacement(level, bed, door) + "]");
+			BlockPos wallSlot = cut.east().north(2);
+			level.setBlock(wallSlot, Blocks.AIR.defaultBlockState(), 3);
+			check(passed, wallSlot.equals(PrivateChestProvisioning.findPlacement(level, bed, door)),
+				"the ordinary safe wall site wins over the verified freestanding option");
+			level.setBlock(wallSlot, Blocks.CRAFTING_TABLE.defaultBlockState(), 3);
+			BlockEntity generated = level.getBlockEntity(generatedChest);
+			level.setBlock(cut, Blocks.CHEST.defaultBlockState(), 3);
+			level.getBlockEntity(cut).setAttached(VillagerPlus.OWNER, villager.getUUID());
+			check(passed, !PrivateChestProvisioning.validOwnedHomeChest(level, cut, bed, door, villager.getUUID()),
+				"saved owned chest validation reconstructs the former air cell and detects the isolated other bed");
+			level.setBlock(cut, Blocks.AIR.defaultBlockState(), 3);
+			memory.homeBed = Optional.of(bed);
+			memory.homeDoor = Optional.of(door);
+			memory.homeChest = Optional.empty();
+			villager.getBrain().setMemory(MemoryModuleType.HOME, GlobalPos.of(level.dimension(), bed));
+			if (chestCount(stocks) == 0) {
+				Container box = stocks.getFirst().container();
+				for (int i = 0; i < box.getContainerSize(); i++) if (box.getItem(i).isEmpty()) {
+					box.setItem(i, new ItemStack(Items.CHEST));
+					break;
+				}
+			}
+			// Geometry is entirely within the installed piece, but buying also requires the independent
+			// duplicate-owner scan to see every adjacent chunk within five blocks of the bed.
+			boolean complete = PrivateChestProvisioning.homeScanComplete(bed, pos -> {
+				level.getChunkAt(pos);
+				return de.villagerplus.world.LoadedColumns.ready(level, pos);
+			});
+			check(passed, complete, "all columns of the paid private chest duplicate-owner scan are loaded");
+			int before = chestCount(stocks);
+			boolean placed = PrivateChestProvisioning.ensure(level, villager, memory, village);
+			var chest = level.getBlockEntity(safe);
+			boolean validOwner = PrivateChestProvisioning.validOwnedHomeChest(level, safe, bed, door, villager.getUUID());
+			boolean validOther = PrivateChestProvisioning.validOwnedHomeChest(level, safe, bed, door, UUID.randomUUID());
+			check(passed, before > 0 && placed && memory.homeChest.equals(Optional.of(safe))
+					&& chestCount(stocks) == before - 1 && level.getBlockEntity(generatedChest) == generated
+					&& validOwner && !validOther,
+				"exactly one public chest pays for a single verified freestanding owner chest, preserving the original fixture chest"
+					+ " [placed=" + placed + ", saved=" + memory.homeChest + ", expected=" + safe
+					+ ", stock=" + before + "->" + chestCount(stocks) + ", originalUnchanged="
+					+ (level.getBlockEntity(generatedChest) == generated) + ", validOwner=" + validOwner
+					+ ", validOther=" + validOther + ", currentBlock=" + level.getBlockState(safe) + "]");
+			var restored = BlockEntity.loadStatic(safe, level.getBlockState(safe),
+				chest.saveWithFullMetadata(level.registryAccess()), level.registryAccess());
+			if (restored == null) throw new IllegalStateException("Private compact fixture chest did not deserialize");
+			level.setBlockEntity(restored);
+			memory.homeChest = Optional.empty();
+			check(passed, PrivateChestProvisioning.ensure(level, villager, memory, village)
+					&& memory.homeChest.equals(Optional.of(safe)) && chestCount(stocks) == before - 1
+					&& Ownership.isOwnedBy(level, safe, villager.getUUID()),
+				"reusing the deserialized freestanding chest preserves the exact coordinate, owner and public chest count");
+		} finally {
+			source.setAllStarts(beforeStarts);
+			source.setAllReferences(beforeRefs);
+			memory.homeBed = oldBed;
+			memory.homeDoor = oldDoor;
+			memory.homeChest = oldChest;
+			if (oldHome.isPresent()) villager.getBrain().setMemory(MemoryModuleType.HOME, oldHome.get());
+			else villager.getBrain().eraseMemory(MemoryModuleType.HOME);
+			for (int slot = 0; slot < oldInventory.size(); slot++) {
+				villager.getInventory().setItem(slot, oldInventory.get(slot).copy());
+			}
+			villager.setAttached(VillagerPlus.PRIVATE_CHEST_PENDING, oldPending);
+			restoreStocks(stocks);
 		}
 	}
 

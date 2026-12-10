@@ -163,7 +163,7 @@ public final class WoodcuttingCycleChecks {
 		check(reloadedBonus.removalConfirmed() && reloadedBonus.pendingDrops().getFirst().getCount() == 3
 			&& reloadedBonus.afterRemovalDelivered().pendingDrops().isEmpty(),
 			"persisted wood claims contain their final scaled quantity and clear it after delivery");
-		return 132;
+		return 131;
 	}
 
 	private static void check(boolean value, String message) {

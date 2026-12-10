@@ -64,7 +64,30 @@ public final class PaletteChecks {
 			Palette shelvesOnly = Palette.detect(level, bed, null, 0x51E20, bed);
 			require(shelvesOnly.wall() == Blocks.COBBLESTONE && !containsBookshelf(shelvesOnly),
 				"actual palette fallback stays buildable when bookshelves are the only full-block facade material");
-			return 2;
+			// Use the very Palette.detect overload called by Plaza.build. The only extensive base and
+			// wall samples are full-block functional cargo/POIs; a legitimate unusual masonry stays valid.
+			set(level, before, bed.below(), Blocks.BARREL.defaultBlockState());
+			set(level, before, head.below(), Blocks.BARREL.defaultBlockState());
+			for (int x = -4; x <= 4; x++) for (int z = -4; z <= 4; z++) {
+				if (Math.abs(x) != 4 && Math.abs(z) != 4) continue;
+				set(level, before, bed.offset(x, 0, z), Blocks.BARREL.defaultBlockState());
+				for (int y = 1; y <= 3; y++) set(level, before, bed.offset(x, y, z),
+					(x == 4 ? Blocks.DYED_TERRACOTTA.lightBlue() : x == -4 ? Blocks.CARTOGRAPHY_TABLE : Blocks.BARREL).defaultBlockState());
+			}
+			Palette safe = Palette.detect(level, bed, null, bed.asLong(), bed);
+			require(safe.wall() == Blocks.DYED_TERRACOTTA.lightBlue() && safe.wall2() == Blocks.DYED_TERRACOTTA.lightBlue()
+					&& !functional(safe.base()) && !functional(safe.floor()) && !functional(safe.roofFull()),
+				"new plaza paving/base and inferred structural roles reject barrels and job POIs but keep authored terracotta style");
+			Palette house = Palette.detectHouse(level, bed, null, bed.asLong(), bed);
+			require(!functional(house.base()) && !functional(house.floor()) && house.wall() == Blocks.DYED_TERRACOTTA.lightBlue(),
+				"loaded nearest-home inference also ignores cargo/POI blocks in floor and layered structural samples");
+			Palette legacy = Palette.inferUnsavedLegacyPalette(level, bed, null, bed.asLong(), bed);
+			require(legacy.base() == Blocks.BARREL && legacy.floor() == Blocks.BARREL
+					&& Palette.ofIds(legacy.ids()).equals(legacy),
+				"old committed missing-palette fallback remains historical and explicit saved/authored roles round-trip unchanged");
+			require(level.getBlockState(bed.below()).is(Blocks.BARREL) && level.getBlockEntity(bed.below()) != null,
+				"inference changes no existing furnishing or POI block");
+			return 6;
 		} finally {
 			if (manuallyAddedPoi) poi.remove(bed);
 			for (BlockPos pos : before.keySet()) level.removeBlockEntity(pos);
@@ -84,6 +107,10 @@ public final class PaletteChecks {
 			return new Cell(level.getBlockState(p), entity == null ? null : entity.saveWithFullMetadata(level.registryAccess()));
 		});
 		level.setBlock(pos, state, 3);
+	}
+
+	private static boolean functional(Block block) {
+		return block != null && (block.defaultBlockState().hasBlockEntity() || PoiTypes.hasPoi(block.defaultBlockState()));
 	}
 
 	private static boolean containsBookshelf(Palette palette) {

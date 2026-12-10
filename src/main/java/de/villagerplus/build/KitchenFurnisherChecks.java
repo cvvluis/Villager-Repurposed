@@ -85,7 +85,7 @@ public final class KitchenFurnisherChecks {
 				&& count(level, room, Blocks.BLAST_FURNACE) == blastCount && count(level, room, Blocks.CRAFTING_TABLE) == workbenchCount
 				&& count(level, room, Blocks.CAULDRON) == cauldronCount && Furnisher.collectChests(level, room).size() == chestCount,
 				"repeated furnishing is idempotent and does not add duplicate stations or chest pairs"); checks++;
-			return checks;
+			return checks + KitchenSmokerPlacementChecks.run(level, origin.east(8));
 		} finally {
 			for (Map.Entry<BlockPos, Cell> entry : before.entrySet()) {
 				BlockPos pos = entry.getKey();

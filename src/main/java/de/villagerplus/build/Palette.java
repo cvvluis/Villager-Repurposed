@@ -77,6 +77,19 @@ public record Palette(Block wall, Block wall2, Block frame, Block base, Block ro
 	/** Mit {@code site}: Die Baustoffe werden aus den Haeusern in der Naehe des Bauplatzes gelesen (passt zur Nachbarschaft). */
 
 	public static Palette detect(ServerLevel level, BlockPos bell, Villager hint, long seed, BlockPos site) {
+		return detect(level, bell, hint, seed, site, true);
+	}
+
+	/** The historical inference is only for restoring a previously committed plan with no saved palette. */
+	public static Palette inferUnsavedLegacyPalette(ServerLevel level, BlockPos bell, Villager hint, long seed, BlockPos site) {
+		return detect(level, bell, hint, seed, site, false);
+	}
+
+	static Palette inferUnsavedLegacyPalette(ServerLevel level, BlockPos bell, Villager hint) {
+		return detectAt(level, bell, hint, null, false);
+	}
+
+	private static Palette detect(ServerLevel level, BlockPos bell, Villager hint, long seed, BlockPos site, boolean safeInference) {
 
 		BlockPos at = site != null ? site : bell;
 		List<BlockPos> nearbyHomes = houses(level, at, 8);
@@ -86,8 +99,8 @@ public record Palette(Block wall, Block wall2, Block frame, Block base, Block ro
 		// available near the site.
 		List<BlockPos> sourceHome = nearbyHomes.isEmpty() ? List.of() : List.of(nearbyHomes.get(0));
 		Palette found = sourceHome.isEmpty()
-			? layered(level, bell, detectAt(level, bell, hint, site), site)
-			: layered(level, detectAt(level, bell, hint, sourceHome, false), sourceHome, false);
+			? layered(level, bell, detectAt(level, bell, hint, site, safeInference), site, safeInference)
+			: layered(level, detectAt(level, bell, hint, sourceHome, false, safeInference), sourceHome, false, safeInference);
 
 		if (!sourceHome.isEmpty() || !VANILLA_WALLS.contains(net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(found.wall).toString())) {
 
@@ -105,7 +118,7 @@ public record Palette(Block wall, Block wall2, Block frame, Block base, Block ro
 			site, 64, PoiManager.Occupancy.ANY).stream()
 			.sorted(java.util.Comparator.comparingDouble((BlockPos pos) -> pos.distSqr(site)).thenComparingLong(BlockPos::asLong))
 			.limit(1).toList();
-		Palette nearby = layered(level, detectAt(level, bell, hint, beds, true), beds, true);
+		Palette nearby = layered(level, detectAt(level, bell, hint, beds, true, true), beds, true, true);
 		return beds.isEmpty() ? curate(nearby, biomeKind(level, bell), seed) : nearby;
 	}
 
@@ -333,15 +346,15 @@ public record Palette(Block wall, Block wall2, Block frame, Block base, Block ro
 
 	 */
 
-	private static Palette layered(ServerLevel level, BlockPos bell, Palette p, BlockPos site) {
+	private static Palette layered(ServerLevel level, BlockPos bell, Palette p, BlockPos site, boolean safeInference) {
 
 		BlockPos at = site != null ? site : bell;
 
 		List<BlockPos> beds = houses(level, at, 8);
-		return layered(level, p, beds, false);
+		return layered(level, p, beds, false, safeInference);
 	}
 
-	private static Palette layered(ServerLevel level, Palette p, List<BlockPos> beds, boolean loadedOnly) {
+	private static Palette layered(ServerLevel level, Palette p, List<BlockPos> beds, boolean loadedOnly, boolean safeInference) {
 		Map<Block, Integer> row0 = new HashMap<>();
 
 		Map<Block, Integer> low = new HashMap<>();
@@ -356,7 +369,7 @@ public record Palette(Block wall, Block wall2, Block frame, Block base, Block ro
 
 				int rel = q.getY() - bed.getY();
 
-				if (s == null || s.isAir() || furnishingOnly(s.getBlock()) || VillageStyle.natural(s) || s.is(BlockTags.LOGS) || s.getBlock() instanceof StairBlock
+				if (s == null || s.isAir() || VillageStyle.natural(s) || unsuitableInferredMaterial(s, safeInference) || s.is(BlockTags.LOGS) || s.getBlock() instanceof StairBlock
 
 					|| s.getBlock() instanceof BedBlock || !s.isCollisionShapeFullBlock(level, q)) {
 
@@ -401,6 +414,12 @@ public record Palette(Block wall, Block wall2, Block frame, Block base, Block ro
 	/** Interior shelves must never become the wall, foundation, or roof material for new buildings. */
 	private static boolean furnishingOnly(Block block) {
 		return block == Blocks.BOOKSHELF || block == Blocks.CHISELED_BOOKSHELF;
+	}
+
+	/** Functional inventory/work/meeting states are not finish materials inferred from a furnishing sample. */
+	private static boolean unsuitableInferredMaterial(BlockState state, boolean safeInference) {
+		return furnishingOnly(state.getBlock()) || safeInference
+			&& (state.hasBlockEntity() || PoiTypes.hasPoi(state));
 	}
 
 	/** Aussenkante (Sockel): neben dem Block liegt gewachsener Boden oder Luft ueber Boden - kein Innenboden. */
@@ -621,20 +640,20 @@ public record Palette(Block wall, Block wall2, Block frame, Block base, Block ro
 
 	public static Palette detect(ServerLevel level, BlockPos bell, Villager hint) {
 
-		return detectAt(level, bell, hint, null);
+		return detectAt(level, bell, hint, null, true);
 
 	}
 
-	private static Palette detectAt(ServerLevel level, BlockPos bell, Villager hint, BlockPos site) {
-		return detectAt(level, bell, hint, houses(level, site != null ? site : bell, 8), false);
+	private static Palette detectAt(ServerLevel level, BlockPos bell, Villager hint, BlockPos site, boolean safeInference) {
+		return detectAt(level, bell, hint, houses(level, site != null ? site : bell, 8), false, safeInference);
 	}
 
-	private static Palette detectAt(ServerLevel level, BlockPos bell, Villager hint, List<BlockPos> beds, boolean loadedOnly) {
+	private static Palette detectAt(ServerLevel level, BlockPos bell, Villager hint, List<BlockPos> beds,
+			boolean loadedOnly, boolean safeInference) {
 		VillageStyle def = loadedOnly ? VillageStyle.defaults(hint) : VillageStyle.detect(level, bell, hint);
-		// VillageStyle supplies fallbacks as well as detected values. A bookshelf can still be returned by that
-		// fallback path when the sampled home contains shelves but no other valid wall, so sanitize it here too.
-		Block fallbackWall = furnishingOnly(def.wall()) ? Blocks.COBBLESTONE : def.wall();
-		Block fallbackFloor = furnishingOnly(def.floor()) ? Blocks.OAK_PLANKS : def.floor();
+		// VillageStyle also samples nearby blocks. Apply the same rule to its inferred fallback values.
+		Block fallbackWall = unsuitableInferredMaterial(def.wall().defaultBlockState(), safeInference) ? Blocks.COBBLESTONE : def.wall();
+		Block fallbackFloor = unsuitableInferredMaterial(def.floor().defaultBlockState(), safeInference) ? Blocks.OAK_PLANKS : def.floor();
 
 		Map<Block, Integer> walls = new HashMap<>();
 
@@ -658,7 +677,7 @@ public record Palette(Block wall, Block wall2, Block frame, Block base, Block ro
 		for (BlockPos bed : beds) {
 			if (loadedOnly) {
 				BlockState below = de.villagerplus.world.LoadedColumns.state(level, bed.below());
-				if (below != null && !below.isAir() && !VillageStyle.natural(below) && !furnishingOnly(below.getBlock())) {
+				if (below != null && !below.isAir() && !VillageStyle.natural(below) && !unsuitableInferredMaterial(below, safeInference)) {
 					floors.merge(below.getBlock(), 1, Integer::sum);
 				}
 			}
@@ -677,7 +696,7 @@ public record Palette(Block wall, Block wall2, Block frame, Block base, Block ro
 
 				int rel = p.getY() - bed.getY();
 
-				if (b instanceof BedBlock || furnishingOnly(b) || VillageStyle.natural(s) || b == Blocks.RED_MUSHROOM_BLOCK || b == Blocks.BROWN_MUSHROOM_BLOCK || b == Blocks.MUSHROOM_STEM) {
+				if (b instanceof BedBlock || VillageStyle.natural(s) || unsuitableInferredMaterial(s, safeInference) || b == Blocks.RED_MUSHROOM_BLOCK || b == Blocks.BROWN_MUSHROOM_BLOCK || b == Blocks.MUSHROOM_STEM) {
 
 					continue;
 

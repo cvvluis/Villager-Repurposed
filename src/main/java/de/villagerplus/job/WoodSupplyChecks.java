@@ -93,6 +93,7 @@ public final class WoodSupplyChecks {
 			require(mid.equals(picked), "with the nearest tree claimed the next nearest is chosen"
 				+ " [picked=" + (picked == null ? "none" : picked.toShortString()) + "]"); checks++;
 			holder.removeAttached(VillagerPlus.WOODCUTTER_WORK);
+			checks += ordinaryFarClaim(level, ref, origin, near, mid, spruce, workers);
 			level.setBlock(near, Blocks.AIR.defaultBlockState(), FLAGS);
 			for (int dy = 1; dy < 4; dy++) level.setBlock(near.above(dy), Blocks.AIR.defaultBlockState(), FLAGS);
 			level.setBlock(mid, Blocks.AIR.defaultBlockState(), FLAGS);
@@ -109,8 +110,19 @@ public final class WoodSupplyChecks {
 			carrierState.woodCheckAt = 0;
 			carrier.getInventory().setItem(0, new ItemStack(Items.SPRUCE_LOG, 2));
 			Woodcutting.tick(ctx(level, ref, carrier, T0 + 100));
-			require(JobUtil.count(chest, s -> s.is(Items.SPRUCE_LOG)) == 0 && JobUtil.count(carrier.getInventory(), s -> s.is(Items.SPRUCE_LOG)) == 2,
+			var priorTree = carrier.getAttachedOrElse(VillagerPlus.WOODCUTTER_WORK, WoodcutterWork.empty());
+			require(JobUtil.count(chest, s -> s.is(Items.SPRUCE_LOG)) == 0
+				&& JobUtil.count(carrier.getInventory(), s -> s.is(Items.SPRUCE_LOG)) == 2
+				&& !priorTree.removalPending() && priorTree.pendingDrops().isEmpty() && !BuildHaul.carrying(carrier),
 				"a carried batch below the plan's shortfall is not carried back and forth between trees"); checks++;
+			// A valid first approach may have selected a tree. The next assertion tests
+			// delivery BETWEEN trees, not a detour from that still-active work.
+			carrier.setAttached(VillagerPlus.WOODCUTTER_WORK, priorTree.abandonTree());
+			carrierState.clearTarget();
+			carrierState.woodCheckAt = 0;
+			carrier.getNavigation().stop();
+			carrier.getBrain().eraseMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.WALK_TARGET);
+			JobUtil.clearLongRoute(carrier);
 			carrier.getInventory().setItem(0, new ItemStack(Items.SPRUCE_LOG, 5));
 			BlockPos stand = JobUtil.sharedStandSpot(ctx(level, ref, carrier, T0 + 200), chestPos, 4.0);
 			require(stand != null, "the public chest has a free delivery stand"); checks++;
@@ -157,6 +169,7 @@ public final class WoodSupplyChecks {
 			Villages.bindResident(level, ref, feller, grove.west());
 			data.wanted.clear(); data.wanted.add("minecraft:spruce_planks#12"); ref.dirty();
 			feller.setAttached(VillagerPlus.WOODCUTTER_WORK, WoodcutterWork.empty().start(grove, "minecraft:spruce"));
+			long expectedLogs = WoodcuttingGroupChecks.expectedDrops(level, feller, grove, Items.SPRUCE_LOG);
 			JobState fellerState = JobManager.state(feller);
 			fellerState.woodCheckAt = 0;
 			long now = T0 + 1_000, start = now;
@@ -170,8 +183,10 @@ public final class WoodSupplyChecks {
 			int total = (int) (now - start);
 			int logsGot = JobUtil.count(feller.getInventory(), s -> s.is(Items.SPRUCE_LOG));
 			org.slf4j.LoggerFactory.getLogger("villagerplus").info("WoodSupply: four-log tree felled in {} ticks (foot free after {})", total, footTicks);
-			require(logsGot == 4 && level.getBlockState(grove).isAir(), "a four-log tree gives its four real logs"
-				+ " [logs=" + logsGot + ", ticks=" + total + "]"); checks++;
+			boolean trunkRemoved = java.util.stream.IntStream.range(0, 4)
+				.allMatch(dy -> level.getBlockState(grove.above(dy)).isAir());
+			require(logsGot == expectedLogs && trunkRemoved, "a four-log tree gives exactly its configured real drops"
+				+ " [logs=" + logsGot + ", expected=" + expectedLogs + ", ticks=" + total + "]"); checks++;
 			require(total <= 400, "four logs are felled within 400 ticks (limbs start half cut) [ticks=" + total + "]"); checks++;
 			return checks;
 		} finally {
@@ -189,6 +204,90 @@ public final class WoodSupplyChecks {
 				if (restored != null) level.setBlockEntity(restored);
 			});
 			Woodcutting.resetWalkBackMemory();
+		}
+	}
+
+	private static int ordinaryFarClaim(ServerLevel level, VillageRef ref, BlockPos origin, BlockPos near, BlockPos mid,
+			Set<String> spruce, List<Villager> workers) {
+		long now = level.getGameTime();
+		long ttl = Woodcutting.TIMBER_ROUTE_CLAIM_TICKS;
+		BlockPos farFeet = origin.offset(92, 1, 0);
+		Villager traveler = spawn(level, farFeet, workers);
+		Villager follower = spawn(level, near.west(6).below(), workers);
+		Map<BlockPos, BlockState> oldLane = new LinkedHashMap<>();
+		try {
+			// tree() raises the trunk one block over the surrounding fixture floor. The
+			// exact native goals are the cardinal cells at trunk height, not under them.
+			// Stage a real dry, same-height east lane rather than faking a positive path.
+			for (int x = near.getX() + 1; x <= farFeet.getX() + 1; x++) for (int dz = -1; dz <= 1; dz++) {
+				BlockPos floor = new BlockPos(x, near.getY() - 1, near.getZ() + dz);
+				oldLane.put(floor, level.getBlockState(floor));
+				level.setBlock(floor, Blocks.STONE.defaultBlockState(), FLAGS);
+			}
+			traveler.setPos(farFeet.getX() + 0.5, farFeet.getY(), farFeet.getZ() + 0.5);
+			traveler.setOnGround(true);
+			traveler.setAttached(VillagerPlus.WOODCUTTER_WORK, WoodcutterWork.empty().start(near, "minecraft:spruce"));
+			require(!Woodcutting.claimedByOther(level, follower, near)
+				&& near.equals(Woodcutting.findTree(ctx(level, ref, follower, now), true, spruce))
+				&& near.equals(de.villagerplus.build.Builder.selectPlanWoodTree(level, ref, follower, spruce)),
+				"a loaded remote saved cursor with no live route does not veto the nearest natural tree");
+			Ctx travelerCtx = ctx(level, ref, traveler, now);
+			var nativePath = de.villagerplus.build.Builder.workPath(travelerCtx, near);
+			var nativeEnd = nativePath == null ? null : nativePath.getEndNode();
+			String nativeEvidence = nativePath == null ? "none" : "reachable=" + nativePath.canReach()
+				+ " target=" + nativePath.getTarget() + " end=" + nativeEnd + " nodes=" + nativePath.getNodeCount();
+			require(nativeEnd != null && nativePath.canReach() && nativePath.getTarget().equals(nativeEnd.asBlockPos())
+				&& nativePath.getTarget().getY() == near.getY() && nativePath.getTarget().distManhattan(near) == 1,
+				"same-height fixture lane has a complete native route to an actual supported cardinal stand: " + nativeEvidence);
+			boolean tickWorked = Woodcutting.tick(travelerCtx);
+			BlockPos verified = JobUtil.currentReachableLongWaypoint(traveler, near, now);
+			BlockPos ordinaryPick = Woodcutting.findTree(ctx(level, ref, follower, now), true, spruce);
+			BlockPos builderPick = de.villagerplus.build.Builder.selectPlanWoodTree(level, ref, follower, spruce);
+			var trace = Woodcutting.ordinaryTreeClaims(level, follower, now);
+			var walk = traveler.getBrain().getMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.WALK_TARGET)
+				.map(target -> target.getTarget().currentBlockPosition()).orElse(null);
+			var cursor = traveler.getAttached(VillagerPlus.WOODCUTTER_WORK);
+			System.out.println("WOOD FAR CLAIM FIXTURE " + nativeEvidence + " tickWorked=" + tickWorked
+				+ " actualRoute=" + JobUtil.lastLongRouteDiagnostic(traveler) + " cachedVerified=" + verified
+				+ " walk=" + walk + " stateTarget=" + travelerCtx.st().target + " attachedRoot="
+				+ (cursor == null ? "none" : cursor.root()) + " woodPick=" + ordinaryPick + " builderPick=" + builderPick
+				+ " woodBlocked=" + trace.blocksWoodcutter(near) + " builderBlocked=" + trace.blocksBuilder(near));
+			require(tickWorked && verified != null && mid.equals(ordinaryPick) && !near.equals(builderPick),
+				"the real ordinary timber route protects its exact far root from both selectors in the same game tick");
+			traveler.getBrain().eraseMemory(net.minecraft.world.entity.ai.memory.MemoryModuleType.WALK_TARGET);
+			require(!Woodcutting.ordinaryTreeClaims(level, follower, now).blocksBuilder(near),
+				"a missing current walk target is not authority for the extended reservation");
+
+			// Move between two actual route checks in this synchronous no-AI fixture; a request alone is not progress.
+			var moved = net.minecraft.world.phys.Vec3.atBottomCenterOf(farFeet.west(3));
+			traveler.setPos(moved.x, moved.y, moved.z);
+			Woodcutting.tick(ctx(level, ref, traveler, now + 60));
+			require(Woodcutting.ordinaryTreeClaims(level, follower, now + ttl).blocksWoodcutter(near),
+				"real forward displacement between two validated rooted route checks renews the short claim");
+			Woodcutting.tick(ctx(level, ref, traveler, now + 60 + ttl - 1));
+			Woodcutting.tick(ctx(level, ref, traveler, now + 60 + ttl));
+			require(JobUtil.currentReachableLongWaypoint(traveler, near, now + 60 + ttl) != null
+				&& !Woodcutting.ordinaryTreeClaims(level, follower, now + 60 + ttl).blocksWoodcutter(near)
+				&& !Woodcutting.ordinaryTreeClaims(level, follower, now + 60 + ttl).blocksBuilder(near),
+				"repeated successful route requests with no new forward displacement cannot renew or remint the expired claim");
+
+			moved = net.minecraft.world.phys.Vec3.atBottomCenterOf(farFeet.west(6));
+			traveler.setPos(moved.x, moved.y, moved.z);
+			long afterExpiry = now + 70 + ttl;
+			Woodcutting.tick(ctx(level, ref, traveler, afterExpiry));
+			require(Woodcutting.ordinaryTreeClaims(level, follower, afterExpiry).blocksBuilder(near),
+				"fresh physical route progress can reclaim the exact active root");
+			traveler.setVillagerData(traveler.getVillagerData().withProfession(level.registryAccess(),
+				net.minecraft.world.entity.npc.villager.VillagerProfession.FARMER));
+			require(traveler.getAttached(VillagerPlus.WOODCUTTER_WORK).root().filter(near::equals).isPresent()
+				&& !Woodcutting.ordinaryTreeClaims(level, follower, afterExpiry).blocksBuilder(near),
+				"profession change invalidates remote route evidence without deleting the persistent tree cursor");
+			return 8;
+		} finally {
+			JobUtil.clearLongRoute(traveler);
+			traveler.discard();
+			follower.discard();
+			oldLane.forEach((pos, state) -> level.setBlock(pos, state, FLAGS));
 		}
 	}
 

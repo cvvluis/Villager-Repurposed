@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.GlobalPos;
 import net.minecraft.core.UUIDUtil;
 import net.minecraft.world.item.ItemStack;
 
@@ -55,6 +56,10 @@ public class VillagerMemory {
 			memory.animHandShown = copyStack(snapshot.shown());
 			return memory;
 		}
+	).dependent(
+		GlobalPos.CODEC.optionalFieldOf("crop_delivery_village"),
+		memory -> Pair.of(memory.cropDeliveryVillage, GlobalPos.CODEC.optionalFieldOf("crop_delivery_village")),
+		(memory, village) -> { memory.cropDeliveryVillage = village; return memory; }
 	).codec();
 
 	public final List<BlockPos> containers = new ArrayList<>();
@@ -76,6 +81,8 @@ public class VillagerMemory {
 	/** Zeitpunkt (Spielzeit) des letzten Schlafs bzw. letzten Gespraechs - Grundlage fuer Energie und Soziales. */
 	public long lastSleep;
 	public long lastChat;
+	/** Village for the deficit delivery that the farmer has already started. */
+	public Optional<GlobalPos> cropDeliveryVillage = Optional.empty();
 	/** Durable snapshot for restoring MAINHAND if a displayed work/cargo copy is saved mid-animation. */
 	public boolean animHandPending;
 	public Optional<ItemStack> animHandPrevious = Optional.empty();

@@ -109,6 +109,7 @@ public final class BuilderPathChecks {
                 "a two-resident village still starts its required granary when its only store is full");
             checks += require(!Builder.shouldExpandStorageUnderPressure(Blueprints.GRANARY, firstMilestone, bootstrapStorePressure),
                 "the first-block retry keeps the active granary plan instead of aborting it for storage capacity");
+            checks += granaryReloadShapeChecks(level, savedRef, new BlockPos(146, 69, -395));
             var previousBuildings = bellEntity.getAttached(de.villagerplus.VillagerPlus.BUILDINGS);
             var spacingDesign = Architect.design(Architect.Kind.HOUSE, 0L);
             int existingHouseRadius = spacingDesign.half() + spacingDesign.overhang();
@@ -370,6 +371,21 @@ public final class BuilderPathChecks {
             checks += require(terrace != null && terrace.getY() == baseY + 5,
                 "the terraced civic scan accepts the slope and anchors at its highest column (nothing is dug into the hill)");
 
+            checks += require(de.villagerplus.village.Sites.findSystematicPage(level, center, 0, 0, -4, 4, -4, 4, headroom,
+                de.villagerplus.village.Sites.TERRACED_CIVIC_RELIEF, true, 0, 1, 7L, new HashSet<>(), any, baseY - 8).site() == null,
+                "a center at the elevation limit does not permit a final terrace anchor above that limit");
+            level.setBlock(center.atY(baseY + 4), Blocks.GRASS_BLOCK.defaultBlockState(), 3);
+            placeSpruce(level, center.atY(baseY + 5));
+            int treeHeight = de.villagerplus.world.LoadedColumns.heightOrMinY(level,
+                net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, center.getX(), center.getZ());
+            checks += require(!de.villagerplus.village.Sites.villageLevel(baseY - 7, treeHeight),
+                "the heightmap trunk top is above the allowed village elevation");
+            BlockPos centeredTreeSite = de.villagerplus.village.Sites.findSystematicPage(level, center, 0, 0, -4, 4, -4, 4, headroom,
+                de.villagerplus.village.Sites.TERRACED_CIVIC_RELIEF, true, 0, 1, 7L, new HashSet<>(), any, baseY - 7).site();
+            checks += require(centeredTreeSite != null && centeredTreeSite.getY() == baseY + 5,
+                "terraced elevation uses eligible stump height rather than rejecting a central tree by its top");
+            buildSlope(level, center, baseY, radius);
+
             // A rooted natural spruce on the highest columns: trunk and canopy count as terrain unless trees are clearable.
             Map<BlockPos, BlockState> ground = new LinkedHashMap<>();
             for (int x = -4; x <= 4; x++) for (int z = -4; z <= 4; z++)
@@ -553,6 +569,166 @@ public final class BuilderPathChecks {
             return checks;
         } catch (ReflectiveOperationException failure) {
             throw new IllegalStateException("Builder path: could not inspect civic search cycle", failure);
+        }
+    }
+
+    /** Reproduce the live 363/437 cursor and low-bit collision without touching a player or natural project. */
+    private static int granaryReloadShapeChecks(ServerLevel level, de.villagerplus.village.VillageRef ref, BlockPos origin) {
+        var data = ref.data();
+        var siteAttachment = de.villagerplus.VillagerPlus.CONSTRUCTION;
+        var shapeAttachment = de.villagerplus.VillagerPlus.COMPACT_GRANARY_PLANS;
+        var oldSite = ref.bellEntity().getAttached(siteAttachment);
+        var oldShapes = ref.bellEntity().getAttached(shapeAttachment);
+        var priorOrigin = data.planOrigin;
+        var priorSource = data.planSource;
+        String oldType = data.planType;
+        int oldStep = data.planStep, oldDir = data.planDir, oldVariant = data.planVariant;
+        List<String> paletteIds = List.of("minecraft:cobblestone", "minecraft:cobblestone", "minecraft:spruce_log",
+            "minecraft:cobblestone", "minecraft:spruce_planks", "minecraft:spruce_stairs", "minecraft:spruce_slab",
+            "minecraft:glass_pane", "minecraft:spruce_planks", "minecraft:spruce_door", "minecraft:spruce_fence");
+        Direction dir = Direction.WEST;
+        try {
+            int checks = 0;
+            data.planType = Blueprints.GRANARY;
+            data.planVariant = 1260724183;
+            data.planStep = 363;
+            data.planDir = dir.get2DDataValue();
+            data.planOrigin = java.util.Optional.of(origin);
+            data.planSource = java.util.Optional.empty();
+            Builder.markCompactGranary(ref, origin, false);
+            var palette = Palette.ofIds(paletteIds);
+            var normal = Builder.designForPlan(Blueprints.GRANARY, data.planVariant);
+            var tight = Builder.designForCivicSearch(Blueprints.GRANARY, data.planVariant);
+            int rawRegular = Architect.build(normal, palette, origin, dir).size();
+            int rawCompact = Architect.build(tight, palette, origin, dir).size();
+            var fullSite = new ConstructionSite(origin, List.of(), List.of(185, 220, 269, 428, 437), true, paletteIds);
+            ref.bellEntity().setAttached(siteAttachment, fullSite);
+            Builder.forgetStepsForCheck(origin);
+            List<Step> full = Builder.stepsForCheck(level, ref, origin, dir);
+            checks += require(full != null && full.size() == 437 && data.planStep == 363
+                && !Builder.compactGranaryMarked(ref, origin),
+                "real fallback palette at persisted cursor 363 recovers all 437 regular granary steps, not the 279-step compact shape"
+                    + " [regular=" + rawRegular + ", compact=" + rawCompact + ", actual=" + (full == null ? "blocked" : full.size()) + "]");
+            data.planStep = 438;
+            Builder.forgetStepsForCheck(origin);
+            checks += require(Builder.stepsForCheck(level, ref, origin, dir) == null && data.planStep == 438
+                && data.planOrigin.orElseThrow().equals(origin),
+                "a cursor larger than its saved granary stays blocked rather than marking it finished");
+            data.planStep = 60;
+            ref.bellEntity().setAttached(siteAttachment,
+                new ConstructionSite(origin, List.of(), List.of(100, 120, 160, 200, 279), true, paletteIds));
+            Builder.forgetStepsForCheck(origin);
+            List<Step> compact = Builder.stepsForCheck(level, ref, origin, dir);
+            checks += require(compact != null && compact.size() == 279 && Builder.compactGranaryMarked(ref, origin),
+                "an unambiguous draft compact site migrates to the independent persisted geometry marker");
+            data.planVariant &= ~2;
+            var codec = BlockPos.CODEC.listOf();
+            var ops = com.mojang.serialization.JsonOps.INSTANCE;
+            var encoded = codec.encodeStart(ops, ref.bellEntity().getAttached(shapeAttachment)).getOrThrow();
+            ref.bellEntity().setAttached(shapeAttachment, codec.parse(ops, encoded).getOrThrow());
+            Builder.forgetStepsForCheck(origin);
+            List<Step> afterReload = Builder.stepsForCheck(level, ref, origin, dir);
+            var repairedShape = Builder.stepsOfBuilt(level, ref, new Built(Blueprints.GRANARY, origin,
+                dir.get2DDataValue(), data.planVariant, paletteIds), null);
+            checks += require(afterReload != null && repairedShape.size() == 279
+                && afterReload.stream().map(Step::pos).toList().equals(compact.stream().map(Step::pos).toList()),
+                "the independent compact marker survives a save round-trip and keeps the repair footprint");
+            checks += generatedGranaryRepairReloadChecks(level, ref, origin.above(48), dir, paletteIds);
+            return checks;
+        } finally {
+            Builder.forgetStepsForCheck(origin);
+            ref.bellEntity().setAttached(siteAttachment, oldSite);
+            ref.bellEntity().setAttached(shapeAttachment, oldShapes);
+            data.planOrigin = priorOrigin;
+            data.planSource = priorSource;
+            data.planType = oldType;
+            data.planStep = oldStep;
+            data.planDir = oldDir;
+            data.planVariant = oldVariant;
+        }
+    }
+
+    private static int generatedGranaryRepairReloadChecks(ServerLevel level, de.villagerplus.village.VillageRef ref,
+            BlockPos origin, Direction dir, List<String> paletteIds) {
+        var data = ref.data();
+        var attachment = de.villagerplus.VillagerPlus.BUILDINGS;
+        var oldBuildings = ref.bellEntity().getAttached(attachment);
+        int variant = 1260724183 & ~2;
+        var built = new Built(Blueprints.GRANARY, origin, dir.get2DDataValue(), variant, paletteIds);
+        var project = new de.villagerplus.village.VillageData.BuildProject(built.type(), origin, built.dir(), 6, built.variant(),
+            java.util.Optional.empty(), level.getGameTime(), java.util.Optional.empty(), 0, List.of(),
+            de.villagerplus.village.VillageData.ProjectHaul.empty(), java.util.Optional.empty(), java.util.Optional.empty(),
+            java.util.Optional.empty(), true, false);
+        var codec = de.villagerplus.village.VillageData.BuildProject.CODEC;
+        var json = com.mojang.serialization.JsonOps.INSTANCE;
+        data.putBuildProject(codec.parse(json, codec.encodeStart(json, project).getOrThrow()).getOrThrow());
+        data.planOrigin = java.util.Optional.of(origin);
+        data.planDir = built.dir();
+        // The completed building, not the active repair metadata, is the source of truth for the shape.
+        data.planVariant = 0;
+        data.planStep = project.step();
+        Map<BlockPos, Cell> original = new LinkedHashMap<>();
+        try {
+            int checks = 0;
+            ref.bellEntity().setAttached(attachment, List.of(built));
+            List<Step> shape = Builder.stepsOfBuilt(level, ref, built, null);
+            List<BlockPos> targets = shape.stream().filter(step -> step.item() == Items.COBBLESTONE && !step.free())
+                .map(Step::pos).distinct().limit(2).toList();
+            BlockPos hole = targets.get(0), protectedBlock = targets.get(1);
+            Set<Long> loaded = new HashSet<>();
+            for (Step step : shape) {
+                BlockPos pos = step.pos();
+                if (loaded.add(net.minecraft.world.level.ChunkPos.pack(pos.getX() >> 4, pos.getZ() >> 4))) level.getChunkAt(pos);
+                if (step.free() || step.item() == null) continue;
+                original.computeIfAbsent(pos, key -> {
+                    BlockEntity be = level.getBlockEntity(key);
+                    return new Cell(level.getBlockState(key), be == null ? null : be.saveWithFullMetadata(level.registryAccess()));
+                });
+                BlockState replacement = pos.equals(hole) ? Blocks.AIR.defaultBlockState()
+                    : pos.equals(protectedBlock) ? Blocks.OBSIDIAN.defaultBlockState()
+                    : step.make().apply(net.minecraft.world.level.block.Block.byItem(step.item()));
+                level.setBlock(pos, replacement, 2);
+            }
+            Builder.forgetRepairForCheck(origin);
+            List<Step> resumed = Builder.stepsForCheck(level, ref, origin, dir);
+            checks += require(shape.size() >= 400 && resumed != null && resumed.size() == 1
+                && resumed.getFirst().pos().equals(hole) && data.planStep == 0
+                && level.getBlockState(protectedBlock).is(Blocks.OBSIDIAN),
+                "a persisted generated granary repair recovers only its real hole, not its entire footprint or a protected block"
+                    + " [shape=" + shape.size() + ", resumed=" + (resumed == null ? "unloaded" : resumed.size())
+                    + ", invalid=" + Builder.invalidRepairForCheck(resumed) + ", expected=" + hole
+                    + ", first=" + (resumed == null || resumed.isEmpty() ? "-" : resumed.getFirst().pos()) + ", cursor=" + data.planStep + "]");
+            data.planStep = 1;
+            checks += require(Builder.stepsForCheck(level, ref, origin, dir) == resumed && data.planStep == 1,
+                "an already reconstructed repair keeps its live cursor on subsequent visits");
+            level.setBlock(hole, Blocks.COBBLESTONE.defaultBlockState(), 2);
+            Builder.forgetRepairForCheck(origin);
+            List<Step> finished = Builder.stepsForCheck(level, ref, origin, dir);
+            checks += require(finished != null && finished.isEmpty() && !Builder.invalidRepairForCheck(finished),
+                "a repaired footprint is genuinely complete even with a protected substitution");
+            Builder.forgetRepairForCheck(origin);
+            ref.bellEntity().setAttached(attachment, List.of());
+            data.planStep = project.step();
+            List<Step> unmatched = Builder.stepsForCheck(level, ref, origin, dir);
+            checks += require(Builder.invalidRepairForCheck(unmatched) && data.planStep == project.step(),
+                "a repair without a matching completed building is abandoned, not completed or replayed");
+            ref.bellEntity().setAttached(attachment, List.of(built));
+            original.keySet().forEach(pos -> level.setBlock(pos, Blocks.AIR.defaultBlockState(), 2));
+            checks += require(Builder.invalidRepairForCheck(Builder.stepsForCheck(level, ref, origin, dir))
+                && data.planStep == project.step(),
+                "a demolished footprint is not resurrected by a saved repair");
+            return checks;
+        } finally {
+            Builder.forgetRepairForCheck(origin);
+            data.removeBuildProject(origin);
+            ref.bellEntity().setAttached(attachment, oldBuildings);
+            original.forEach((pos, cell) -> {
+                level.setBlock(pos, cell.state(), 2);
+                if (cell.data() != null) {
+                    BlockEntity be = BlockEntity.loadStatic(pos, cell.state(), cell.data().copy(), level.registryAccess());
+                    if (be != null) level.setBlockEntity(be);
+                }
+            });
         }
     }
 

@@ -93,6 +93,21 @@ public class VillagerPlus implements ModInitializer {
 	public static final AttachmentType<java.util.List<Long>> TEMPLATE_PLANS = AttachmentRegistry.createPersistent(
 		Identifier.fromNamespaceAndPath(MOD_ID, "template_plans"), com.mojang.serialization.Codec.LONG.listOf());
 
+	/** Origins with a saved warehouse v3 shape, independent of the legacy signed markers. */
+	public static final AttachmentType<java.util.List<net.minecraft.core.BlockPos>> WAREHOUSE_V3_PLANS = AttachmentRegistry.createPersistent(
+		Identifier.fromNamespaceAndPath(MOD_ID, "warehouse_v3_plans"), net.minecraft.core.BlockPos.CODEC.listOf());
+
+	/** Saved granary footprint choice, separate from the material fallback bits. */
+	public static final AttachmentType<java.util.List<net.minecraft.core.BlockPos>> COMPACT_GRANARY_PLANS = AttachmentRegistry.createPersistent(
+		Identifier.fromNamespaceAndPath(MOD_ID, "compact_granary_plans"), net.minecraft.core.BlockPos.CODEC.listOf());
+
+	/** World-local map authority, never synchronized or copied into a card. */
+	public static final AttachmentType<UUID> MAP_LINK_SECRET = AttachmentRegistry.createPersistent(
+		Identifier.fromNamespaceAndPath(MOD_ID, "map_link_secret"), UUIDUtil.CODEC);
+	/** Stable identity of a village bell that issued signed maps. */
+	public static final AttachmentType<UUID> MAP_BELL_ID = AttachmentRegistry.createPersistent(
+		Identifier.fromNamespaceAndPath(MOD_ID, "map_bell_id"), UUIDUtil.CODEC);
+
 	/** Handelsnetz des Dorfes (Partnerorte, Nachbardoerfer, Abklingzeiten); eigenes Attachment, weil Extra voll ist. */
 	public static final AttachmentType<de.villagerplus.village.TradeNetwork> NETWORK = AttachmentRegistry.createPersistent(
 		Identifier.fromNamespaceAndPath(MOD_ID, "network"), de.villagerplus.village.TradeNetwork.CODEC);
@@ -151,11 +166,18 @@ public class VillagerPlus implements ModInitializer {
 	public static final AttachmentType<Long> PREPARED_MEAL = AttachmentRegistry.createPersistent(
 		Identifier.fromNamespaceAndPath(MOD_ID, "prepared_meal"), com.mojang.serialization.Codec.LONG);
 
+	/** Persistent cadence for the village classroom; not an active lesson. */
+	public static final AttachmentType<de.villagerplus.job.School.LessonClock> LAST_SCHOOL_LESSON = AttachmentRegistry.createPersistent(
+		Identifier.fromNamespaceAndPath(MOD_ID,"last_school_lesson"), de.villagerplus.job.School.LessonClock.CODEC);
+
 	/** Last in-game day the village bell signaled the start of work. */
 	public static final AttachmentType<Long> LAST_MORNING_BELL = AttachmentRegistry.createPersistent(
   Identifier.fromNamespaceAndPath(MOD_ID,"last_morning_bell"),com.mojang.serialization.Codec.LONG);
 
 	/** Persistent cursor and pending drops for a woodcutter's in-flight tree. */
+	public static final AttachmentType<de.villagerplus.world.PlacedNaturalLogs> PLACED_NATURAL_LOGS = AttachmentRegistry.createPersistent(
+		Identifier.fromNamespaceAndPath(MOD_ID, "placed_natural_logs"), de.villagerplus.world.PlacedNaturalLogs.CODEC);
+
 	public static final AttachmentType<WoodcutterWork> WOODCUTTER_WORK = AttachmentRegistry.create(
 		Identifier.fromNamespaceAndPath(MOD_ID, "woodcutter_work"),
 		builder -> builder.persistent(WoodcutterWork.CODEC).initializer(WoodcutterWork::empty));
@@ -173,6 +195,7 @@ public class VillagerPlus implements ModInitializer {
 		net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_SERVER_TICK.register(server -> serverWatchdog.beat());
 		de.villagerplus.village.Anchor.register();
 		de.villagerplus.build.Wall.register();
+		de.villagerplus.build.ConstructionSite.registerTemporaryOwnership();
 		net.fabricmc.fabric.api.event.lifecycle.v1.ServerChunkEvents.CHUNK_LOAD.register((world, chunk, generated) -> de.villagerplus.village.Villages.noteChunk(chunk));
 		de.villagerplus.block.ModBlocks.initialize();
 		de.villagerplus.block.ModItems.initialize();

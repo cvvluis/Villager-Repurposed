@@ -14,6 +14,7 @@ import de.villagerplus.build.SupplyChecks;
 import de.villagerplus.dev.Checks090;
 import de.villagerplus.job.Ctx;
 import de.villagerplus.job.JobManager;
+import de.villagerplus.job.JobState;
 import de.villagerplus.job.JobUtil;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -153,6 +154,7 @@ public final class CaravanR02Checks {
 
 			Network.spendTreasuryEmeralds(ref, 2);
 			setup = spawnCaravan(level, ref, at, spawned);
+			checks += paidSchoolBookshelf(level, ref, at, box, lager, setup);
 			ref.data().wanted.clear();
 			ref.data().wanted.add("minecraft:bricks#12");
 			ref.data().wanted.add("minecraft:stone_bricks#12");
@@ -484,6 +486,40 @@ public final class CaravanR02Checks {
 			}
 			restoreArea(level, before);
 		}
+	}
+
+	private static int paidSchoolBookshelf(ServerLevel level, VillageRef ref, BlockPos at, Container box, Container lager, WanderingSetup setup) {
+		var data = ref.data();
+		data.planType = Blueprints.SCHOOL;
+		data.planStep = 1;
+		data.wanted.clear();
+		data.wanted.add("minecraft:bookshelf#2");
+		box.clearContent();
+		lager.setItem(0, new ItemStack(Items.BOOKSHELF));
+		Network.creditTreasuryEmeralds(ref, 1);
+		check(Caravan.planOrderCount(level, ref, Items.BOOKSHELF) == 1
+			&& Caravan.buyPlanFreight(level, setup.state(), ref, box, Items.BOOKSHELF, 2, 8) == 1
+			&& Network.treasuryEmeralds(ref) == 0 && Caravan.planFreightCount(level, ref, Items.BOOKSHELF) == 1
+			&& JobUtil.count(box, stack -> stack.is(Items.BOOKSHELF)) == 0,
+			"one bookshelf in registered warehouse covers half the school order; the paid deficit is on the donkey only");
+		setup.donkey().setPos(at.east(9).getX() + 0.5, at.getY(), at.getZ() + 0.5);
+		setup.porter().setPos(at.east(7).getX() + 0.5, at.getY(), at.east(7).getZ() + 0.5);
+		var state = new JobState();
+		var mem = setup.porter().getAttachedOrCreate(VillagerPlus.MEMORY);
+		long now = level.getGameTime();
+		for (int tick = 0; tick < 2400 && JobUtil.count(box, stack -> stack.is(Items.BOOKSHELF)) == 0; tick++) {
+			setup.porter().tick();
+			setup.donkey().tick();
+			Caravan.porterDelivery(new Ctx(level, setup.porter(), state, mem, ref, now + tick));
+		}
+		check(JobUtil.count(box, stack -> stack.is(Items.BOOKSHELF)) == 1 && JobUtil.count(lager, stack -> stack.is(Items.BOOKSHELF)) == 1
+			&& Caravan.planFreightCount(level, ref, Items.BOOKSHELF) == 0 && Network.treasuryEmeralds(ref) == 0,
+			"the real porter delivers only the paid bookshelf and conserves the original public warehouse stock");
+		box.clearContent();
+		lager.setItem(0, ItemStack.EMPTY);
+		data.planType = Blueprints.TOWNHALL;
+		data.planStep = 0;
+		return 2;
 	}
 
 	/** Regression coverage for a prepared cursor-zero plan with an unavailable role beyond the 48-step wish window. */

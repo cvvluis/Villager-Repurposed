@@ -70,6 +70,8 @@ public final class BellRelocation {
 		new AttachmentSpec<>(ref(VillagerPlus.VILLAGE_ADMIN), id("village_admin"), VillageAdmin.Admin.CODEC, false),
 		new AttachmentSpec<>(ref(VillagerPlus.CONSTRUCTION), id("construction"), ConstructionSite.CODEC),
 		new AttachmentSpec<>(ref(VillagerPlus.TEMPLATE_PLANS), id("template_plans"), Codec.LONG.listOf()),
+		new AttachmentSpec<>(ref(VillagerPlus.WAREHOUSE_V3_PLANS), id("warehouse_v3_plans"), BlockPos.CODEC.listOf()),
+		new AttachmentSpec<>(ref(VillagerPlus.COMPACT_GRANARY_PLANS), id("compact_granary_plans"), BlockPos.CODEC.listOf()),
 		new AttachmentSpec<>(ref(VillagerPlus.NETWORK), id("network"), TradeNetwork.CODEC, false),
 		new AttachmentSpec<>(ref(VillagerPlus.MARKET), id("market"), MarketData.CODEC),
 		new AttachmentSpec<>(ref(VillagerPlus.TAVERN_REVENUE), id("tavern_revenue"), Codec.LONG, false),
@@ -168,6 +170,7 @@ public final class BellRelocation {
 		if (id.equals(id("village_extent"))) return (T) shiftExtent((VillageExtent) value, delta);
 		if (id.equals(id("construction"))) return (T) shiftConstruction((ConstructionSite) value, delta);
 		if (id.equals(id("template_plans"))) return (T) shiftLongPositions((List<Long>) value, delta);
+		if (id.equals(id("warehouse_v3_plans")) || id.equals(id("compact_granary_plans"))) return (T) ((List<BlockPos>) value).stream().map(pos -> pos.offset(delta)).toList();
 		if (id.equals(id("market"))) return (T) shiftMarket((MarketData) value, delta);
 		if (id.equals(id("specials"))) return (T) shiftSpecials((Map<String, BlockPos>) value, delta);
 		if (id.equals(id("zones"))) return (T) shiftZones((List<ZonePolicy.Zone>) value, delta);

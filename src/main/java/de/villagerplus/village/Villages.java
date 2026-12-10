@@ -12,6 +12,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.GlobalPos;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ClientboundBlockEventPacket;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
@@ -153,6 +154,11 @@ public final class Villages {
 			if (assigned != null && assigned.bell().equals(ref.bell())) out.add(v);
 		}
 		return out;
+	}
+
+	/** Same-level loaded entity view; consumes no tickets and resolves no village membership. */
+	public static List<Villager> loadedVillagerView(ServerLevel level) {
+		return residentIndex(level).villagers();
 	}
 
 	/** Per-tick entity-kind index; membership is reevaluated by {@link #residents} on every lookup. */
@@ -303,8 +309,13 @@ public final class Villages {
 			|| !(ref.bellEntity() instanceof BellBlockEntity bell)
 			|| level.getBlockEntity(ref.bell()) != bell) return false;
 		if (!claimMorningBell(ref, day)) return false;
-		bell.onHit(Direction.UP);
-		level.playSound(null, ref.bell(), net.minecraft.sounds.SoundEvents.BELL_BLOCK,
+		// The vanilla server bell event broadcasts HEARD_BELL_TIME to nearby
+		// brains and tells villagers to hide. Morning is a cosmetic cue, not
+		// a raid alarm. Real player and guard rings still use the vanilla path.
+		var pos = ref.bell();
+		level.getServer().getPlayerList().broadcast(null, pos.getX(), pos.getY(), pos.getZ(), 64.0,
+			level.dimension(), new ClientboundBlockEventPacket(pos, Blocks.BELL, 1, Direction.UP.get3DDataValue()));
+		level.playSound(null, pos, net.minecraft.sounds.SoundEvents.BELL_BLOCK,
 			net.minecraft.sounds.SoundSource.BLOCKS, 2.0F, 1.0F);
 		ref.dirty();
 		return true;
@@ -355,6 +366,10 @@ public final class Villages {
 			return;
 		}
 		if (ref.data().chest.isPresent()) {
+			// A temporarily unreadable depot is not missing. At cold start its chunk can become
+			// usable after the first native residents request a centre. Keep the saved public
+			// registration (and its stock) without loading either half or adopting a new chest.
+			if (centerChestChunkPending(ref.data().chest.get(), pos -> de.villagerplus.world.LoadedColumns.state(level, pos))) return;
 			ref.data().chest = Optional.empty();
 			ref.dirty();
 		}
@@ -373,6 +388,14 @@ public final class Villages {
 		if (placeCenter(level, ref, who)) {
 			JobUtil.tellNearbyPlayers(level, who, 40, Component.translatable("message.villagerplus.village_center_built"));
 		}
+	}
+
+	/** May inspect just the anchor and its real linked half; null means that column is not loaded. */
+	static boolean centerChestChunkPending(BlockPos anchor, java.util.function.Function<BlockPos, BlockState> loadedState) {
+		BlockState state = loadedState.apply(anchor);
+		if (state == null) return true;
+		return state.getBlock() instanceof ChestBlock && state.getValue(ChestBlock.TYPE) != ChestType.SINGLE
+			&& loadedState.apply(anchor.relative(ChestBlock.getConnectedDirection(state))) == null;
 	}
 
 	/**

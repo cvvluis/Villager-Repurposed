@@ -31,7 +31,8 @@ public final class Landmarks {
 
 	/** Bauwerke, die hier entworfen werden. */
 	public static boolean handles(String type) {
-		return type.equals(Blueprints.WELL) || type.equals(Blueprints.TOWNHALL) || type.equals(Blueprints.PEN) || type.equals(Blueprints.DECOR);
+		return type.equals(Blueprints.WELL) || type.equals(Blueprints.TOWNHALL) || type.equals(Blueprints.PEN)
+			|| type.equals(Blueprints.DECOR) || type.equals(Blueprints.WATCH_DECK);
 	}
 
 	/** Halbe Kantenlaenge des Bauplatzes. */
@@ -40,6 +41,7 @@ public final class Landmarks {
 			case Blueprints.WELL -> 2;
 			case Blueprints.TOWNHALL -> Architect.hallDesign().half();
 			case Blueprints.PEN -> 4;
+			case Blueprints.WATCH_DECK -> WatchDeckLayout.LENGTH / 2;
 			default -> 3;
 		};
 	}
@@ -49,6 +51,7 @@ public final class Landmarks {
 			case Blueprints.WELL -> 6;
 			case Blueprints.TOWNHALL -> Architect.hallDesign().headroom();
 			case Blueprints.PEN -> 4;
+			case Blueprints.WATCH_DECK -> WatchDeckLayout.HEADROOM;
 			default -> 8;
 		};
 	}
@@ -59,6 +62,7 @@ public final class Landmarks {
 	}
 
 	public static List<Step> build(String type, long seed, Palette p, BlockPos c, Direction dir) {
+		if (Blueprints.WATCH_DECK.equals(type)) return WatchDeckLayout.atCenter(null, c, dir).steps();
 		Map<BlockPos, Step> m = new LinkedHashMap<>();
 		RandomSource r = RandomSource.create(seed * 7919 + 13);
 		switch (type) {

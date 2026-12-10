@@ -26,6 +26,9 @@ import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.entity.BellBlockEntity;
+import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.BarrelBlock;
+import net.minecraft.world.level.block.state.properties.ChestType;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
@@ -49,7 +52,14 @@ public final class BuildHaul {
 
 	private record Cargo(long bell, long project, String dimension, BlockPos source, boolean returning, UUID carrier) { }
 	private record Demand(Item item, int count) { }
-	private record Pickup(BlockPos source, Item item, int count) { }
+	public record CursorNeed(BlockPos origin, int cursor, Item item, int count) { }
+	private static final long PRIORITY_NO_PROGRESS_TICKS = 120L;
+	private static final long PRIORITY_TRIP_TICKS = 360L;
+	private static final long PRIORITY_RETRY_TICKS = 300L;
+	private record Pickup(BlockPos source, Item item, int count, int cursor) {
+		Pickup(BlockPos source, Item item, int count) { this(source, item, count, -1); }
+		boolean priority() { return cursor >= 0; }
+	}
 	private record ProjectKey(long bell, long project, String dimension) { }
 	private record CargoKey(long bell, long project, String dimension, Item item, long source) { }
 	private record BarrelScan(long scannedAt, List<BlockPos> centers, List<BlockPos> positions) { }
@@ -91,6 +101,11 @@ public final class BuildHaul {
 	 */
 	public static boolean tick(Ctx c, BlockPos projectOrigin, BlockPos deliveryStand, List<String> projectDemand,
 			boolean projectActive, Container siteStock) {
+		return tick(c, projectOrigin, deliveryStand, projectDemand, projectActive, siteStock, null);
+	}
+
+	public static boolean tick(Ctx c, BlockPos projectOrigin, BlockPos deliveryStand, List<String> projectDemand,
+			boolean projectActive, Container siteStock, CursorNeed need) {
 		if (c == null || c.v() == null || c.level() == null || c.village() == null || projectOrigin == null
 			|| siteStock == null) return false;
 		if (!de.villagerplus.world.LoadedColumns.ready(c.level(), projectOrigin)) return false;
@@ -116,21 +131,50 @@ public final class BuildHaul {
 			return returnSiteStock(c, projectOrigin, deliveryStand, siteStock);
 		}
 		if (deliveryStand == null || !de.villagerplus.world.LoadedColumns.ready(c.level(), deliveryStand)) return false;
-		Pickup pickup = cachedPickup(c, projectOrigin, projectDemand);
+		if (need != null && (!projectOrigin.equals(need.origin()) || need.cursor() < 0
+				|| need.item() == null || need.count() <= 0)) need = null;
+		Pickup pickup = cachedPickup(c, projectOrigin, projectDemand, need);
+		if (pickup == null && c.st().buildHaulPriorityCursor >= 0) abandonPriority(c);
 		if (pickup != null) {
 			Item cachedItem = pickup.item();
 			int held = leadReservation(c, projectOrigin).getOrDefault(cachedItem, 0);
 			Container cached = held > 0 ? Lager.publicContainerAt(c.level(), pickup.source()) : null;
-			if (cached != null && JobUtil.count(cached, stack -> stack.is(cachedItem)) <= held) pickup = null;
+			if (cached != null && JobUtil.count(cached, stack -> stack.is(cachedItem)) <= held) {
+				if (pickup.priority()) abandonPriority(c);
+				pickup = null;
+			}
+		}
+		if (pickup == null && need != null && hasPriorityAttempt(c.st(), need, c.now())) {
+			rememberPriorityAttempt(c.st(), need, c.now());
+			pickup = selectPriorityPickup(c, projectDemand, need);
 		}
 		if (pickup == null) pickup = selectPickup(c, projectDemand, projectOrigin);
 		if (pickup == null) {
 			clearHaulCache(c.st());
 			return false;
 		}
+		if (pickup.priority() && c.st().buildHaulPriorityCursor != pickup.cursor()) {
+			c.st().buildHaulPriorityStarted = c.now();
+			c.st().buildHaulPriorityProgress = c.now();
+		}
 		cachePickup(c.st(), projectOrigin, pickup);
 		c.setActivity("holt Baumaterial aus dem Lager");
-		if (!approachHaulTarget(c, projectOrigin, pickup.source(), 3.5)) return true;
+		BlockPos previousStand = c.st().target;
+		double previousBestDistance = c.st().bestDist;
+		var approach = RecipeCrafting.approachPaidPickup(c, pickupFaces(c.level(), pickup.source()));
+		if (approach == RecipeCrafting.CraftApproach.BLOCKED) {
+			if (pickup.priority()) abandonPriority(c);
+			return false;
+		}
+		if (approach == RecipeCrafting.CraftApproach.MOVING) {
+			// A newly assigned stand is not progress. Only preserve the clock on a real improvement to the same stand.
+			if (previousStand != null && previousStand.equals(c.st().target) && previousBestDistance > 0.0
+				&& c.st().bestDist < previousBestDistance && c.st().lastMoveAt == c.now()) {
+				if (pickup.priority()) c.st().buildHaulPriorityProgress = c.now();
+				noteHaulProgress(c, projectOrigin);
+			}
+			return true;
+		}
 		return takeFromPublicStorage(c, projectOrigin, pickup);
 	}
 
@@ -166,6 +210,16 @@ public final class BuildHaul {
 	/** A real reserved load keeps priority over unrelated profession work until it is delivered. */
 	static boolean carrying(Villager worker) {
 		return worker != null && firstCargo(worker) != null;
+	}
+
+	/** Only this resident's current-dimension cargo may defer vanilla's unclaimed workstation walk. */
+	public static boolean hasOwnedCargoForNavigation(ServerLevel level, Villager worker) {
+		for (int slot = 0; slot < worker.getInventory().getContainerSize(); slot++) {
+			Cargo cargo = cargo(worker.getInventory().getItem(slot));
+			if (cargo != null && worker.getUUID().equals(cargo.carrier())
+				&& cargo.dimension().equals(level.dimension().identifier().toString())) return true;
+		}
+		return false;
 	}
 
 	/** The first real carried load is authoritative, including after restart or a profession change. */
@@ -232,7 +286,7 @@ public final class BuildHaul {
 		return Map.copyOf(totals);
 	}
 
-	private static void settleDeadCarrier(ServerLevel level, Villager villager) {
+	static void settleDeadCarrier(ServerLevel level, Villager villager) {
 		UUID carrier = villager.getUUID();
 		Map<Long, VillageRef> villages = new LinkedHashMap<>();
 		VillageRef assigned = villageForDeadCarrier(level, villager, null);
@@ -251,10 +305,11 @@ public final class BuildHaul {
 			Cargo cargo = cargo(drop.getItem());
 			if (cargo == null || cargo.carrier() != null && !cargo.carrier().equals(carrier)) continue;
 			VillageRef ref = villageForDeadCarrier(level, villager, cargo);
-			if (ref == null) continue;
-			villages.put(ref.bell().asLong(), ref);
-			if (cargo.carrier() == null && manifestCount(ref.data().buildProject(BlockPos.of(cargo.project())).orElse(null),
-				carrier, drop.getItem().getItem(), cargo.source()) <= 0) continue;
+			if (ref != null) villages.put(ref.bell().asLong(), ref);
+			// A marked drop naming this carrier is already real even if the source village is no longer resolvable.
+			// Older markers without a carrier still need the exact manifest to attribute the drop.
+			if (cargo.carrier() == null && (ref == null || manifestCount(ref.data().buildProject(BlockPos.of(cargo.project())).orElse(null),
+				carrier, drop.getItem().getItem(), cargo.source()) <= 0)) continue;
 			droppedCounts.merge(cargoKey(cargo, drop.getItem().getItem()), drop.getItem().getCount(), BuildHaul::saturatedAdd);
 		}
 
@@ -329,7 +384,8 @@ public final class BuildHaul {
 
 	private static VillageRef villageForDeadCarrier(ServerLevel level, Villager villager, Cargo cargo) {
 		BlockPos bell = null;
-		if (cargo != null && cargo.dimension().equals(level.dimension().identifier().toString())) {
+		if (cargo != null) {
+			if (!cargo.dimension().equals(level.dimension().identifier().toString())) return null;
 			bell = BlockPos.of(cargo.bell());
 		} else {
 			var meeting = villager.getBrain().getMemory(MemoryModuleType.MEETING_POINT);
@@ -382,23 +438,20 @@ public final class BuildHaul {
 		return List.copyOf(result);
 	}
 
-	private static ItemStack returnToPublicStorage(ServerLevel level, VillageRef ref, BlockPos source, ItemStack offered) {
-		List<Container> targets = new ArrayList<>();
-		if (source != null) {
-			Container original = Lager.publicContainerAt(level, source);
-			if (original != null) targets.add(original);
-		}
-		if (ref != null) {
-			Container villageChest = ref.chest(level);
-			if (villageChest != null && !targets.contains(villageChest)) targets.add(villageChest);
-			for (Container container : Lager.containers(level, ref.data())) {
-				if (!targets.contains(container)) targets.add(container);
-			}
-		}
+	// Also used by the bounded fixture: this is the same pre-drop refund transaction executed on death.
+	static ItemStack returnToPublicStorage(ServerLevel level, VillageRef ref, BlockPos source, ItemStack offered) {
+		if (ref == null) return offered;
+		var targets = new java.util.LinkedHashSet<BlockPos>();
+		BlockPos original = Lager.canonicalStoragePosition(level, source);
+		if (original != null) targets.add(original);
+		BlockPos center = Lager.canonicalStoragePosition(level, ref.chestPos(level));
+		if (center != null) targets.add(center);
+		targets.addAll(registeredSourcePositions(level, ref));
 		ItemStack remainder = offered;
-		for (Container target : targets) {
+		for (BlockPos target : targets) {
 			if (remainder.isEmpty()) break;
-			remainder = HopperBlockEntity.addItem(null, target, remainder, null);
+			Container storage = registeredPublicStore(level, ref, target);
+			if (storage != null) remainder = HopperBlockEntity.addItem(null, storage, remainder, null);
 		}
 		return remainder;
 	}
@@ -562,17 +615,34 @@ public final class BuildHaul {
 		return returnInventoryCargo(c, origin, findCargoFor(c.v(), c, origin));
 	}
 
+	/** An accessible mate is an interaction face, never a new cargo source or a second storage. */
+	static List<BlockPos> pickupFaces(ServerLevel level, BlockPos canonical) {
+		var state = de.villagerplus.world.LoadedColumns.state(level, canonical);
+		if (state == null || !canonical.equals(Lager.canonicalStoragePosition(level, canonical))) return List.of();
+		if (!(state.getBlock() instanceof ChestBlock) || state.getValue(ChestBlock.TYPE) != ChestType.LEFT) return List.of(canonical);
+		BlockPos mate = canonical.relative(ChestBlock.getConnectedDirection(state));
+		return canonical.equals(Lager.canonicalStoragePosition(level, mate)) ? List.of(canonical, mate) : List.of();
+	}
+
 	private static boolean takeFromPublicStorage(Ctx c, BlockPos origin, Pickup pickup) {
 		if (!de.villagerplus.world.LoadedColumns.ready(c.level(), pickup.source())) return true;
-		Container storage = Lager.publicContainerAt(c.level(), pickup.source());
+		Container storage = registeredPublicStore(c.level(), c.village(), pickup.source());
 		if (storage == null) {
 			clearHaulCache(c.st());
 			return false;
 		}
+		if (!RecipeCrafting.canTakePaidPickupHere(c, pickupFaces(c.level(), pickup.source()))) return true;
+		int pickupLimit = pickup.count();
+		if (pickup.priority()) {
+			int available = JobUtil.count(storage, stack -> stack.is(pickup.item()));
+			int held = leadReservation(c, origin).getOrDefault(pickup.item(), 0);
+			pickupLimit = Math.min(pickupLimit, Math.max(0, available - held));
+			if (pickupLimit == 0) { abandonPriority(c); return false; }
+		}
 		for (int slot = 0; slot < storage.getContainerSize(); slot++) {
 			ItemStack source = storage.getItem(slot);
 			if (source.isEmpty() || !source.is(pickup.item())) continue;
-			int amount = Math.min(Math.min(source.getCount(), pickup.count()), source.getMaxStackSize());
+			int amount = Math.min(Math.min(source.getCount(), pickupLimit), source.getMaxStackSize());
 			ItemStack before = source.copy();
 			ItemStack tagged = before.copyWithCount(amount);
 			markCargo(tagged, c, origin, pickup.source(), false);
@@ -580,8 +650,9 @@ public final class BuildHaul {
 				amount--;
 			}
 			if (amount <= 0) {
+				if (pickup.priority()) abandonPriority(c);
 				c.setActivity("braucht freien Inventarplatz für Baustoffe");
-				return true;
+				return !pickup.priority();
 			}
 			tagged.setCount(amount);
 			ItemStack extracted = storage.removeItem(slot, amount);
@@ -647,20 +718,59 @@ public final class BuildHaul {
 		return changed;
 	}
 
-	private static Pickup cachedPickup(Ctx c, BlockPos origin, List<String> projectDemand) {
+	private static Pickup cachedPickup(Ctx c, BlockPos origin, List<String> projectDemand, CursorNeed need) {
 		JobState state = c.st();
 		if (state.buildHaulProject == null || !state.buildHaulProject.equals(origin)
-			|| state.buildHaulSource == null || state.buildHaulItemId.isEmpty()
-			|| !de.villagerplus.world.LoadedColumns.ready(c.level(), state.buildHaulSource)
-			|| !Lager.publicStorageAt(c.level(), state.buildHaulSource)) return null;
+			|| state.buildHaulSource == null || state.buildHaulItemId.isEmpty()) return null;
 		Item cachedItem = item(state.buildHaulItemId);
 		if (cachedItem == null || parseDemand(projectDemand).stream().noneMatch(demand -> demand.item() == cachedItem)) return null;
-		Container storage = Lager.publicContainerAt(c.level(), state.buildHaulSource);
+		Container storage = registeredPublicStore(c.level(), c.village(), state.buildHaulSource);
 		if (storage == null) return null;
 		int wanted = parseDemand(projectDemand).stream().filter(demand -> demand.item() == cachedItem)
 			.mapToInt(Demand::count).max().orElse(0);
 		int available = JobUtil.count(storage, stack -> stack.is(cachedItem));
+		if (state.buildHaulPriorityCursor >= 0) {
+			if (need == null || need.cursor() != state.buildHaulPriorityCursor || need.item() != cachedItem
+					|| c.now() < state.buildHaulPriorityStarted || c.now() < state.buildHaulPriorityProgress
+					|| c.now() - state.buildHaulPriorityStarted > PRIORITY_TRIP_TICKS
+					|| c.now() - state.buildHaulPriorityProgress > PRIORITY_NO_PROGRESS_TICKS)
+				return null;
+			int count = Math.min(wanted, available);
+			return count > 0 ? new Pickup(state.buildHaulSource, cachedItem, count, need.cursor()) : null;
+		}
 		return wanted > 0 && available > 0 ? new Pickup(state.buildHaulSource, cachedItem, Math.min(wanted, available)) : null;
+	}
+
+	static boolean hasPriorityAttempt(JobState state, CursorNeed need, long now) {
+		return !need.origin().equals(state.buildHaulPriorityAttemptProject)
+			|| need.cursor() != state.buildHaulPriorityAttemptCursor || now < state.buildHaulPriorityAttemptAt
+			|| now - state.buildHaulPriorityAttemptAt >= PRIORITY_RETRY_TICKS;
+	}
+
+	static void rememberPriorityAttempt(JobState state, CursorNeed need, long now) {
+		state.buildHaulPriorityAttemptProject = need.origin().immutable();
+		state.buildHaulPriorityAttemptCursor = need.cursor();
+		state.buildHaulPriorityAttemptAt = now;
+	}
+
+	private static Pickup selectPriorityPickup(Ctx c, List<String> projectDemand, CursorNeed need) {
+		String request = boundedPriorityRequest(projectDemand, need);
+		if (request == null) return null;
+		Pickup pickup = selectPickup(c, List.of(request), need.origin());
+		return pickup == null ? null : new Pickup(pickup.source(), pickup.item(), pickup.count(), need.cursor());
+	}
+
+	static String selectionForCheck(Ctx c, List<String> demand, BlockPos origin, CursorNeed need) {
+		Pickup selected = need != null && origin.equals(need.origin()) ? selectPriorityPickup(c, demand, need) : null;
+		if (selected == null) selected = selectPickup(c, demand, origin);
+		return selected == null ? "" : BuiltInRegistries.ITEM.getKey(selected.item()) + "#" + selected.count();
+	}
+
+	static String boundedPriorityRequest(List<String> projectDemand, CursorNeed need) {
+		if (need == null || need.item() == null || need.count() <= 0) return null;
+		for (Demand d : parseDemand(projectDemand)) if (d.item() == need.item())
+			return BuiltInRegistries.ITEM.getKey(d.item())+"#"+d.count();
+		return null;
 	}
 
 	private static int transferToSiteStock(Container inventory, Container siteStock, Ctx c, BlockPos origin) {
@@ -762,23 +872,50 @@ public final class BuildHaul {
 	}
 
 	private static List<BlockPos> publicSourceCandidates(Ctx c) {
-		java.util.Set<BlockPos> candidates = new java.util.LinkedHashSet<>(Lager.materialChests(c.level(), c.village()));
-		candidates.addAll(publicBarrels(c));
-		return candidates.stream()
-			.filter(pos -> de.villagerplus.world.LoadedColumns.ready(c.level(), pos) && Lager.publicStorageAt(c.level(), pos))
-			.distinct().sorted(Comparator
-				.comparing((BlockPos pos) -> pos.equals(c.village().chestPos(c.level())) ? 1 : 0)
-				.thenComparingDouble(pos -> c.v().position().distanceToSqr(Vec3.atBottomCenterOf(pos))))
+		BlockPos center = Lager.canonicalStoragePosition(c.level(), c.village().chestPos(c.level()));
+		return registeredSourcePositions(c.level(), c.village()).stream().sorted(Comparator
+			.comparing((BlockPos pos) -> pos.equals(center) ? 1 : 0)
+			.thenComparingDouble(pos -> c.v().position().distanceToSqr(Vec3.atBottomCenterOf(pos))))
 			.toList();
 	}
 
+	private static List<BlockPos> registeredSourcePositions(ServerLevel level, VillageRef ref) {
+		var candidates = new java.util.LinkedHashSet<>(Lager.materialChests(level, ref));
+		candidates.addAll(publicBarrels(level, ref));
+		return candidates.stream().map(pos -> Lager.canonicalStoragePosition(level, pos)).filter(java.util.Objects::nonNull)
+			.distinct().filter(pos -> registeredPublicStore(level, ref, pos) != null).toList();
+	}
+
+	/** Registration is rechecked both on a cached approach and when real goods change inventory. */
+	private static Container registeredPublicStore(ServerLevel level, VillageRef ref, BlockPos requested) {
+		if (ref == null) return null;
+		BlockPos canonical = Lager.canonicalStoragePosition(level, requested);
+		if (canonical == null) return null;
+		Container storage = Lager.publicStorageContainerAt(level, canonical);
+		if (storage == null) return null;
+		var state = de.villagerplus.world.LoadedColumns.state(level, canonical);
+		if (state != null && state.getBlock() instanceof ChestBlock) {
+			BlockPos center = ref.data().chest.orElse(null);
+			var registered = ref.data().extra.lagerChests;
+			if (canonical.equals(center) || registered.contains(canonical)) return storage;
+			if (state.getValue(ChestBlock.TYPE)
+				== ChestType.LEFT) {
+				BlockPos mate = canonical.relative(ChestBlock.getConnectedDirection(state));
+				if (mate.equals(center) || registered.contains(mate)) return storage;
+			}
+			return null;
+		}
+		return ref.data().extra.lagerChests.contains(canonical) || publicBarrels(level, ref).contains(canonical)
+			? storage : null;
+	}
+
 	/** Registered storage buildings may use barrels as public stock even though Lager's legacy index stores chests only. */
-	private static List<BlockPos> publicBarrels(Ctx c) {
-		List<BlockPos> centers = Lager.centers(c.village().data()).stream().map(BlockPos::immutable).distinct().toList();
+	private static List<BlockPos> publicBarrels(ServerLevel level, VillageRef ref) {
+		List<BlockPos> centers = Lager.centers(ref.data()).stream().map(BlockPos::immutable).distinct().toList();
 		if (centers.isEmpty()) return List.of();
-		long villageKey = c.village().bell().asLong();
-		long now = c.level().getGameTime();
-		Map<Long, BarrelScan> byVillage = BARREL_CACHE.computeIfAbsent(c.level(), ignored -> new HashMap<>());
+		long villageKey = ref.bell().asLong();
+		long now = level.getGameTime();
+		Map<Long, BarrelScan> byVillage = BARREL_CACHE.computeIfAbsent(level, ignored -> new HashMap<>());
 		BarrelScan cached = byVillage.get(villageKey);
 		if (cached == null || !cached.centers().equals(centers) || now < cached.scannedAt()
 			|| now - cached.scannedAt() >= BARREL_SCAN_INTERVAL) {
@@ -787,9 +924,9 @@ public final class BuildHaul {
 				// The shipped 16x12 storage NBT is centered on its plan origin; its outer barrel rows
 				// reach eight blocks from that center, so the old five-block scan silently missed them.
 				for (BlockPos pos : BlockPos.betweenClosed(center.offset(-8, -1, -8), center.offset(8, 4, 8))) {
-					if (!de.villagerplus.world.LoadedColumns.ready(c.level(), pos) || !(c.level().getBlockState(pos).getBlock()
-						instanceof net.minecraft.world.level.block.BarrelBlock)) continue;
-					if (Lager.publicStorageAt(c.level(), pos)) positions.add(pos.immutable());
+					if (!de.villagerplus.world.LoadedColumns.ready(level, pos) || !(level.getBlockState(pos).getBlock()
+						instanceof BarrelBlock)) continue;
+					if (Lager.publicStorageAt(level, pos)) positions.add(pos.immutable());
 				}
 			}
 			cached = new BarrelScan(now, centers, List.copyOf(positions));
@@ -870,8 +1007,9 @@ public final class BuildHaul {
 
 	private static BlockPos refundTarget(Ctx c, ItemStack stack, BlockPos preferred) {
 		List<BlockPos> sources = publicSources(c);
-		if (preferred != null && sources.contains(preferred)
-			&& storageCanAccept(Lager.publicContainerAt(c.level(), preferred), withoutMarker(stack))) return preferred;
+		BlockPos canonical = Lager.canonicalStoragePosition(c.level(), preferred);
+		if (canonical != null && sources.contains(canonical)
+			&& storageCanAccept(Lager.publicContainerAt(c.level(), canonical), withoutMarker(stack))) return canonical;
 		ItemStack plain = withoutMarker(stack);
 		return sources.stream().filter(pos -> storageCanAccept(Lager.publicContainerAt(c.level(), pos), plain))
 			.min(Comparator.comparingDouble(pos -> c.v().position().distanceToSqr(Vec3.atBottomCenterOf(pos)))).orElse(null);
@@ -1042,21 +1180,35 @@ public final class BuildHaul {
 		else stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
 	}
 
+	private static void abandonPriority(Ctx c) {
+		JobState state = c.st();
+		if (state.buildHaulProject != null && state.buildHaulPriorityCursor >= 0) {
+			// Cool down from the real abandonment, including hard expiry after a long moving trip.
+			state.buildHaulPriorityAttemptProject = state.buildHaulProject;
+			state.buildHaulPriorityAttemptCursor = state.buildHaulPriorityCursor;
+			state.buildHaulPriorityAttemptAt = c.now();
+		}
+		clearHaulCache(state);
+	}
+
 	private static void cachePickup(JobState state, BlockPos origin, Pickup pickup) {
 		state.buildHaulProject = origin.immutable();
 		state.buildHaulSource = pickup.source().immutable();
 		state.buildHaulItemId = BuiltInRegistries.ITEM.getKey(pickup.item()).toString();
+		state.buildHaulPriorityCursor = pickup.cursor();
 	}
 
 	private static void cacheCargo(JobState state, BlockPos origin, BlockPos source) {
 		state.buildHaulProject = origin.immutable();
 		state.buildHaulSource = source.immutable();
 		state.buildHaulItemId = "";
+		state.buildHaulPriorityCursor = -1;
 	}
 
 	private static void clearHaulCache(JobState state) {
 		state.buildHaulProject = null;
 		state.buildHaulSource = null;
 		state.buildHaulItemId = "";
+		state.buildHaulPriorityCursor = -1;
 	}
 }

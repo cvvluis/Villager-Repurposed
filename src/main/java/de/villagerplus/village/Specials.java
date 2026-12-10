@@ -2,6 +2,7 @@ package de.villagerplus.village;
 
 import de.villagerplus.VillagerPlus;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -95,24 +96,19 @@ public final class Specials {
 	private static final String Blueprints_TOOLSHED = de.villagerplus.build.Blueprints.TOOLSHED;
 
 	/** Kiste/Fass des Meilenstein-Gebaeudes mit freiem Platz fuer diesen Gegenstand (sonst null). */
-	public static BlockPos depotWithRoom(net.minecraft.server.level.ServerLevel level, VillageRef ref, String type, net.minecraft.world.item.ItemStack sample) {
+	public static BlockPos depotWithRoom(ServerLevel level, VillageRef ref, String type, net.minecraft.world.item.ItemStack sample) {
 		BlockPos origin = get(ref, type);
-		if (origin == null || !de.villagerplus.world.LoadedColumns.ready(level, origin)) {
-			return null;
-		}
+		if (origin == null) return null;
 		BlockPos best = null;
 		double bestDistance = Double.MAX_VALUE;
-		for (BlockPos pos : BlockPos.betweenClosed(origin.offset(-9, -2, -9), origin.offset(9, 8, 9))) {
-			var box = Lager.publicStorageAt(level, pos) ? Lager.publicContainerAt(level, pos) : null;
-			if (box == null) {
-				continue;
-			}
+		for (LocatedContainer candidate : loadedDepots(level, origin)) {
+			Container box = candidate.container();
 			for (int i = 0; i < box.getContainerSize(); i++) {
 				var in = box.getItem(i);
 				if (in.isEmpty() || (net.minecraft.world.item.ItemStack.isSameItemSameComponents(in, sample) && in.getCount() < in.getMaxStackSize())) {
-					double distance = origin.distSqr(pos);
+					double distance = origin.distSqr(candidate.pos());
 					if (distance < bestDistance) {
-						best = pos.immutable();
+						best = candidate.pos();
 						bestDistance = distance;
 					}
 					break;
@@ -123,36 +119,42 @@ public final class Specials {
 	}
 
 	/** Alle Kisten und Faesser eines Meilenstein-Gebaeudes (leer, wenn es nicht steht oder nicht geladen ist). */
-	public static java.util.List<net.minecraft.world.Container> containers(net.minecraft.server.level.ServerLevel level, VillageRef ref, String type) {
-		java.util.List<net.minecraft.world.Container> out = new java.util.ArrayList<>();
-		BlockPos origin = get(ref, type);
-		if (origin == null || !de.villagerplus.world.LoadedColumns.ready(level, origin)) {
-			return out;
-		}
-		for (BlockPos pos : BlockPos.betweenClosed(origin.offset(-9, -2, -9), origin.offset(9, 8, 9))) {
-			if (!Lager.publicStorageAt(level, pos)) continue;
-			var box = Lager.publicContainerAt(level, pos);
-			if (box != null) {
-				out.add(box);
-			}
-		}
-		return out;
+	public static List<Container> containers(ServerLevel level, VillageRef ref, String type) {
+		return locatedContainers(level, ref, type).stream().map(LocatedContainer::container).toList();
 	}
 
 	/** Loaded public storage in a milestone building, paired with its block position. */
 	public static List<LocatedContainer> locatedContainers(ServerLevel level, VillageRef ref, String type) {
-		List<LocatedContainer> out = new ArrayList<>();
 		BlockPos origin = get(ref, type);
-		if (origin == null || !de.villagerplus.world.LoadedColumns.ready(level, origin)) {
-			return out;
-		}
-		for (BlockPos pos : BlockPos.betweenClosed(origin.offset(-9, -2, -9), origin.offset(9, 8, 9))) {
-			if (!de.villagerplus.world.LoadedColumns.ready(level, pos) || !Lager.publicStorageAt(level, pos)) continue;
-			Container box = Lager.publicContainerAt(level, pos);
-			if (box != null) {
-				out.add(new LocatedContainer(pos, box));
+		return origin == null ? List.of() : loadedDepots(level, origin);
+	}
+
+	private static final Comparator<BlockPos> DEPOT_SCAN_ORDER = Comparator.<BlockPos>comparingInt(BlockPos::getZ)
+		.thenComparingInt(BlockPos::getY).thenComparingInt(BlockPos::getX);
+
+	/** Only block entity positions can be usable depots; include pending NBT without loading any new chunks. */
+	private static List<LocatedContainer> loadedDepots(ServerLevel level, BlockPos origin) {
+		if (!de.villagerplus.world.LoadedColumns.ready(level, origin)) return List.of();
+		BlockPos low = origin.offset(-9, -2, -9), high = origin.offset(9, 8, 9);
+		List<BlockPos> positions = new ArrayList<>();
+		for (int cx = low.getX() >> 4; cx <= (high.getX() >> 4); cx++) {
+			for (int cz = low.getZ() >> 4; cz <= (high.getZ() >> 4); cz++) {
+				var chunk = level.getChunkSource().getChunkNow(cx, cz);
+				if (chunk == null) continue;
+				for (BlockPos p : chunk.getBlockEntitiesPos()) {
+					if (p.getX() >= low.getX() && p.getX() <= high.getX()
+						&& p.getY() >= low.getY() && p.getY() <= high.getY()
+						&& p.getZ() >= low.getZ() && p.getZ() <= high.getZ()) positions.add(p);
+				}
 			}
 		}
-		return out;
+		// Preserve the old volume scan order, including ties in the nearest-depot lookup.
+		positions.sort(DEPOT_SCAN_ORDER);
+		List<LocatedContainer> out = new ArrayList<>();
+		for (BlockPos pos : positions) {
+			Container box = Lager.publicStorageContainerAt(level, pos);
+			if (box != null) out.add(new LocatedContainer(pos, box));
+		}
+		return List.copyOf(out);
 	}
 }

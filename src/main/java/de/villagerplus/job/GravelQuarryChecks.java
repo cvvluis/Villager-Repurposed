@@ -6,6 +6,10 @@ import de.villagerplus.village.Lager;
 import de.villagerplus.village.Specials;
 import de.villagerplus.village.VillageData;
 import de.villagerplus.village.VillageRef;
+import de.villagerplus.village.ZonePolicy;
+import java.util.List;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.world.item.enchantment.Enchantments;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -51,6 +55,8 @@ public final class GravelQuarryChecks {
 			level.setBlock(origin.offset(8, 0, 0), Blocks.GRAVEL.defaultBlockState(), 3);
 			for (Direction direction : Direction.Plane.HORIZONTAL) level.setBlock(origin.offset(8, 0, 0).relative(direction), Blocks.COBBLESTONE.defaultBlockState(), 3);
 			check(GravelQuarry.naturalSource(level, origin), "exposed natural gravel is a valid source"); checks++;
+			checks += checkLoadedRoadEdges(level, origin);
+
 			check(!GravelQuarry.naturalSource(level, origin.offset(8, 0, 0)), "road gravel framed by cobblestone is protected"); checks++;
 			check(GravelQuarry.roadGravelTarget(false) == 1 && GravelQuarry.roadGravelTarget(true) == GravelQuarry.ROAD_CONSTRUCTION_BATCH
 				&& GravelQuarry.ROAD_CONSTRUCTION_BATCH > 1,
@@ -94,6 +100,22 @@ public final class GravelQuarryChecks {
 				if (worker.getInventory().getItem(slot).is(Items.COBBLESTONE)) worker.getInventory().setItem(slot, ItemStack.EMPTY);
 			}
 			int start = (int) level.getGameTime();
+			state.target = origin;
+			check(GravelQuarry.work(context) && Anim.breakingStage(worker) >= 0,
+				"surface quarry has begun a real paced break on the cached source"); checks++;
+			var surfaceZone = protection(origin);
+			bell.setAttached(VillagerPlus.ZONES, List.of(surfaceZone));
+			int beforeProtection = context.mem().jobsDone;
+			check(ZonePolicy.blocksWork(ref, origin), "surface zone covers the selected source"); checks++;
+			GravelQuarry.work(new Ctx(level, worker, state, context.mem(), ref, start + 6L));
+			check(level.getBlockState(origin).is(Blocks.GRAVEL) && !origin.equals(state.target)
+				&& total(worker.getInventory(), Items.GRAVEL) == 0 && total(box, Items.GRAVEL) == 0
+				&& context.mem().jobsDone == beforeProtection,
+				"late protection cancels the cached surface cut and excludes that source from reselection"); checks++;
+			bell.setAttached(VillagerPlus.ZONES, List.of());
+			Anim.cancelBreaking(worker);
+			state.target = origin;
+			start += 12;
 			for (int i = 0; i < 300 && total(box, Items.GRAVEL) == 0; i++) {
 				Ctx work = new Ctx(level, worker, state, context.mem(), ref, start + i * 6L);
 				if (JobUtil.count(worker.getInventory(), s -> s.is(Items.GRAVEL)) > 0) {
@@ -127,7 +149,9 @@ public final class GravelQuarryChecks {
 			// A miner may recover gravel from a real, already advanced, lit and supported gallery.
 			box.clearContent();
 			worker.getInventory().clearContent();
-			worker.getInventory().setItem(0, new ItemStack(Items.IRON_SHOVEL));
+			ItemStack silkShovel = new ItemStack(Items.IRON_SHOVEL);
+			silkShovel.enchant(level.registryAccess().lookupOrThrow(Registries.ENCHANTMENT).getOrThrow(Enchantments.SILK_TOUCH), 1);
+			worker.getInventory().setItem(0, silkShovel);
 			int mineDescent = 3;
 			BlockPos mineEntrance = origin.offset(0, mineDescent, 6);
 			Direction mineDirection = Direction.EAST;
@@ -153,12 +177,29 @@ public final class GravelQuarryChecks {
 			data.planOrigin = Optional.of(origin);
 			data.wanted.clear(); data.wanted.add("minecraft:gravel#1");
 			int mineStart = (int) level.getGameTime();
+			check(GravelQuarry.work(new Ctx(level, worker, state, context.mem(), ref, mineStart))
+				&& Anim.breakingStage(worker) >= 0, "gallery worker begins the normal paced cut"); checks++;
+			BlockPos otherWall = mineCenter.relative(Direction.NORTH);
+			bell.setAttached(VillagerPlus.ZONES, List.of(protection(gravelWall), protection(otherWall)));
+			int galleryJobs = context.mem().jobsDone;
+			for (int i = 1; i <= 20; i++) {
+				check(!GravelQuarry.work(new Ctx(level, worker, state, context.mem(), ref, mineStart + i * 6L)),
+					"no work tick continues on either protected gallery face");
+			}
+			check(ZonePolicy.blocksWork(ref, gravelWall) && ZonePolicy.blocksWork(ref, otherWall)
+				&& level.getBlockState(gravelWall).is(Blocks.GRAVEL) && level.getBlockState(otherWall).is(Blocks.GRAVEL)
+				&& Anim.breakingStage(worker) == -1 && total(worker.getInventory(), Items.GRAVEL) == 0
+				&& total(box, Items.GRAVEL) == 0 && total(stationBox, Items.GRAVEL) == 0 && context.mem().jobsDone == galleryJobs,
+				"late gallery protection cancels the cut without blocks, cargo, stock, or job credit changing"); checks++;
+			bell.setAttached(VillagerPlus.ZONES, List.of(protection(otherWall)));
+			mineStart += 126;
 			for (int i = 0; i < 140 && JobUtil.count(worker.getInventory(), s -> s.is(Items.GRAVEL)) == 0; i++) {
 				GravelQuarry.work(new Ctx(level, worker, state, context.mem(), ref, mineStart + i * 6L));
 			}
-			check((level.getBlockState(gravelWall).isAir() || level.getBlockState(mineCenter.relative(Direction.NORTH)).isAir())
-				&& JobUtil.count(worker.getInventory(), s -> s.is(Items.GRAVEL)) > 0,
-				"active lit gallery yields the real shovel gravel drop without leaving the mine"); checks++;
+			check(level.getBlockState(gravelWall).isAir() && level.getBlockState(otherWall).is(Blocks.GRAVEL)
+				&& total(worker.getInventory(), Items.GRAVEL) == 1 && total(worker.getInventory(), Items.FLINT) == 0,
+				"opening only one gallery face restores exactly one vanilla Silk Touch gravel drop"); checks++;
+			bell.setAttached(VillagerPlus.ZONES, List.of());
 			check(level.getBlockState(mineFloor).is(Blocks.STONE) && level.getBlockState(mineCenter.relative(Direction.EAST)).is(Blocks.OAK_FENCE)
 				&& level.getBlockState(mineCenter.relative(Direction.EAST).above(2)).is(Blocks.TORCH),
 				"underground gravel extraction preserves the gallery floor, support, and torch"); checks++;
@@ -384,6 +425,45 @@ public final class GravelQuarryChecks {
 				}
 			}
 		}
+	}
+
+	private static int checkLoadedRoadEdges(ServerLevel level, BlockPos origin) {
+		int chunkX = origin.east(29_984).getX() >> 4;
+		int middleZ = ((origin.getZ() >> 4) << 4) + 8;
+		BlockPos edge = new BlockPos((chunkX << 4) + 15, origin.getY(), middleZ);
+		BlockPos east = edge.east();
+		check(!de.villagerplus.world.LoadedColumns.ready(level, east), "distant gravel edge neighbor begins unloaded");
+		var nearChunk = level.getChunkAt(edge);
+		Map<BlockPos, BlockState> before = new HashMap<>();
+		try {
+			BlockPos[] cells = {edge.below(), edge, edge.above(), edge.above(2), edge.north(), edge.west(), edge.south()};
+			BlockState[] states = {Blocks.STONE.defaultBlockState(), Blocks.GRAVEL.defaultBlockState(),
+				Blocks.AIR.defaultBlockState(), Blocks.AIR.defaultBlockState(),
+				Blocks.STONE.defaultBlockState(), Blocks.STONE.defaultBlockState(), Blocks.STONE.defaultBlockState()};
+			for (int i = 0; i < cells.length; i++) {
+				before.put(cells[i], nearChunk.getBlockState(cells[i]));
+				nearChunk.setBlockState(cells[i], states[i], net.minecraft.world.level.block.Block.UPDATE_SKIP_ALL_SIDEEFFECTS);
+			}
+			check(!de.villagerplus.world.LoadedColumns.ready(level, east), "preparing retained edge does not load its far side");
+			check(!GravelQuarry.naturalSource(level, edge) && !de.villagerplus.world.LoadedColumns.ready(level, east),
+				"surface quarry rejects unseen road edges without synchronously loading their chunks");
+			var farChunk = level.getChunkAt(east);
+			before.put(east, farChunk.getBlockState(east));
+			farChunk.setBlockState(east, Blocks.STONE.defaultBlockState(), net.minecraft.world.level.block.Block.UPDATE_SKIP_ALL_SIDEEFFECTS);
+			check(GravelQuarry.naturalSource(level, edge), "the same edge becomes eligible with all sides loaded and road-free");
+			farChunk.setBlockState(east, Blocks.COBBLESTONE.defaultBlockState(), net.minecraft.world.level.block.Block.UPDATE_SKIP_ALL_SIDEEFFECTS);
+			nearChunk.setBlockState(edge.south(), Blocks.COBBLESTONE.defaultBlockState(), net.minecraft.world.level.block.Block.UPDATE_SKIP_ALL_SIDEEFFECTS);
+			check(!GravelQuarry.naturalSource(level, edge), "loaded same/cross-chunk cobblestone edges still protect road gravel");
+		} finally {
+			before.forEach((pos, state) -> (pos.equals(east) ? level.getChunkAt(east) : nearChunk)
+				.setBlockState(pos, state, net.minecraft.world.level.block.Block.UPDATE_SKIP_ALL_SIDEEFFECTS));
+		}
+		return 5;
+	}
+
+	private static ZonePolicy.Zone protection(BlockPos pos) {
+		return new ZonePolicy.Zone("gravel-" + pos.getX() + "-" + pos.getZ(), "protected",
+			pos.getX(), pos.getZ(), pos.getX(), pos.getZ());
 	}
 
 	private static int total(net.minecraft.world.Container container, net.minecraft.world.item.Item item) {
