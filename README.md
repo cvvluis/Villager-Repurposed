@@ -1,75 +1,44 @@
 <div align="center">
-  <h1>Villagers: Repurposed</h1>
+  <img src="docs/assets/villagers-readme-hero.svg" width="960" alt="Villagers: Repurposed · A living village, block by block.">
   <p>
     <a href="https://github.com/cvvluis/Villager-Repurposed/releases"><img alt="Total GitHub release downloads" src="https://img.shields.io/github/downloads/cvvluis/Villager-Repurposed/total?style=for-the-badge&amp;label=Downloads&amp;labelColor=352C24&amp;color=487340&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNiIgaGVpZ2h0PSIxNiIgdmlld0JveD0iMCAwIDE2IDE2IiBzaGFwZS1yZW5kZXJpbmc9ImNyaXNwRWRnZXMiPjxwYXRoIGZpbGw9IiNlMmJiNzkiIGQ9Ik0xIDdoMTR2OEgxeiIvPjxwYXRoIGZpbGw9IiM4ODU0MmYiIGQ9Ik0xIDloMTR2Mkgxek03IDEwaDJ2M0g3eiIvPjxwYXRoIGZpbGw9IiNmZmYxY2QiIGQ9Ik03IDBoMnY1aDNMOCA5IDQgNWgzeiIvPjwvc3ZnPg%3D%3D"></a>
     <a href="https://github.com/cvvluis/Villager-Repurposed/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/cvvluis/Villager-Repurposed?style=for-the-badge&amp;label=Release&amp;labelColor=352C24&amp;color=806044&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNiIgaGVpZ2h0PSIxNiIgdmlld0JveD0iMCAwIDE2IDE2IiBzaGFwZS1yZW5kZXJpbmc9ImNyaXNwRWRnZXMiPjxwYXRoIGZpbGw9IiNjNmE1NzUiIGQ9Ik0xIDNoN2w3IDctNSA1LTktOXoiLz48cGF0aCBmaWxsPSIjNTE0MTMyIiBkPSJNMyA1aDJ2MkgzeiIvPjxwYXRoIGZpbGw9IiNmM2U1YzQiIGQ9Ik02IDRoMmw2IDYtMiAyeiIvPjwvc3ZnPg%3D%3D"></a>
     <a href="https://github.com/cvvluis/Villager-Repurposed/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/cvvluis/Villager-Repurposed?style=for-the-badge&amp;label=Stars&amp;labelColor=352C24&amp;color=96702E&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNiIgaGVpZ2h0PSIxNiIgdmlld0JveD0iMCAwIDE2IDE2IiBzaGFwZS1yZW5kZXJpbmc9ImNyaXNwRWRnZXMiPjxwYXRoIGZpbGw9IiNmZmRiNzciIGQ9Ik03IDBoMnY0aDJ2Mmg1djJoLTN2MmgtMnY1SDl2LTJIN3YySDV2LTVIM1Y4SDBWNmg1VjRoMnoiLz48cGF0aCBmaWxsPSIjZTNhNzM5IiBkPSJNNyA5aDJ2NEg3eiIvPjwvc3ZnPg%3D%3D"></a>
   </p>
+  <p><strong>Minecraft 26.2</strong> · Fabric · Java 25 · Singleplayer &amp; multiplayer</p>
   <p>
-    <a href="https://discord.gg/villagehall"><img width="254" alt="Join the cvluis Village Discord" src="https://img.shields.io/badge/Discord-Join%20cvluis%20Village-3744B5?style=for-the-badge&amp;logo=discord&amp;logoColor=white&amp;labelColor=252F7D"></a>
+    <a href="https://github.com/cvvluis/Villager-Repurposed/releases"><img alt="Download from GitHub Releases" src="https://img.shields.io/badge/Download-GitHub%20Releases-5B7044?style=for-the-badge&amp;labelColor=352C24&amp;logo=github&amp;logoColor=white"></a>
+    <a href="https://discord.gg/villagehall"><img alt="Join Village Hall on Discord" src="https://img.shields.io/badge/Discord-Join%20Village%20Hall-5865F2?style=for-the-badge&amp;labelColor=352C24&amp;logo=discord&amp;logoColor=white"></a>
   </p>
-  <img src="docs/assets/villagers-repurposed-logo.png" alt="Villagers: Repurposed" width="460">
-  <h3>A living village, block by block.</h3>
-  <p>Give Minecraft villages a life of their own — with homes, routines, professions, trade and room to grow.</p>
-  <p>
-    <img alt="Minecraft 26.2" src="https://img.shields.io/badge/Minecraft-26.2-487340?style=for-the-badge&amp;labelColor=352C24&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNiIgaGVpZ2h0PSIxNiIgdmlld0JveD0iMCAwIDE2IDE2IiBzaGFwZS1yZW5kZXJpbmc9ImNyaXNwRWRnZXMiPjxwYXRoIGZpbGw9IiM4MjU1MzQiIGQ9Ik0xIDNoMTR2MTJIMXoiLz48cGF0aCBmaWxsPSIjNjhhODRlIiBkPSJNMSAxaDE0djZoLTN2MmgtMlY2SDd2Mkg0VjZIMXoiLz48cGF0aCBmaWxsPSIjYWY3OTUwIiBkPSJNMyAxMGgydjJIM3pNMTAgMTJoM3YyaC0zeiIvPjxwYXRoIGZpbGw9IiNhMmM5NmMiIGQ9Ik0yIDJoMTF2MkgyeiIvPjwvc3ZnPg%3D%3D">
-    <img alt="Fabric" src="https://img.shields.io/badge/Loader-Fabric-806044?style=for-the-badge&amp;labelColor=352C24&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNiIgaGVpZ2h0PSIxNiIgdmlld0JveD0iMCAwIDE2IDE2IiBzaGFwZS1yZW5kZXJpbmc9ImNyaXNwRWRnZXMiPjxwYXRoIGZpbGw9IiNkZGM1OWEiIGQ9Ik0yIDJoMTJ2MTJIMnoiLz48cGF0aCBmaWxsPSIjYTY4YjYwIiBkPSJNMiAyaDJ2MTJIMnpNMTIgMmgydjEyaC0yek00IDVoOHYxSDR6TTQgMTBoOHYxSDR6Ii8%2BPHBhdGggZmlsbD0iI2Y1ZTZiZiIgZD0iTTUgM2gydjEwSDV6TTkgM2gydjEwSDl6Ii8%2BPC9zdmc%2B">
-    <img alt="Java 25" src="https://img.shields.io/badge/Java-25-875536?style=for-the-badge&amp;labelColor=352C24&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNiIgaGVpZ2h0PSIxNiIgdmlld0JveD0iMCAwIDE2IDE2IiBzaGFwZS1yZW5kZXJpbmc9ImNyaXNwRWRnZXMiPjxwYXRoIGZpbGw9IiNlZWUwYmYiIGQ9Ik0yIDZoMTB2N0gyek0xMiA3aDN2NGgtM1Y5aDFWOGgtMXpNMCAxNGgxNHYxSDB6Ii8%2BPHBhdGggZmlsbD0iI2UyOWU1NiIgZD0iTTcgMGgydjJIN3YySDVWMmgyek05IDNoMnYySDl6Ii8%2BPHBhdGggZmlsbD0iIzk4NjIzZiIgZD0iTTMgN2g4djJIM3oiLz48L3N2Zz4%3D">
-    <img alt="Client and server" src="https://img.shields.io/badge/Side-Client%20%2B%20Server-59694E?style=for-the-badge&amp;labelColor=352C24&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNiIgaGVpZ2h0PSIxNiIgdmlld0JveD0iMCAwIDE2IDE2IiBzaGFwZS1yZW5kZXJpbmc9ImNyaXNwRWRnZXMiPjxwYXRoIGZpbGw9IiNiOWM5YWUiIGQ9Ik0xIDFoMTR2Nkgxek0xIDloMTR2NkgxeiIvPjxwYXRoIGZpbGw9IiM0NzU1M2UiIGQ9Ik0zIDNoMnYySDN6TTMgMTFoMnYySDN6TTcgM2g2djJIN3pNNyAxMWg2djJIN3oiLz48L3N2Zz4%3D">
-  </p>
-  <p>
-    <a href="https://github.com/cvvluis/Villager-Repurposed/releases"><img alt="Download the mod" src="https://img.shields.io/badge/Download%20Mod-487340?style=for-the-badge&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNiIgaGVpZ2h0PSIxNiIgdmlld0JveD0iMCAwIDE2IDE2IiBzaGFwZS1yZW5kZXJpbmc9ImNyaXNwRWRnZXMiPjxwYXRoIGZpbGw9IiNlMmJiNzkiIGQ9Ik0xIDdoMTR2OEgxeiIvPjxwYXRoIGZpbGw9IiM4ODU0MmYiIGQ9Ik0xIDloMTR2Mkgxek03IDEwaDJ2M0g3eiIvPjxwYXRoIGZpbGw9IiNmZmYxY2QiIGQ9Ik03IDBoMnY1aDNMOCA5IDQgNWgzeiIvPjwvc3ZnPg%3D%3D"></a>
-    <a href="https://cvvluis.github.io/Villager-Repurposed/"><img alt="Project website" src="https://img.shields.io/badge/Project%20Website-806044?style=for-the-badge&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNiIgaGVpZ2h0PSIxNiIgdmlld0JveD0iMCAwIDE2IDE2IiBzaGFwZS1yZW5kZXJpbmc9ImNyaXNwRWRnZXMiPjxwYXRoIGZpbGw9IiNjY2FlN2YiIGQ9Ik0xIDZoMTR2OUgxeiIvPjxwYXRoIGZpbGw9IiNhNjVjM2IiIGQ9Ik03IDBoMnYyaDJ2MmgydjJoM3YySDBWNmgzVjRoMlYyaDJ6Ii8%2BPHBhdGggZmlsbD0iIzU4NDYzMSIgZD0iTTYgOWg0djZINnoiLz48cGF0aCBmaWxsPSIjYjlkZmRjIiBkPSJNMiA5aDN2M0gyek0xMSA5aDN2M2gtM3oiLz48L3N2Zz4%3D"></a>
-    <a href="https://github.com/cvvluis/Villager-Repurposed/issues"><img alt="Report an issue" src="https://img.shields.io/badge/Report%20Issue-875536?style=for-the-badge&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNiIgaGVpZ2h0PSIxNiIgdmlld0JveD0iMCAwIDE2IDE2IiBzaGFwZS1yZW5kZXJpbmc9ImNyaXNwRWRnZXMiPjxwYXRoIGZpbGw9IiNkNWFhNzIiIGQ9Ik0xIDFoMTR2MTFIOWwtNCA0di00SDF6Ii8%2BPHBhdGggZmlsbD0iIzU2MzkyNSIgZD0iTTcgM2gydjVIN3pNNyA5aDJ2Mkg3eiIvPjwvc3ZnPg%3D%3D"></a>
-  </p>
-  <p><a href="#features">Features</a> · <a href="#installation">Installation</a> · <a href="#development-status">Development status</a> · <a href="#dokumentation">Dokumentation (DE)</a> · <a href="#changelog">Changelog</a></p>
+  <p><a href="#features">Features</a> · <a href="#installation">Installation</a> · <a href="#dokumentation">Dokumentation (DE)</a> · <a href="https://cvvluis.github.io/Villager-Repurposed/">Project website</a></p>
 </div>
 
 ---
 
 ## About the mod
 
-Villagers: Repurposed turns ordinary Minecraft villages into small, persistent communities. Residents keep homes and personal belongings, follow a daily schedule, take on jobs, trade with neighbours, and build useful places as the village grows.
-
-The goal is a village that feels alive: every resident has a role, and progress comes from the work and resources of the community itself.
+A Minecraft village that keeps going after you close the trade window. Villagers have names, homes and routines. They gather resources, take goods to the village chest, and use those supplies to build as the settlement grows.
 
 ## Features
 
 | | |
 | :--- | :--- |
-| **🏡 Homes & identity**<br>Named villagers, permanent homes, house signs and personal belongings. | **🌅 Daily life**<br>Work, meals, rest, conversations and sleep follow daily routines. |
-| **⚒️ Professions & resources**<br>Farming, fishing, mining, forestry and crafting supply the village. | **🧱 Village development**<br>Residents gather materials and build houses, fields and communal buildings. |
-| **💰 Economy & trade**<br>Personal wealth, wages, village storage, shops and visiting caravans. | **🗺️ Village management**<br>Village board, map, resident information, resource statistics and journal. |
-| **🌱 Growing communities**<br>Children, schools, visitors, skills and expeditions. | **🌍 Mod compatibility**<br>Designed to work with village world-generation mods and extensible profession tags. |
-
-See the development status and detailed documentation below for limitations and current implementation notes.
+| **🏡 Meet the villagers**<br>Follow named residents through work, meals and rest. Inspect a villager to see what they’re doing and how they’re feeling. | **🧱 Watch a village grow**<br>Residents build homes and communal buildings using materials from village storage. |
+| **📦 Follow the goods**<br>Professions gather and craft supplies. Shops, traders and caravans move surplus and help fill shortages. | **🗺️ Run things from the board**<br>Use the village map, construction and warehouse tabs to see where things are, what’s underway and what’s missing. |
 
 ## Installation
 
-| Requirement | Version / details |
-| :--- | :--- |
-| Minecraft | 26.2 |
-| Fabric Loader | 0.20.1+ |
-| Fabric API | Required |
-| Java | 25 |
-| Environment | Client + server; singleplayer supported |
-
-1. Install Fabric for the matching Minecraft version and make sure Java 25 is available.
-2. Install a compatible Fabric API version.
-3. Download the mod JAR from the [GitHub Releases page](https://github.com/cvvluis/Villager-Repurposed/releases).
-4. Place both mod JARs in the `mods` folder. For multiplayer, install the mod on both the client and the server.
-5. Start Minecraft using the Fabric profile.
+1. Set up **Minecraft 26.2** with **Fabric Loader 0.20.1+**, **Fabric API** and **Java 25**.
+2. Open [GitHub Releases](https://github.com/cvvluis/Villager-Repurposed/releases), select a release and download the mod **`.jar`** from **Assets**. Don’t use the automatically generated source archive as the mod.
+3. Put the mod JAR and Fabric API in your `mods` folder. For multiplayer, install both on the client and the server.
+4. Launch the Fabric profile.
 
 > [!IMPORTANT]
-> This project is in active development. Back up your worlds before using playtest builds. Check the release notes for known issues and testing limitations.
+> Back up your world before trying a playtest. Check the release notes for known issues and testing limits.
 
 ## Development status
 
-Not all features have been verified in a full modpack or natural gameplay session. The changelog records what has actually been tested, what is experimental and which limitations remain.
-
-- [Latest published release](https://github.com/cvvluis/Villager-Repurposed/releases/latest)
-- [All releases & playtests](https://github.com/cvvluis/Villager-Repurposed/releases)
-- [Known issues & bug reports](https://github.com/cvvluis/Villager-Repurposed/issues)
+The mod is in active development. The [release notes](https://github.com/cvvluis/Villager-Repurposed/releases) distinguish tested changes from experimental ones. Found a bug? [Report it on GitHub](https://github.com/cvvluis/Villager-Repurposed/issues) with your mod version, steps to reproduce it and a relevant log if available.
 
 ---
 
