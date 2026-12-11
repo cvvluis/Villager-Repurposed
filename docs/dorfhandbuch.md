@@ -1,184 +1,190 @@
-# Dorfhandbuch
+# Village Handbook
 
-[← Projektübersicht](../README.md) · [Installation](../README.md#installation) · [Versionsarchiv](versionsarchiv.md)
+[← Project overview](../README.md) · [Installation](../README.md#installation) · [Release history archive](versionsarchiv.md)
 
-Dieses Handbuch erklärt den Alltag, die Versorgung und das Bauen im Dorf. Wenn du gerade erst anfängst, öffne zuerst die Dorftafel oder schau einem Bewohner bei der Arbeit zu.
+Learn how residents work, how goods move around the village, and how the settlement grows. Start with the village board or watch a resident at work.
 
-## Schnellstart
+<a name="schnellstart"></a>
 
-- **Dorf prüfen:** Suche die Dorftafel in der Nähe der Dorfmitte. Auf der Karte findest du wichtige Orte; die Reiter für Bau und Lager zeigen laufende Projekte und fehlende Vorräte.
-- **Bewohner ansehen:** Schleiche und mache einen Rechtsklick mit leerer Hand, um die aktuelle Arbeit zu sehen. Einen ausführlicheren Steckbrief findest du im Handelsmenü.
-- **Eigenes Gebäude planen:** Auf dem Server mit OP-Rechten zeigt `/villagerplus gebaeude anforderungen` die Kriterien pro Gebäudetyp. Details stehen in den [Release Notes zu den Gebäudeprüfungen](https://github.com/cvvluis/Villager-Repurposed/releases/tag/0.11.33-Playtest).
+## Quick start
+
+- **Check the village:** Look for the village board near the centre. The map shows important places; the Construction and Warehouses tabs show work in progress and missing supplies.
+- **Inspect a villager:** Sneak and right-click with an empty hand to see their current work. Open the trading screen for the full dossier.
+- **Plan a building of your own:** Operators can use `/villagerplus gebaeude anforderungen <type>` to see the requirements for a building type. See the [building inspection release notes](https://github.com/cvvluis/Villager-Repurposed/releases/tag/0.11.33-Playtest).
 
 > [!NOTE]
-> Die Detailblöcke enthalten die bisherige technische Referenz. Zahlen und Verhaltensdetails können sich je nach Playtest unterscheiden. Maßgeblich für die installierte JAR sind die [Release Notes](https://github.com/cvvluis/Villager-Repurposed/releases).
+> The detailed sections below also preserve historical settings and behaviour. Check the [release notes](https://github.com/cvvluis/Villager-Repurposed/releases) for the JAR you actually installed.
 
-## Kapitel
+## Contents
 
-- [Bewohner und Alltag](#bewohner-und-alltag)
-- [Häuser und Dorfentwicklung](#häuser-und-dorfentwicklung)
-- [Arbeit, Vorräte und Handel](#arbeit-vorräte-und-handel)
-- [Befehle und Kompatibilität](#befehle-und-kompatibilität)
+- [Residents and daily life](#residents-and-daily-life)
+- [Housing and village growth](#housing-and-village-growth)
+- [Work, storage and trade](#work-storage-and-trade)
+- [Commands and compatibility](#commands-and-compatibility)
 
-## Bewohner und Alltag
+<a name="bewohner-und-alltag"></a>
 
-Was Bewohner tagsüber tun, warum ihre Stimmung schwankt und was in ihrer privaten Kiste landet.
+## Residents and daily life
 
-### Tagesplan (alle erwachsenen Villager, Zeit seit Sonnenaufgang)
-| Zeit (Ticks) | Phase |
+What villagers do through the day, what affects their mood, and what they keep at home.
+
+### Adult villager schedule
+
+| Ticks after sunrise | Activity |
 |---|---|
-| 0–1000 | **Morgen:** Frühstück zu Hause (aus der eigenen Kiste), Waren zur Dorfkiste, Plausch am Dorfplatz |
-| 1000–2800 | **Arbeit** (Hauptaufgabe) |
-| 2800–3300 | **Pause:** Plausch mit Nachbarn (Gesprächspartner suchen, zusammenstehen, reden, Klatsch austauschen) |
-| 3300–5000 | **Arbeit** (Hauptaufgabe) |
-| 5000–6500 | **Mittag** am Dorfplatz: abliefern, gemeinsam essen, Vorrat auffüllen, Plausch |
-| 6500–8300 | **Arbeit** (Nebenaufgabe) |
-| 8300–8800 | **Pause:** Plausch |
-| 8800–10500 | **Arbeit** (Nebenaufgabe) |
-| 10500–12000 | **Feierabend** zu Hause: Abendessen, persönlichen Besitz in die eigene Kiste |
-| ab 12000 | Nacht: Schlaf im eigenen Haus (Vanilla) |
-Bei Alarm (Raid, Panik, Kampf) pausiert der Plan. Wer lange nichts gegessen hat, arbeitet nur noch halb so schnell.
+| 0–1,000 | **Morning:** breakfast from the personal chest, deliveries to village storage, and a chat in the square. |
+| 1,000–2,800 | Primary job. |
+| 2,800–3,300 | Break: meet neighbours and exchange gossip. |
+| 3,300–5,000 | Primary job. |
+| 5,000–6,500 | **Lunch** at the village square: make deliveries, eat together, restock, and talk. |
+| 6,500–8,300 | Secondary job. |
+| 8,300–8,800 | Break. |
+| 8,800–10,500 | Secondary job. |
+| 10,500–12,000 | **Evening:** dinner at home; deposit belongings in the personal chest. |
+| 12,000 onward | Sleep at home using vanilla behaviour. |
 
-### Namen, Häuser, Schilder
-- Jeder Villager bekommt einen deutschen Namen (außer er wurde per Namensschild benannt).
-- Das Bett, das er sich vanilla-typisch sucht, wird sein festes Zuhause (im Gedächtnis gespeichert).
-- Neben der Haustür hängt ein **Schild** (Holzart der Tür): Name, Beruf und Stufe. Teilen sich mehrere ein Haus, steht dort „Haus von …“.
-- Fehlen Häuser (ein Villager ohne Bett oder weniger als 2 freie Betten), baut der Maurer ein neues.
+Raids, panic and combat pause the schedule. Residents who have not eaten for a long time work at half speed.
 
-### Privateigentum
-Jeder Villager bekommt in seinem Haus eine **eigene Kiste** (nahe am Bett, drinnen, nicht vor der Tür). Sie gehört ihm:
-abends legt er dort persönlichen Besitz ab (alles außer Arbeitswaren und etwas Proviant), morgens/abends isst er daraus.
-Für je 80 erledigte Aufgaben bekommt er einen **Smaragd Lohn** – aus der Dorfkasse (Dorfkiste), nicht aus dem Nichts; ist keiner da, entfällt er. Spieler *können* die Kiste öffnen, verlieren dann aber
-Ansehen beim Besitzer (öffnen: klein, zerstören: groß), und die Nachbarn erfahren es per Klatsch.
+### Names, homes and signs
 
-### Handelsmenü: Info-Knopf und Befinden
-Im Handelsmenü sitzt über dem Fenster ein Knopf **„Info“**. Er blendet links neben dem Menü den **Steckbrief** des Villagers ein (live, alle 1 s aktualisiert):
-Name, Beruf und Stufe, aktuelle Tätigkeit, **Stimmung, Sättigung, Energie, Soziales, Gesundheit** (mit Balken), Haus (mit eigener Kiste), Besitz (Smaragde),
-Ruf bei dir, Geschenke, erledigte Arbeiten, Gespräche und ob die Preise gerade Rabatt/Aufschlag haben.
-Dafür muss die Mod **auch auf dem Client** installiert sein (der Server liefert die Daten; ohne Client-Mod gibt es nur den Knopf nicht).
+- Villagers get a name from the mod’s name pool unless a player names them with a name tag.
+- The bed a villager chooses through vanilla behaviour becomes their saved home.
+- A sign by the door uses the door’s wood type and shows the resident’s name, profession and level. Shared houses identify their occupants.
+- A mason can build a home when villagers lack beds or fewer than two spare beds are available. See the construction conditions below.
 
-Das Befinden ist keine Deko, sondern echte Logik:
-- **Sättigung** fällt seit der letzten Mahlzeit (30 000 Ticks bis 0). Unter 25 % isst der Villager zwischendurch einen Happen aus dem Inventar.
-- **Energie** fällt seit dem letzten Aufwachen (20 000 Ticks bis 0), Schlaf füllt sie.
-- **Soziales** fällt seit dem letzten Gespräch (15 000 Ticks bis 0), Plauschen in den Pausen füllt es.
-- **Stimmung** = 30 % Sättigung, 25 % Energie, 20 % Soziales, 15 % Haus, 10 % Gesundheit, dazu bis +10 für Besitz (Smaragde).
-- Wirkung: Stimmung < 50 % → er arbeitet nur noch 3/4, < 35 % → 1/2, < 20 % → 1/4 der Zeit.
-- **Preise:** ab 80 % Stimmung kleiner Rabatt (5 %), unter 25 % Aufschlag (10 %).
-- **Handel:** unter 10 % Stimmung verweigert der Villager den Handel („zu erschöpft und hungrig“).
-- Schleichen + Rechtsklick mit leerer Hand zeigt weiterhin eine Kurzfassung im Chat-Overlay.
+### Personal property
 
-### Animationen
-Alle Tätigkeiten sind sichtbar: Der Dorfbewohner hält das passende Werkzeug/Gegenstand in der Hand (Hacke, Schere, Spitzhacke, Axt, Angel, Schwert, Goldapfel, Nahrung beim Essen, Baumaterial beim Bauen …), schwingt den Arm, es gibt Block-Bruch-, Angel-, Herz-, Essens- und Gesprächspartikel samt Geräuschen. Eigene Körperposen (Sitzen, Hämmern) gibt es nicht – das würde eigene Client-Modelle erfordern.
+Residents can have a **personal chest** indoors near the bed, not outside the door. They store personal items there in the evening, keeping work goods and some provisions with them, and eat from it in the morning and evening. A villager earns **one emerald per 80 completed tasks** if village storage has an emerald to pay them. A player can open the chest, but opening it damages their reputation a little and destroying it does more damage. Neighbours can hear about either through gossip.
 
-### Gedächtnis
-- Vanilla-Ruf/Klatsch verfällt 4× langsamer (`Config.GOSSIP_DECAY_DIVISOR`).
-- Jeder Villager merkt sich dauerhaft Name, Haus, Tür, Schild, Kisten, Arbeitsplätze, erledigte Arbeiten und Geschenke je Spieler.
-- **Schleichen + Rechtsklick mit Smaragd/Diamant/Brot/Goldkarotte/Kuchen** = Geschenk (verbessert dauerhaft den Ruf → bessere Preise).
-- **Schleichen + Rechtsklick mit leerer Hand** = Name, Beruf, aktuelle Tätigkeit, Haus, Geschenke, Arbeiten.
+### Trading screen and wellbeing
 
-## Häuser und Dorfentwicklung
+The **Info** button above the trading screen opens the dossier to the left. It updates roughly once a second and shows the villager’s name, profession, level, activity, home, personal storage, wealth, reputation with you, gifts, tasks, conversations, and any price adjustment. The client needs the mod to show the button; the server supplies the data.
 
-Wie die Glocke das Dorf verankert, wann neue Gebäude entstehen und wodurch ein Dorf wächst.
+- **Hunger:** falls from the last meal to zero over 30,000 ticks. Below 25%, a villager snacks from their inventory if possible.
+- **Energy:** falls from the last time the villager woke up to zero over 20,000 ticks. Sleep replenishes it.
+- **Social:** falls over 15,000 ticks without conversation. Talking during breaks replenishes it.
+- **Mood:** 30% hunger, 25% energy, 20% social, 15% housing, 10% health, plus up to 10 points for wealth.
+- Mood below 50%, 35% and 20% reduces work time to three quarters, one half and one quarter respectively.
+- Mood of at least 80% gives a 5% discount; below 25% gives a 10% surcharge. Below 10%, the villager may refuse to trade.
+- Sneak-right-click with an empty hand to see a short summary in the chat overlay.
 
-### Dorfmitte (kompatibel mit Weltgenerator-Mods)
-Es wird nichts in die Weltgenerierung eingehängt. Stattdessen erkennen die Villager ihr Dorf über die **Glocke** (Meeting Point) –
-das funktioniert für Vanilla-Dörfer und für Dörfer jeder Mod, die normale Glocken/Betten benutzt. Gibt es noch keine Dorfmitte,
-legen die Villager im Umkreis von 3–9 Blöcken der Glocke eine an: 5×5-Platz im Bodenmaterial des Dorfes, **Doppelkiste (die Dorfkiste)** und
-vier Laternenpfähle. Liegt schon eine Doppelkiste im Umkreis von 12 Blöcken, wird sie übernommen.
+### Animations
 
-### Häuser wie in der Umgebung – nur bei Bevölkerungswachstum
-**Wann:** Ein neues Haus wird nur gebaut, wenn die Bevölkerung wächst: wenn jemand kein Bett hat, oder alle Betten belegt sind *und*
-es mehr Einwohner gibt als beim letzten Hausbau. Vorher passiert nichts (Brunnen/Felder siehe unten).
-**Wie:** Der Maurer wählt zufällig ein bestehendes Haus des Dorfes (um ein Bett herum) und **kopiert es Block für Block**: gleiche Form, Dach,
-Fenster, Materialien – auch bei Mod-Dörfern. Das Haus wird so gedreht, dass die Tür zur Dorfmitte zeigt. Blöcke mit Blockentity (Truhen,
-Schilder, Arbeitsblöcke) werden nicht kopiert; die eigene Kiste und das Schild setzen die Villager nach dem Einzug selbst.
-Findet sich kein abgegrenztes Haus, baut der Maurer ein Standardhaus im erkannten Dorfstil (Boden, Wände, Dach, Treppen, Tür).
-**Material:** Die Dorfkiste muss die benötigten Blöcke enthalten (exakt die des Vorbildhauses; Betten und Holztüren beliebig). Fehlt etwas, bekommen
-Spieler in der Nähe eine Meldung mit den größten Lücken. `Config.MATERIAL_COST_PERCENT` senkt den Anteil, der wirklich bezahlt werden muss (0 = gratis).
-Danach legt der Maurer einen Pfad zur Glocke. Weitere Bauwerke: Brunnen (8 Wandblöcke), Felder (7×7 mit Wasser, Saatgut ≥16 in der Kiste, bis zu 3).
-Der Bauauftrag liegt an der Glocke und überlebt Neustarts.
+Villagers can hold the relevant tools, food or materials, swing an arm, and play sounds and particles for breaking blocks, fishing, eating and talking. This does not add custom body poses, which would require new client models.
 
-### Stadtentwicklung
-| Einwohner | Bauwerk |
+### Memory and gifts
+
+- The mod slows vanilla reputation and gossip decay by a factor of four (`Config.GOSSIP_DECAY_DIVISOR`).
+- Villagers remember their names, homes, doors, signs, chests, workplaces, completed tasks and gifts from each player.
+- Sneak-right-click while holding an emerald, diamond, bread, golden carrot or cake to give a gift and improve reputation.
+- Sneak-right-click with an empty hand to see a short summary of the resident and their current activity.
+
+<a name="häuser-und-dorfentwicklung"></a>
+
+## Housing and village growth
+
+How the bell anchors the settlement, when villagers can build new homes, and what unlocks as the village grows.
+
+### Village centre and world generation
+
+The mod does not add a world-generation step. It recognises villages using the **bell** meeting point, including modded villages that use standard bells and beds. The older layout placed a 5×5 square, a **village double chest** and four lantern posts about three to nine blocks from the bell. An eligible existing double chest within 12 blocks could be reused.
+
+### Building homes that fit the village
+
+- **When:** Housing is a response to growth: a resident lacks a bed, or beds are full and the population exceeds the count at the last build.
+- **How:** A mason can copy an existing recognised house block by block and turn the entrance toward the centre. Chests, signs and workstations with block entities are not copied as part of the shell. If no suitable enclosed house is found, the mason uses a template in the village’s style.
+- **Materials:** Village storage supplies the required blocks. Nearby players can see a shortage message. `Config.MATERIAL_COST_PERCENT` controls how much is charged; zero is free.
+- The project is saved at the bell across restarts. A completed home can get a path to the bell. Older well and field examples used eight wall blocks or a 7×7 plot with water and at least 16 seeds respectively.
+
+### Growth milestones
+
+| Residents and prerequisites | Example project |
 |---|---|
-| ab 3 | Brunnen |
-| ab 6 (und ≥ 1 Feld) | **Tiergehege** (9×9 Zaun mit Tor) |
-| ab 12, alle haben ein Haus | **Rathaus** (9×7, hohes Satteldach, im Stil des Dorfes) |
-| ab 20, Rathaus steht, Dorf **nicht zu klein und nicht zu verstreut** (Häuser-Radius 14–32) | **Stadtmauer** rund um das Dorf: 5 Blöcke hoch mit Zinnen und Laternen, **Ecktürme (9 Blöcke)**, vier **Tore mit Torbogen** zwischen Tortürmen in der Mitte jeder Seite |
-| laufend, nach Dorfreichtum | **Reichtums-Aufbauten**: Laternenpfähle → Marktstand → Denkmal → Springbrunnen → Festplatz |
-Häuser entstehen nur bei Bevölkerungswachstum (siehe oben). Alles wird Block für Block gebaut, mit Material aus der Dorfkiste.
+| 3 or more | Well |
+| 6 or more and at least one field | **Animal pen:** a 9×9 fence with a gate |
+| 12 or more, all housed | **Town hall:** a 9×7 building with a tall gabled roof in the village’s style |
+| 20 or more, town hall finished, homes within an appropriate 14–32 block radius | **Walls:** five blocks tall, with battlements, lanterns, nine-block corner towers, and four gates |
+| Ongoing, based on prosperity | Lantern posts → market stall → monument → fountain → festival square |
 
-### Felder wachsen mit dem Dorf
-Der Bauer legt bis zu 6 Felder an (ca. 1 pro 4 Einwohner). Das 1.–2. Feld ist 7×7, das 3.–4. 9×9, ab dem 5. 11×11 (größere Felder bekommen vier Wasserstellen).
+Villagers build with materials from village storage, placing the blocks themselves.
 
-### Dorfreichtum
-Punktwert aus Einwohnern, Häusern, Feldern, Brunnen, Rathaus, Mauer, Gehege und den Schätzen der Dorfkiste (Smaragde, Diamanten, Gold, Eisen). Bei 60 / 110 / 170 / 250 / 350 Punkten stellen die Maurer jeweils einen repräsentativen Aufbau nahe der Dorfmitte auf (siehe Tabelle). Der Wert steht im Info-Panel und in /villagerplus status.
+### Fields
 
-### Tierhaltung
-Im Gehege füttern Dorfbewohner Kühe/Schafe (Weizen), Schweine (Karotten) und Hühner (Samen) aus der Dorfkiste, die Tiere vermehren sich. Der Metzger hält den Bestand klein (>8 je Art), der Schäfer schert die Schafe.
+The reference progression uses up to six fields, roughly one per four residents. The first two are 7×7, the next two 9×9, and the final two 11×11. Larger fields use four water points.
 
-## Arbeit, Vorräte und Handel
+### Village prosperity
 
-Wer welche Materialien beschafft und was Gäste und Händler ins Dorf bringen.
+Residents, buildings, fields and treasury items such as emeralds, diamonds, gold and iron contribute to prosperity. At 60 / 110 / 170 / 250 / 350 points, builders can plan the corresponding decorative project from the table. The status command and information panel show the score.
 
-### Berufe
-| Beruf | Hauptaufgabe | Nebenaufgabe |
+### Livestock
+
+Villagers take feed from public storage: wheat for cows and sheep, carrots for pigs, seeds for chickens. In the reference behaviour, butchers manage surplus populations above eight per species and shepherds shear sheep.
+
+<a name="arbeit-vorräte-und-handel"></a>
+
+## Work, storage and trade
+
+Who brings materials in, how supplies move, and what travellers bring with them.
+
+### Professions
+
+| Profession | Main task | Other work |
 |---|---|---|
-| Bauer | erntet & pflanzt neu | backt Brot (3 Weizen), **legt neue Felder an** (Saatgut in der Dorfkiste) |
-| Schäfer | schert Schafe | baut Betten (3 Wolle + 3 Bretter) |
-| Metzger | schlachtet Überschuss (>8/Art), sammelt Drops | gart Fleisch/Fisch/Kartoffeln |
-| Fischer | angelt am Wasser | angelt |
-| Rüstungs-/Waffen-/Werkzeugschmied | repariert Eisengolems (Barren: +25 HP, ohne: langsam +5) | schmilzt Roheisen/Nuggets zu Barren |
-| Kleriker | heilt Villager, Golems, Spieler | heilt |
-| Maurer | **baut Häuser & Brunnen**, stellt Fackeln auf | dito |
-| Pfeilmacher | Pfeile (Feuerstein+Stock+Feder), Stöcke | dito |
-| Gerber | Bücher (Leder + 3 Papier) | dito |
-| Kartograph | Papier (3 Zuckerrohr) | dito |
-| Bibliothekar | Bücherregale (6 Bretter + 3 Bücher) | dito |
-| Arbeitslose / Dorftrottel | **Träger**: sammeln Items auf, die >5 Min. herumliegen, und bringen sie zur Kiste | dito |
+| Farmer | Harvests and replants crops | Bakes bread from three wheat and starts new fields when seeds are available |
+| Shepherd | Shears sheep | Crafts beds from three wool and three planks |
+| Butcher | Culls surplus animals and collects drops | Cooks meat, fish and potatoes |
+| Fisherman | Fishes at water | Continues fishing |
+| Armourer, weaponsmith or toolsmith | Repairs iron golems (+25 HP with an ingot, slower +5 without) | Smelts raw iron and nuggets into ingots |
+| Cleric | Heals villagers, golems and players | Continues healing |
+| Mason | Builds houses and wells and places torches | Continues building |
+| Fletcher | Makes arrows and sticks | Continues crafting |
+| Leatherworker | Makes books from leather and three paper | Continues crafting |
+| Cartographer | Makes paper from three sugar cane | Continues crafting |
+| Librarian | Makes bookshelves from six planks and three books | Continues crafting |
+| Unemployed villager or nitwit | Carries items that have been lying around for more than five minutes to village storage | Continues hauling |
 
-### Rohstoffe: Mine, Holzfällen, Werkstatt
-Baumaterial kommt nicht aus dem Nichts. Fehlt der Dorfkiste etwas für einen Bau, trägt das Dorf es auf eine **Wunschliste** ein, und die Dorfbewohner besorgen es:
-- **Mine:** Das Dorf legt abseits der Siedlung eine Mine an (Eingang mit Laterne und Schild „Dorfmine“, Treppe nach unten, dann ein Stollen). Maurer (Stein) und Schmiede (Eisen/Kohle) bauen die Blöcke **wirklich ab**: Stein, Erde, Kies, Erze samt angrenzenden Erzadern. Wasser, Lava, Spawner oder herabfallende Blöcke beenden den Stollen, danach wird eine neue Mine angelegt.
-- **Holzfällen:** Der Pfeilmacher fällt echte Bäume (von oben nach unten) und pflanzt einen Setzling nach, wenn er einen hat.
-- **Werkstatt:** Aus Rohstoffen stellen Maurer/Pfeilmacher nach Item-Namen her: Bretter aus Stämmen, Treppen/Halbstufen/Mauern/Zäune/Tore/Türen aus dem Grundblock, Glasscheiben aus Glas, Steinziegel aus Stein, Stein aus Bruchstein bzw. Glas aus Sand (mit Kohle). Das klappt auch für Mod-Blöcke, die der Vanilla-Benennung folgen.
+### Materials: mines, forestry and workshops
 
-### Gäste aus fremden Dörfern
-Etwa alle 1–1,5 Tage (ab 4 Einwohnern) kommt ein **einzelner Gast** oder – in 30 % der Fälle – eine **Reisegruppe (2–4 Personen)** in der Tracht anderer Biome. Sie gehen zur Dorfkiste, bringen Gastgeschenke (Smaragde + Waren passend zum Beruf), bleiben einen halben Tag (man kann mit ihnen handeln) und ziehen weiter. Gibt es ein freies Bett, lässt sich ein Gast mit 35 % Chance dauerhaft nieder. Gäste arbeiten nicht und zählen nicht zur Bevölkerung.
+When a project needs materials, the village puts them on a **wish list**.
 
-### Handelskarawane (wandernder Händler)
-Alle ~1,5 Tage (ab 5 Einwohnern) kommt ein wandernder Händler zur Dorfkiste und tauscht mit einem **„imaginären“ Dorf** Ressourcen:
-er kauft Überschuss (Erde, Kies, Bruchstein über 288, Erze, Nahrung, Wolle …) gegen Smaragde und verkauft Fehlendes von der Wunschliste, Saatgut, Setzlinge fürs Holzfällen, Fackeln – und liefert die ersten Tiere für das Gehege. Danach zieht er weiter.
+- **Mining:** A village can open a lantern-lit mine away from town, with stairs and a tunnel. Masons mine stone and smiths mine iron and coal. Water, lava, spawners or falling blocks can end a tunnel and cause another mine to be planned.
+- **Forestry:** Fletchers fell trees from the top and replant if they have a sapling.
+- **Workshops:** Masons and fletchers process logs into planks, base blocks into building shapes, and glass into panes. They can make stone bricks or smelt cobblestone and sand with fuel. Modded blocks can work if they follow vanilla naming conventions.
 
-## Befehle und Kompatibilität
+### Visitors
 
-Für aktuelle Details zur Prüfung eigener Gebäude siehe die [Release Notes zu den Gebäudeprüfungen](manual-building-checks.md). Die folgende Referenz enthält auch Befehlsbeispiele aus älteren Ständen.
+In the historical reference, villages of at least four residents see a visitor roughly every 1–1.5 days. Around 30% of visits are groups of two to four. Visitors bring profession-related goods and emeralds, trade for around half a day, and then leave. A visitor can settle when a bed is available; the reference chance is 35%. Until then, they do not work or count as residents.
 
-### Befehle
-- `/villagerplus status` listet Dorfbewohner (Tätigkeit, Stimmung, Haus) und das Dorf (Kiste, Bauten, Auftrag, Mine, Wunschliste) in der Nähe.
-- `/villagerplus tafel [uebersicht|details|expeditionen]` zeigt die Dorftafel (siehe unten) auch per Befehl.
+### Trading caravans
 
-### Kompatibilität mit anderen Mods
-- Unterklassen von `Villager` und eigene Namen aus anderen Mods werden mitverwaltet.
-- Fremde Berufe: per Datapack-Tag `villagerplus:job/<farmer|shepherd|butcher|smith|cleric|mason|fisherman|fletcher|leatherworker|cartographer|librarian>` (Registry `villager_profession`) einer Tätigkeit zuordnen; ohne Tag erkennt die Mod Schlüsselwörter im Berufsnamen („farm“, „smith“ …), sonst arbeitet der Villager als Träger.
-- Entity-Tag `villagerplus:ignored`: Villager-Typen, die nicht verwaltet werden sollen.
-- Holz/Wolle anderer Mods gilt über die Vanilla-Block-Tags als beschaffbar. Die Mixins nutzen `@WrapOperation` und sind optional (`require = 0`).
-- Getestet mit Overhauled Villages (CTOV) 4.1.0 (+ Lithostitched, Cloth Config).
+The older wandering-trader example starts around five residents and a visit roughly every 1.5 days. Traders buy surplus items such as dirt, gravel, cobblestone above 288, ore, food or wool and sell goods from the wish list, seeds, saplings and torches. They can also provide the first livestock. Current linked-village routes and release-specific limits are described in the release notes.
 
-### Kompatibilität mit Dörfern aus Weltgenerator-Mods (z. B. Overhauled Villages)
-Häuser werden über das **Struktur-Teil** (Jigsaw-Piece) des nächstgelegenen Hauses abgegrenzt und 1:1 kopiert (Form, Dach, Materialien), egal wie groß oder verschachtelt. Hügeliges Gelände wird eingeebnet. Beute-Kisten der Dörfer werden nie als Dorfkiste übernommen.
+<a name="befehle-und-kompatibilität"></a>
 
-### Aus dem Quellcode bauen
+## Commands and compatibility
 
-Mit JDK&nbsp;25 aus dem Projektordner `./gradlew build` ausführen (Windows: `.\gradlew.bat build`). Die lokal gebaute JAR liegt unter `build/libs/`; ihr Versionsstand hängt vom Checkout ab. Zum Spielen ist die JAR unter [Releases → Assets](https://github.com/cvvluis/Villager-Repurposed/releases) der einfachste Weg.
+### Commands
 
-<details>
-<summary>Frühere Build- und Sprachhinweise</summary>
+These examples preserve the actual command names rather than translating them.
 
-`gradlew.bat build` mit JDK 25 → `build/libs/villagers-repurposed-0.7.2.jar` in den `mods`-Ordner. Werte stehen in `Config.java`.
+- `/villagerplus status` lists nearby residents and village status, including work, mood, homes, chest, projects, mine and wish list.
+- `/villagerplus tafel [uebersicht|details|expeditionen]` opens the village board from a command.
+- `/villagerplus gebaeude anforderungen <type>` lists building requirements for operators; use Tab for the supported type names.
 
----
+### Other mods
 
-</details>
+- Subclasses of `Villager` and names assigned by other mods can be supported.
+- Use the profession registry datapack tag `villagerplus:job/<farmer|shepherd|butcher|smith|cleric|mason|fisherman|fletcher|leatherworker|cartographer|librarian>`. Without a tag, the mod tries job-name keywords such as `farm` or `smith`, then falls back to hauling.
+- The entity tag `villagerplus:ignored` excludes villager types.
+- Other mods’ wood and wool can be sourced through vanilla block tags. Optional mixins use `@WrapOperation` with `require = 0`.
+- The historical compatibility reference includes ChoiceTheorem’s Overhauled Village (CTOV) 4.1.0, Lithostitched and Cloth Config.
 
-[↑ Zum Handbuchanfang](#dorfhandbuch)
+### World-generation mods
+
+The copying system can identify a nearby house by its jigsaw structure piece and reuse its shape, roof and materials. The builder may level the surrounding terrain. Village loot chests are not adopted as communal storage.
+
+### Build from source
+
+Run `./gradlew build` with JDK 25 from the repository root (Windows: `.\gradlew.bat build`). The output is in `build/libs/` and depends on your checkout. The old 0.7.2 reference used the same Windows command, with settings in `Config.java`. To play, choose the JAR from [Releases → Assets](https://github.com/cvvluis/Villager-Repurposed/releases).
+
+[↑ Back to the handbook](#village-handbook)
