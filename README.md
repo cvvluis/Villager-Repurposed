@@ -10,7 +10,7 @@
     <a href="https://github.com/cvvluis/Villager-Repurposed/releases"><img alt="Download from GitHub Releases" src="https://img.shields.io/badge/Download-GitHub%20Releases-5B7044?style=for-the-badge&amp;labelColor=352C24&amp;logo=github&amp;logoColor=white"></a>
     <a href="https://discord.gg/villagehall"><img alt="Join Village Hall on Discord" src="https://img.shields.io/badge/Discord-Join%20Village%20Hall-5865F2?style=for-the-badge&amp;labelColor=352C24&amp;logo=discord&amp;logoColor=white"></a>
   </p>
-  <p><a href="#features">Features</a> · <a href="#installation">Installation</a> · <a href="#dokumentation">Dokumentation (DE)</a> · <a href="https://cvvluis.github.io/Villager-Repurposed/">Project website</a></p>
+  <p><a href="#features">Features</a> · <a href="#installation">Installation</a> · <a href="#documentation">Documentation</a> · <a href="https://cvvluis.github.io/Villager-Repurposed/">Project website</a></p>
 </div>
 
 ---
@@ -48,18 +48,20 @@ Switch villages, find a building on the map or jump to its marker from the list.
 > [!IMPORTANT]
 > Back up your world before trying a playtest. Known issues and testing limits are listed in the [release notes](https://github.com/cvvluis/Villager-Repurposed/releases).
 
-## Dokumentation
+<a name="dokumentation"></a>
 
-Such dir den Einstieg aus, der zu deinem Spiel passt. Das vollständige Handbuch ist nach Themen gegliedert, statt alles auf dieser Seite aufzulisten.
+## Documentation
 
-**🏡 Dorf erkunden**  
-[Zum Schnellstart](docs/dorfhandbuch.md#schnellstart) · [Bewohner und Alltag](docs/dorfhandbuch.md#bewohner-und-alltag)
+Start with the guide that fits what you’re doing. The village handbook keeps the detailed reference off this front page.
 
-**🪵 Bauen und versorgen**  
-[Häuser und Dorfentwicklung](docs/dorfhandbuch.md#häuser-und-dorfentwicklung) · [Arbeit, Vorräte und Handel](docs/dorfhandbuch.md#arbeit-vorräte-und-handel)
+**🏡 Explore a village**  
+[Quick start](docs/dorfhandbuch.md#quick-start) · [Residents and daily life](docs/dorfhandbuch.md#residents-and-daily-life)
 
-**🧭 Befehle nachschlagen**  
-[Befehle und Kompatibilität](docs/dorfhandbuch.md#befehle-und-kompatibilität) · [Eigene Gebäude prüfen (EN)](https://github.com/cvvluis/Villager-Repurposed/releases/tag/0.11.33-Playtest)
+**🪵 Build and supply a village**  
+[Housing and village growth](docs/dorfhandbuch.md#housing-and-village-growth) · [Work, storage and trade](docs/dorfhandbuch.md#work-storage-and-trade)
+
+**🧭 Look up commands**  
+[Commands and compatibility](docs/dorfhandbuch.md#commands-and-compatibility) · [Check player-built buildings](https://github.com/cvvluis/Villager-Repurposed/releases/tag/0.11.33-Playtest)
 
 ## Development status
 
@@ -67,7 +69,7 @@ This mod is in active development. The [release notes](https://github.com/cvvlui
 
 ## Changelog
 
-[Release notes and downloads](https://github.com/cvvluis/Villager-Repurposed/releases) · [Ältere Änderungen im Versionsarchiv](docs/versionsarchiv.md)
+[Release notes and downloads](https://github.com/cvvluis/Villager-Repurposed/releases) · [Release history archive](docs/versionsarchiv.md)
 
 ---
 
