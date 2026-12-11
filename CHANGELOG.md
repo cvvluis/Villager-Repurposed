@@ -130,67 +130,67 @@ See RELEASE_NOTES_0.11.1.md.
 
 ## 0.11.0
 
-Dorftafel: fünfte Zonenart **Sperrzone** (`protected`). Darin dürfen Villager nicht bauen, Bäume fällen, graben, minen oder Hauptdorfwege ausweiten. Auf der Karte rot/markiert; Löschen wie bei den anderen Zonen.
+Added a fifth zone type to the village board: **Protected** (`protected`). Villagers cannot build, fell trees, dig, mine or extend main village paths inside it. Protected zones are marked in red and removed like other zones.
 
-- **Bauplatzdiagnose:** Letzte Hausplatz-Suche wird an der Glocke gespeichert und auf der Dorftafel unter den Statistikzeilen zusammengefasst.
-- **Weltwechsel:** `WorldCaches` leert Anchor-, Builder-, Job-, Dorf- und Schutz-Zustände beim Serverstopp.
-- **Dorfplatz & Tafel:** Suche am Wohnschwerpunkt (Betten/Gebäude), kompakterer Platz (~17×17), Pflaster/Brunnen/Deko sofort, Tafel am Platrand mit biompassender Fahne; Wegweiser (`/villagerplus tafel`/`status`, Actionbar); Schleich-Rechtsklick und Karte-Tab **„Tafel hierher verlegen“** verlegen die Tafel; `/villagerplus platz neu` für zweiten Platz; überpflasterte Dorfwege bleiben im Wegnetz; Bau-Nudge nur für Entities im Fußabdruck an sichere Randplätze; bestehende Plätze werden nachgerüstet, nicht abgerissen.
-- **Dorfglocke:** Umzug mit Schleich-Abruch und Bestätigung; alle Dorf-Attachments an der Glocke (Netz, Markt, Journal, Pläne, Straßen, Quoten, …) wandern mit; Koordinaten werden verschoben; andere Dimension wird abgelehnt; Kreativ-Kopien tragen keine zweite Datensatz-Kopie; Explosionsschutz per Mixin.
-- **Relief:** Große Dorftafel überspringt Relief-Neuaufbau solange sich das Kartenraster nicht ändert.
-- **Release-JAR:** Größtenteils ohne `*Checks` und `de/villagerplus/dev/**`; Produktionspfad-Klassen (`G02SupplyTrace`, `AutoTest`, `G01VillageSpacingChecks`) bleiben in der JAR.
+- **Site diagnostics:** The bell saves the last house-site search. The board and status command summarise why plots failed, such as slope, zoning or an obstructed footprint.
+- **World changes:** `WorldCaches` clears anchor, builder, job, village and protected state when the server stops.
+- **Village square and board:** Site selection favours the centre of homes and beds. A more compact square (about 17×17) adds paving, a well and decorations, with the board and a biome-coloured flag at the edge. The status/board commands and a rate-limited action bar help find it. Sneak-right-click or use **Move Board Here** on the map to pin it to a safe spot. `/villagerplus platz neu` lets an operator place a second square. Paved-over roads stay in the road network, construction nudges only entities inside the footprint to safe edges, and existing squares are upgraded rather than demolished.
+- **Village bell:** Moving a linked bell requires confirmation. Sneak-break preserves its village data, including networks, markets, journals, projects, roads and quotas, and relocates its coordinates. Inter-dimensional moves are rejected. Creative copies do not duplicate village data; managed bells resist explosions.
+- **Relief map:** The large board skips rebuilding its relief while the map raster is unchanged.
+- **Release JAR:** Most development checks and `de/villagerplus/dev/**` are excluded. Classes referenced by production code, including `G02SupplyTrace`, `AutoTest` and `G01VillageSpacingChecks`, remain.
 
-`gradle build` ist auf diesem Stand durchgelaufen.
+`gradle build` passed. Protected zones, site diagnostics and moving a bell still needed in-game checks against real village data.
 
 ## 0.10.9
 
-Leistung: ein Modell pro Rollen-Villager statt doppeltem Geometrie-Pass; Bauplan-Spitzhacken-Checks nicht mehr jeden Tick bei unverändertem Dorflager.
+- **Role skin rendering:** The vanilla `villager.png` base and the role overlay merge into one dynamic texture on a resource reload. Role-bearing adults intentionally skip profession and biome layers. The old `RoleSkinLayer` is removed; role is resolved once in `extractRenderState`. This avoids drawing the model twice, including in the shader shadow pass.
+- **Project tools:** `RecipeCrafting.assign` takes one storage snapshot per call. `PlanStoneSupply` caches negative pickaxe recipe checks for about four seconds per village when stock has not changed.
 
-- **Rollen-Skins:** Basis `villager.png` und Rollen-Overlay werden beim Client-Ressourcen-Reload zu einer dynamischen Textur zusammengelegt. Berufs- und Biom-Layer entfallen für Rollen-Erwachsene; der alte `RoleSkinLayer` entfällt. Rolle wird einmal in `extractRenderState` ermittelt.
-- **Rezepte:** `RecipeCrafting.assign` nutzt einen einmaligen Kisten-Snapshot pro Aufruf. `PlanStoneSupply` cacht negative Spitzhacken-Craft-Checks etwa 4 Sekunden pro Dorf, solange sich das Inventar nicht ändert.
-
-`gradle build` ist auf diesem Stand durchgelaufen. Nicht im Modpack geprüft.
+`gradle build` passed. Role rendering and timely pickaxe crafting were not checked in-game.
 
 ## 0.10.8
 
-Dorfkarte und Relief erzeugen keine Chunks mehr. Das ist der Fix für das Einfrieren beim Betreten eines Dorfs im großen Modpack.
+Entering a village in the large modpack could stall the server in `VillageMap.grid` / `classifyFine`. `hasChunkAt` checked only the centre of a map cell, while `getHeight` and `getBlockState` called `getChunkBlocking` to generate neighbouring columns.
 
-Beim Betreten eines Dorfs hing der Server-Thread in der Relief-Abtastung der großen Dorftafel. `hasChunkAt` an der Zellmitte reichte nicht: `getHeight` und `getBlockState` haben Nachbarspalten synchron geladen und dabei Gelände erzeugt (`getChunkBlocking`). Das Bild blieb stehen, der Server meldete „Can't keep up“.
+- The map, relief and text map read only fully loaded chunks through `getChunkNow`. Each call classifies up to 480 cells with four samples each. Results with all cells known are cached for ten seconds; partial results for five. Failed samples are no longer retried every 20 ticks.
+- Roads, building sites and work systems use the same non-blocking height checks.
+- The watchdog no longer treats `managedBlock` or `pollTask` as harmless pauses if a stack is blocked in `getChunkBlocking`. The client watches frames, with a three-second threshold.
+- Relief rendering uses the entity translucent render type, since Iris does not recognise `minecraft:pipeline/debug_quads`.
 
-- Karte, Relief und die Textkarte lesen nur noch Chunks, die bereits vollständig geladen sind. Pro Aufruf werden höchstens 480 Zellen mit je vier Stichproben klassifiziert. Der Rest erscheint in den folgenden Ticks. Ein fertiges Raster bleibt 10 Sekunden gültig, eines mit unbekannten Zellen 5 Sekunden. Eine fehlgeschlagene Abtastung wird nicht mehr alle 20 Ticks wiederholt.
-- Dieselbe nicht blockierende Höhenlesung gilt für die übrigen Geländeabtastungen (Wege, Bauplätze, Berufe, Karawanen).
-- Der Hänger-Wächter zählt `getChunkBlocking` nicht mehr als Pause, auch wenn derselbe Stapel `managedBlock` oder `pollTask` enthält. Der Client zählt Frames mit einer Schwelle von 3 Sekunden, nicht mehr Spielticks.
-- Das Relief nutzt einen RenderType, den Iris unterstützt. `minecraft:pipeline/debug_quads` entfällt.
-
-`gradle build` ist auf diesem Stand durchgelaufen. Im großen Modpack ist 0.10.8 noch nicht gespielt worden.
+Compiled only; not measured in the full modpack.
 
 ## 0.10.7
 
-Der Hänger-Bericht des Clients zählt nur noch, solange eine Welt läuft. Das Erzeugen oder Laden einer Welt ist kein Fehlalarm mehr.
+The client stall reporter now checks only while a world is running. World creation and loading naturally pause the client loop, which 0.10.6 misreported.
 
 ## 0.10.6
 
-Friert das Spiel oder der Server länger als 8 Sekunden ein, schreibt die Mod die Thread-Stapel nach `logs/villagerplus-stall-server.txt` bzw. `logs/villagerplus-stall-client.txt` (höchstens drei Berichte je Start). Ein pausierter Einzelspieler-Server zählt nicht als Hänger. In 0.10.6 war das nur Diagnose; die Ursache ist in 0.10.8 behoben.
+Diagnostics only. A server or client freeze lasting more than eight seconds writes thread stacks to `logs/villagerplus-stall-server.txt` or `logs/villagerplus-stall-client.txt`, up to three reports per launch. Paused singleplayer does not count. The cause of the modpack freeze was still unknown at the time.
 
 ## 0.10.5
 
-Drei handgebaute Vorlagen: Dorfhaus (`haus_dorf`, 14×13), Rathaus mit Veranda (`rathaus_dorf`, 22×23) und Schmiede mit Wohnhaus (`schmiede_dorf`, 19×15). Die Bauer setzen sie Block für Block aus dem Dorfvorrat. Was das Dorf nicht herstellen kann, wird ersetzt; fehlen Treppen oder Dachziegel, weichen die Treppen auf Bruchsteintreppen aus. Lava, Glocken, Leitern, Töpfe, Teppiche, Schilder und Arbeitsblöcke werden nicht mitgebaut. Im Spiel verwendet wird bisher das Dorfhaus für neue hohe, zweigeschossige Entwürfe. Laufende Pläne behalten ihre Form. Rathaus und Schmiede liegen in der Bibliothek.
+- Added a village house (`haus_dorf`, 14×13), a town hall with porch (`rathaus_dorf`, 22×23), and a smithy with living space (`schmiede_dorf`, 19×15). Builders use real stock and can substitute obtainable materials, including cobblestone stairs when original stair or roof materials are unavailable.
+- The templates omit lava, bells, ladders, pots, carpets, signs, workstations and similar blocks, and have no hidden foundation below the floor.
+- Only the village house was enabled for new tall two-storey plans (roughly every sixth new house). Existing plans and town halls retained their previous designs; the other two templates remained in the library.
+
+Development server test groups only, not a rendered client or a natural build.
 
 ## 0.10.4
 
-Das Dorf-Toast fängt Fehler ab und schaltet sich dann selbst aus. Die Chatnachricht bleibt. `-Dvillagerplus.toast=false` schaltet das Toast ganz ab.
+The animated toast disables itself if it throws, leaving the chat notification. Set `-Dvillagerplus.toast=false` to disable it entirely. The root crash cause was unknown, and the change was compiled on the development server but not checked in a client.
 
 ## 0.10.3
 
-Keine dauerhaften `/forceload`-Chunks mehr. Das nächste Dorf wird nur mit kurzlebigen Tickets gehalten, nur für bereits geladene Chunks, nicht solange ein Spieler in der Nähe ist und nicht, wenn der Server schon überlastet ist (mittlere Tickzeit über 40 ms). Alte Zwangsladungen aus 0.10.0 bis 0.10.2 werden freigegeben. `-Dvillagerplus.keptVillages=0` schaltet das Festhalten ab.
+The second large-modpack lag hotfix removed permanent `/forceload` from the mod. Short-lived tickets may hold only already-loaded chunks near the next village, not when a player is nearby or the server averages over 40 ms per tick. Existing force-loads from 0.10.0–0.10.2 are released during play. Use `-Dvillagerplus.keptVillages=0` to disable retention. Development server verification only.
 
 ## 0.10.2
 
-Höchstens ein Dorf pro Dimension bleibt geladen, das dem nächsten Spieler am nächsten liegt. Alle anderen Dörfer, auch alte Zwangsladungen, werden freigegeben und arbeiten nur noch, solange ein Spieler in Reichweite ist. Einstellbar mit `-Dvillagerplus.keptVillages=N` (Standard 1).
+The previous build held all known villages loaded. This hotfix kept at most one village per dimension, closest to the nearest player, within a smaller radius. Others resume normal player-range ticking. In this build, releasing a village could also release manually force-loaded chunks in its area. Set `-Dvillagerplus.keptVillages=N` (default 1, zero for none). Not measured in the large modpack.
 
 ## 0.10.1
 
-- Bauern ernten reife Pflanzen im ganzen Dorf und angeln bei Nahrungsmangel. Essen geht vor dem Kornspeicher über eine begrenzte Brücke in die Dorfkiste. Knappe Mittagsportionen gehen an die Hungrigen. Ein nicht startbares Gehege blockiert den Feldplan nicht mehr.
-- Untätige Bewohner und freie Maurer arbeiten an Bruchstein, wenn Baupläne auf Stein warten.
-- Einwohner ticken ohne Spieler in der Nähe (Chunk-Lease mit Radius 2).
+Development server groups, fixtures and unattended natural runs only. No natural building had completed; fencing wood still blocked a field plan in the hunger fixture. Nine test groups remained red.
 
-Die Stände 0.10.1 bis 0.10.7 sind auf dem Dev-Server mit Prüfgruppen gelaufen, nicht als vollständiger Modpack-Lauf.
+- **Food:** Farmers harvest ripe crops throughout the village and may fish during a shortage. Food can reach the village chest through a bounded transfer before a granary exists. Hungry residents get priority at lunch, and a blocked pen no longer blocks a field plan.
+- **Stone and timber:** Idle residents and free masons gather cobblestone when plans are waiting. Support for timber and batches of planks was added.
+- **First building:** Added a workflow and test group for the first building. Residents could tick without players in a radius-two chunk lease.
