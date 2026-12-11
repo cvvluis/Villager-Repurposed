@@ -1,6 +1,5 @@
-/* Villagers: Repurposed — Dorftafel-Look (gleicher Stil wie die übrigen cvluis-Projektseiten).
-   Eichenholz, Pergament, Smaragd-Blöcke, Laternenlicht. Bewusst nur dunkel. */
-/* Seitenfarben */
+/* Village board theme for Villagers: Repurposed. Oak, parchment, emerald blocks and lantern light in a dark palette. */
+/* Page colors */
 :root { --w1:#946b3a; --w2:#7a5731; --w3:#5f4326; --pb:#c9801a; --pb-d:#7a4a08; --pb-l:#ffd08a; --pb-h:#dd9328; --pb-e:#4a2a02; --accent:#ffd56a; --glow:rgba(255,179,71,.22); }
 :root {
   color-scheme: dark;
@@ -31,7 +30,7 @@ h1, h2, h3 { font-family: var(--px); font-weight: 700; margin: 0; color: #fff4d4
 .skip-link { position: absolute; z-index: 30; left: 12px; top: -60px; padding: 9px 13px; background: var(--lan); color: #2a1a0c; font: 700 14px var(--px); }
 .skip-link:focus { top: 12px; }
 
-/* Seitenleiste */
+/* Sidebar */
 .project-rail {
   position: fixed; inset: 0 auto 0 0; z-index: 10; display: flex; flex-direction: column; width: 240px; padding: 22px 18px 26px; overflow-y: auto;
   border-right: 5px solid var(--edge);
@@ -59,7 +58,7 @@ h1, h2, h3 { font-family: var(--px); font-weight: 700; margin: 0; color: #fff4d4
 .rail-footer strong { font-family: var(--px); color: #fff4d4; }
 .rail-footer a { text-decoration: none; font-family: var(--px); }
 
-/* Inhalt */
+/* Main content */
 .site-body { min-height: 100vh; margin-left: 240px; }
 .topbar {
   position: sticky; top: 0; z-index: 8; display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 62px; padding: 10px clamp(22px, 4vw, 58px);
@@ -154,7 +153,7 @@ main { width: min(1100px, 100%); margin: 0 auto; padding: 0 clamp(22px, 4vw, 58p
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } * { animation: none !important; transition: none !important; } }
 
-/* ===== Dorftafel: Banner, Graphen, Feinschliff ===== */
+/* Village board: banner, charts and visual details */
 .dt-banner { margin: 18px 0 0; height: clamp(110px, 16vw, 190px); overflow: hidden; border: 5px solid var(--oak-d, #4a3320); box-shadow: inset 0 0 0 2px var(--edge, #1d130a), 6px 6px 0 rgba(0,0,0,.45); background: linear-gradient(180deg, #0c0a14 0%, #1b1530 55%, var(--glow, rgba(255,179,71,.22)) 100%), #120d08; position: relative; }
 .dt-banner svg { display: block; width: 100%; height: 100%; }
 .dt-star { animation: dt-tw 3.4s steps(2) infinite; }
@@ -239,7 +238,7 @@ main { width: min(1100px, 100%); margin: 0 auto; padding: 0 clamp(22px, 4vw, 58p
 @media (max-width: 900px) { .dt-grid, .dt-vtop { grid-template-columns: 1fr; } .dt-ring { max-width: 220px; } .dt-detail { position: relative; top: 0; } }
 @media (prefers-reduced-motion: reduce) { .dt-star, .dt-win, .dt-flash { animation: none !important; } }
 
-/* Feinschliff Gesamtdesign */
+/* Layout refinements */
 html body .project-image img, html body .hero-shot img, html body .screenshot img { transition: transform .25s steps(6); }
 html body .project-image:hover img, html body .hero-shot:hover img, html body .screenshot:hover img { transform: scale(1.025); }
 html body .feature-row, html body .status-columns > div, html body .doc-links a, html body .theme-list > div, html body .capabilities li { transition: transform .12s steps(3); }
@@ -259,7 +258,7 @@ html body h1 { text-shadow: 4px 4px 0 #2a1a0c, 0 0 28px var(--glow); }
 .dt-detail .text-link { color: #8a3d12; border-bottom-color: #8a3d12; }
 .dt-detail .text-link:hover { color: #25190a; }
 
-/* ===== Animationen ===== */
+/* Animations */
 .dt-progress { position: fixed; left: 0; top: 0; right: 0; height: 5px; z-index: 60; transform-origin: 0 50%; transform: scaleX(0); background: repeating-linear-gradient(90deg, var(--accent) 0 12px, var(--pb) 12px 24px); box-shadow: 0 2px 0 rgba(0,0,0,.5); }
 .dt-fireflies { position: fixed; inset: 0; z-index: 0; pointer-events: none; overflow: hidden; }
 .dt-fireflies i { position: absolute; width: 5px; height: 5px; background: var(--accent); box-shadow: 0 0 10px 3px var(--glow, rgba(255,179,71,.4)), 0 0 0 1px rgba(255,255,255,.25); animation: dt-drift 14s linear infinite, dt-blink 3s steps(3) infinite; opacity: .8; }
@@ -305,7 +304,7 @@ html body .hero-shot img, html body .project-image img { animation: dt-ken 18s e
 
 html body .wordmark { font-family: var(--sans) !important; font-weight: 800; letter-spacing: .06em; font-size: 20px; }
 
-/* ===== Launch-Animation ===== */
+/* Launch animation */
 html.dt-pre::before { content: ""; position: fixed; inset: 0; z-index: 999; background: #120d08; }
 html.dt-launch { overflow: hidden; }
 html.dt-launch * { animation-play-state: paused; }
@@ -355,12 +354,6 @@ html.dt-launch #dt-launch, html.dt-launch #dt-launch * { animation-play-state: r
 #dt-launch.go .dl-skip { opacity: 0; transition: opacity .15s; }
 .dl-title.sans { font-family: var(--sans, Nunito, sans-serif); font-weight: 800; letter-spacing: .04em; }
 
-/* ===== Sprachschalter ===== */
-.dt-lang { display: inline-flex; margin-left: 6px; }
-.dt-lang button { font: 600 12px var(--mono, var(--px, monospace)); color: #fff; background: var(--stone, #7f7f84); border: 3px solid #111; padding: 2px 8px; cursor: pointer; text-shadow: 2px 2px 0 #3c3c40; box-shadow: inset -3px -3px 0 #4a4a50, inset 3px 3px 0 #b8b8bf; }
-.dt-lang button + button { margin-left: -3px; }
-.dt-lang button:hover { background: #8c8c96; }
-.dt-lang button[aria-pressed="true"] { background: var(--pb); border-color: var(--pb-e, #0b3d1e); text-shadow: 2px 2px 0 var(--pb-d); box-shadow: inset -3px -3px 0 var(--pb-d), inset 3px 3px 0 var(--pb-l); }
 
 /* Approved Villagers: Repurposed logo */
 .project-brand { display: inline-flex; align-items: center; gap: 9px; }
