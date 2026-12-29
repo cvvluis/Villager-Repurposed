@@ -8,7 +8,7 @@
   <p><strong>Minecraft 26.2</strong> · Fabric · Java 25 · Singleplayer &amp; multiplayer</p>
   <p>
     <a href="https://github.com/cvvluis/Villager-Repurposed/releases"><img alt="Download from GitHub Releases" src="https://img.shields.io/badge/Download-GitHub%20Releases-5B7044?style=for-the-badge&amp;labelColor=352C24&amp;logo=github&amp;logoColor=white"></a>
-    <a href="https://discord.gg/villagehall"><img alt="Join Village Hall on Discord" src="https://img.shields.io/badge/Discord-Join%20Village%20Hall-5865F2?style=for-the-badge&amp;labelColor=352C24&amp;logo=discord&amp;logoColor=white"></a>
+    <a href="https://discord.gg/RXZ8PGXdt"><img alt="Join Village Hall on Discord" src="https://img.shields.io/badge/Discord-Join%20Village%20Hall-5865F2?style=for-the-badge&amp;labelColor=352C24&amp;logo=discord&amp;logoColor=white"></a>
   </p>
   <p><a href="#features">Features</a> · <a href="#installation">Installation</a> · <a href="#documentation">Documentation</a> · <a href="https://cvvluis.github.io/Villager-Repurposed/">Project website</a></p>
 </div>
@@ -73,4 +73,4 @@ This mod is in active development. The [release notes](https://github.com/cvvlui
 
 ---
 
-[Project website](https://cvvluis.github.io/Villager-Repurposed/) · [Village Hall on Discord](https://discord.gg/villagehall) · [Back to top](#readme)
+[Project website](https://cvvluis.github.io/Villager-Repurposed/) · [Village Hall on Discord](https://discord.gg/RXZ8PGXdt) · [Back to top](#readme)
